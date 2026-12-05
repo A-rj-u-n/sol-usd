@@ -1,8 +1,6 @@
 name: SOL MTF Scanner
 
-on:
-  schedule:
-    - cron: "1,16,31,46 * * * *"  
+on:  
   workflow_dispatch:         # Lets you trigger a manual test run anytime
 
 permissions:
