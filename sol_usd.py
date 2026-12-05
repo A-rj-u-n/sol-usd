@@ -171,7 +171,7 @@ def get_htf_context(interval: str):
 
 def send_telegram(message: str):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    r = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": message}, timeout=10)
+    r = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"}, timeout=10)
     r.raise_for_status()
 
 def evaluate_signal():
@@ -303,14 +303,22 @@ def evaluate_signal():
     save_state(state)
 
     tp_pct = abs(tp - c) / c * 100
+    emoji = "🟢" if side == "LONG" else "🔴"
+    bar = "█" * int(sc) + "░" * (9 - int(sc))
     msg = (
-        f"{side} {SYMBOL} @ {c:.3f}\n"
-        f"SL: {sl:.3f} ({sl_pct:.2f}%)\n"
-        f"TP: {tp:.3f} ({tp_pct:.2f}%)\n"
-        f"Qty: {qty:.3f} SOL (Notional ${qty*c:.2f}, Margin ${qty*c/LEVERAGE:.2f})\n"
-        f"Risk: ${risk_usd:.2f} / Reward: ${risk_usd*RR_FIXED:.2f}\n"
-        f"Fees: ~{cost_pct:.0f}% of risk | Score: {sc}/9 | {trigs}\n"
-        f"Alert {state['alerts_today']}/{MAX_TRADES_DAY} today"
+        f"{emoji} <b>{side} {SYMBOL}</b>\n"
+        f"<code>{trigs}</code> • Score: <b>{sc}/9</b> <code>{bar}</code>\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"📍 <b>Entry:</b> <code>{c:.3f}</code>\n"
+        f"🛑 <b>SL:</b> <code>{sl:.3f}</code> (-{sl_pct:.2f}%)\n"
+        f"🎯 <b>TP:</b> <code>{tp:.3f}</code> (+{tp_pct:.2f}%)\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"📦 <b>Qty:</b> <code>{qty:.3f}</code> SOL\n"
+        f"💵 <b>Notional:</b> ${qty*c:.2f} | <b>Margin:</b> ${qty*c/LEVERAGE:.2f}\n"
+        f"⚖️ <b>Risk:</b> ${risk_usd:.2f} → <b>Reward:</b> ${risk_usd*RR_FIXED:.2f}\n"
+        f"🧾 <b>Fees:</b> ~{cost_pct:.0f}% of risk • Alert <b>{state['alerts_today']}/{MAX_TRADES_DAY}</b>\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"<i>⏱ 1 trade at a time • 24h time stop</i>"
     )
     print(msg)
     send_telegram(msg)
