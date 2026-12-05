@@ -65,9 +65,17 @@ def save_state(st: dict):
 def fetch_klines(symbol: str, interval: str, limit: int = 350) -> pd.DataFrame:
     url = "https://open-api.bingx.com/openApi/swap/v3/quote/klines"
     params = {"symbol": symbol, "interval": interval, "limit": limit}
-    r = requests.get(url, params=params, timeout=15)
-    r.raise_for_status()
-    raw = r.json().get("data", [])
+    raw = []
+    for attempt in range(4):
+        try:
+            r = requests.get(url, params=params, timeout=15)
+            r.raise_for_status()
+            raw = r.json().get("data", [])
+            if raw:
+                break
+        except Exception:
+            pass
+        time.sleep(2 * (attempt + 1))
     if not raw:
         raise ValueError(f"Empty klines returned for {symbol} {interval}")
 
