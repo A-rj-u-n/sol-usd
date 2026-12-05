@@ -176,7 +176,7 @@ def evaluate_signal():
         return
 
     # Fetch 15m, 1h, 4h (1.1s spacing to respect BingX 1 req/s rate limit)
-    df = fetch_klines(SYMBOL, "15m", limit=350)
+    df = fetch_klines(SYMBOL, "15m", limit=1000)
     bar_ts = int(df["ts"].iloc[-1])
 
     # Cooldown check (5 bars x 15m = 4,500,000 ms)
