@@ -5,6 +5,7 @@ import tracker
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", ""))
+ALL_TRIGGERS = ["PB", "BO", "ST", "MC", "RV", "SQ", "AV"]
 
 GUARDRAILS = {
     "min_score": (1, 9, int, "strategy"),
@@ -150,20 +151,40 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
 
         elif cmd == "/config":
             r, s = config["risk"], config["strategy"]
+            enabled = set(s.get("enabled_triggers", []))
+            trig_status = " ".join(f"{t}:{'✅' if t in enabled else '❌'}" for t in ALL_TRIGGERS)
             send_telegram(
                 f"⚙️ <b>Current Config</b>\n"
                 f"• <code>min_score</code>: {s['min_score']} | <code>mtf_mode</code>: {s['mtf_mode']}\n"
-                f"• <code>triggers</code>: {', '.join(s['enabled_triggers'])}\n"
+                f"• <b>Triggers:</b> <code>{trig_status}</code>\n"
                 f"• <code>exit_mode</code>: {r['exit_mode']} | <code>rr_fixed</code>: {r['rr_fixed']}\n"
                 f"• <code>leverage</code>: {r['leverage']}x | <code>max_trades_day</code>: {r['max_trades_day']}\n"
                 f"• <code>cd_win/cd_loss</code>: {r['cd_win']}/{r['cd_loss']} bars\n\n"
-                f"<i>Change with: /set min_score 7</i>"
+                f"<i>Toggle: /toggle SQ • Set: /set min_score 7</i>"
             )
 
         elif cmd == "/pause":
             state["paused"] = True
             state_changed = True
             send_telegram("⏸ Scanner <b>paused</b>. Send /resume to restart.")
+
+        elif cmd == "/toggle" and len(parts) == 2:
+            trig = parts[1].upper()
+            if trig not in ALL_TRIGGERS:
+                send_telegram(f"❌ Unknown strategy <code>{trig}</code>. Use: {', '.join(ALL_TRIGGERS)}")
+                continue
+            enabled = config.setdefault("strategy", {}).setdefault("enabled_triggers", ["PB", "BO", "ST", "MC"])
+            if trig in enabled:
+                enabled.remove(trig)
+                state_msg = "OFF"
+            else:
+                enabled.append(trig)
+                state_msg = "ON"
+            config_changed = True
+            send_telegram(
+                f"🔁 Strategy <code>{trig}</code> is now <b>{state_msg}</b>.\n"
+                f"Active: <code>{', '.join(enabled) or 'none'}</code>"
+            )
 
         elif cmd == "/resume":
             state["paused"] = False
