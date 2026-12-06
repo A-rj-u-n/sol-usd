@@ -10,8 +10,11 @@ import indicators
 import telegram_bot
 import tracker
 
-CONFIG_FILE = "config.json"
-STATE_FILE = "bot_state.json"
+#CONFIG_FILE = "config.json"
+#STATE_FILE = "bot_state.json"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
 
 
 def load_json(path: str, default: dict) -> dict:
@@ -28,15 +31,22 @@ def save_json(path: str, data: dict) -> None:
 
 def load_state(initial_capital: float = 50.0) -> dict:
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    st = load_json(
-        STATE_FILE,
-        {
-            "day": today, "alerts_today": 0, "losses_today": 0,
-            "equity": initial_capital, "day_start_equity": initial_capital,
-            "last_exit_ts": 0, "last_was_loss": False,
-            "paused": False, "last_update_id": 0, "last_context": {},
-        },
-    )
+    defaults = {
+        "day": today,
+        "alerts_today": 0,
+        "losses_today": 0,
+        "equity": initial_capital,
+        "day_start_equity": initial_capital,
+        "last_exit_ts": 0,
+        "last_was_loss": False,
+        "paused": False,
+        "last_update_id": 0,
+        "last_context": {},
+    }
+    st = load_json(STATE_FILE, defaults)
+    for k, v in defaults.items():
+        st.setdefault(k, v if not isinstance(v, dict) else dict(v))
+
     if st.get("day") != today:
         st["day"] = today
         st["alerts_today"] = 0
