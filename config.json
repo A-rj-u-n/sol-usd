@@ -1,0 +1,29 @@
+{
+  "symbols": ["SOL-USDT"],
+  "timeframes": {
+    "entry": "15m",
+    "htf_1": "1h",
+    "htf_2": "4h"
+  },
+  "kline_limits": {
+    "15m": 1000,
+    "1h": 250,
+    "4h": 250
+  },
+  "risk": {
+    "leverage": 10,
+    "rr_fixed": 3.0,
+    "max_trades_day": 5,
+    "cooldown_bars": 5,
+    "time_stop_hours": 24
+  },
+  "strategy": {
+    "min_score": 6
+  },
+  "api": {
+    "bingx_base_url": "https://open-api.bingx.com",
+    "max_retries": 4,
+    "request_spacing_sec": 1.1,
+    "timeout_sec": 15
+  }
+}
