@@ -77,6 +77,13 @@ def supertrend_dir(df: pd.DataFrame, factor: float = 3.0, length: int = 10) -> p
     return pd.Series(direction, index=df.index)
 
 
+def linreg_last(series: pd.Series, length: int) -> float:
+    y = series.iloc[-length:].to_numpy()
+    x = np.arange(length)
+    slope, intercept = np.polyfit(x, y, 1)
+    return float(slope * (length - 1) + intercept)
+
+
 def linreg_slope(series: pd.Series, length: int = 100) -> float:
     y = series.iloc[-length:].to_numpy()
     slope, _ = np.polyfit(np.arange(length), y, 1)
@@ -88,13 +95,41 @@ def percentrank(series: pd.Series, length: int = 100) -> float:
     return float(np.sum(window[:-1] <= window[-1]) / (length - 1) * 100)
 
 
-def compute_htf_context(df: pd.DataFrame) -> tuple[int, float]:
-    e1 = ema(df["close"], 20).iloc[-1]
-    e2 = ema(df["close"], 50).iloc[-1]
+def compute_htf_context(df: pd.DataFrame, fast_len: int = 20, slow_len: int = 50) -> tuple[int, float, float]:
+    e1 = ema(df["close"], fast_len).iloc[-1]
+    e2 = ema(df["close"], slow_len).iloc[-1]
     c = df["close"].iloc[-1]
     r = rsi(df["close"], 14).iloc[-1]
+    _, _, ax = dmi_adx(df, 14)
     direction = 1 if (c > e1 and e1 > e2) else (-1 if (c < e1 and e1 < e2) else 0)
-    return direction, float(r)
+    return direction, float(r), float(ax.iloc[-1])
+
+
+def _anchored_vwaps(df: pd.DataFrame, lb50: int) -> tuple[float, float]:
+    hlc3 = (df["high"] + df["low"] + df["close"]) / 3.0
+    vol = df["volume"].to_numpy()
+    lows = df["low"].to_numpy()
+    highs = df["high"].to_numpy()
+    roll_lo = df["low"].rolling(lb50, min_periods=1).min().to_numpy()
+    roll_hi = df["high"].rolling(lb50, min_periods=1).max().to_numpy()
+
+    pv_l = v_l = pv_s = v_s = 0.0
+    for i in range(len(df)):
+        if lows[i] <= roll_lo[i]:
+            pv_l = hlc3.iloc[i] * vol[i]
+            v_l = vol[i]
+        else:
+            pv_l += hlc3.iloc[i] * vol[i]
+            v_l += vol[i]
+
+        if highs[i] >= roll_hi[i]:
+            pv_s = hlc3.iloc[i] * vol[i]
+            v_s = vol[i]
+        else:
+            pv_s += hlc3.iloc[i] * vol[i]
+            v_s += vol[i]
+
+    return (pv_l / v_l if v_l > 0 else np.nan), (pv_s / v_s if v_s > 0 else np.nan)
 
 
 # ═══════════════════════════ SIGNAL EVALUATION ═══════════════════════════
@@ -102,43 +137,64 @@ def evaluate_bar(
     df_15m: pd.DataFrame,
     dir1: int,
     rsi1: float,
+    adx1: float,
     dir2: int,
+    rsi2: float,
+    adx2: float,
+    btc_dir: int,
     config: dict,
+    equity: float,
 ) -> dict:
-    """
-    Evaluates the latest closed 15m bar.
-    Returns a dict with 'signal' (dict or None) and 'reason' (status log string).
-    """
     strat = config.get("strategy", {})
     risk = config.get("risk", {})
 
-    min_score = strat.get("min_score", 6)
-    enabled_triggers = set(strat.get("enabled_triggers", ["PB", "BO", "ST", "MC"]))
-    atr_rank_lo = strat.get("atr_rank_lo", 15.0)
-    atr_rank_hi = strat.get("atr_rank_hi", 95.0)
+    min_score = strat.get("min_score", 7)
+    enabled = set(strat.get("enabled_triggers", ["PB", "BO", "ST", "MC"]))
+    mtf_mode = strat.get("mtf_mode", "Strict")
+    btc_mode = strat.get("btc_mode", "Off")
+    htf_rsi_max = strat.get("htf_rsi_max", 75.0)
+    ema_f_len = strat.get("ema_fast", 21)
+    ema_m_len = strat.get("ema_mid", 50)
+    ema_s_len = strat.get("ema_slow", 200)
+    rsi_max_l = strat.get("rsi_max_l", 70.0)
+    rsi_min_s = strat.get("rsi_min_s", 30.0)
+    adx_min = strat.get("adx_min", 20.0)
+    bo_vol_mult = strat.get("bo_vol_mult", 1.3)
+    sqz_min_bars = strat.get("sqz_min_bars", 6)
+    lb50 = strat.get("lb50", 50)
+    lb100 = strat.get("lb100", 100)
     room_atr = strat.get("room_atr", 1.5)
-    adx_min = strat.get("adx_min", 18.0)
-    bo_vol_mult = strat.get("bo_vol_mult", 1.5)
-    htf_rsi_max = strat.get("htf_rsi_max", 70.0)
+    atr_rank_lo = strat.get("atr_rank_lo", 25.0)
+    atr_rank_hi = strat.get("atr_rank_hi", 95.0)
+    stop_mode = strat.get("stop_mode", "Swing")
+    sl_mult = strat.get("sl_mult", 1.5)
     swing_len = strat.get("swing_len", 10)
-    min_stop_atr = strat.get("min_stop_atr", 0.8)
-    max_stop_atr = strat.get("max_stop_atr", 2.5)
+    min_stop_atr = strat.get("min_stop_atr", 1.0)
+    max_stop_atr = strat.get("max_stop_atr", 3.0)
 
     leverage = risk.get("leverage", 10)
-    rr_fixed = risk.get("rr_fixed", 3.0)
-    risk_usd_target = risk.get("risk_usd", 2.0)
+    exit_mode = risk.get("exit_mode", "Fixed R:R")
+    fixed_mode = exit_mode == "Fixed R:R"
+    rr_fixed = risk.get("rr_fixed", 2.0)
+    tp1_r = risk.get("tp1_r", 1.0)
+    tp2_r = risk.get("tp2_r", 2.5)
+    tp1_pct = risk.get("tp1_pct", 60)
+    risk_usd_target = risk.get("risk_usd", 5.0)
     margin_usd = risk.get("margin_usd", 10.0)
-    max_stop_pct = risk.get("max_stop_pct", 3.5)
-    liq_safety = risk.get("liq_safety", 0.6)
+    max_stop_pct = risk.get("max_stop_pct", 2.0)
+    liq_safety = risk.get("liq_safety", 0.5)
+    allow_long = risk.get("allow_long", True)
+    allow_short = risk.get("allow_short", True)
     fee_pct_side = risk.get("fee_pct_side", 0.05)
-    slip_ticks = risk.get("slip_ticks", 2)
+    fee_usd_side = risk.get("fee_usd_side", 0.0)
+    slip_ticks = risk.get("slip_ticks", 3)
     mintick = risk.get("mintick", 0.001)
     use_cost_filter = risk.get("use_cost_filter", True)
-    max_cost_pct = risk.get("max_cost_pct", 25.0)
+    max_cost_pct = risk.get("max_cost_pct", 15.0)
 
-    emaF = ema(df_15m["close"], 21)
-    emaM = ema(df_15m["close"], 50)
-    emaS = ema(df_15m["close"], 200)
+    emaF = ema(df_15m["close"], ema_f_len)
+    emaM = ema(df_15m["close"], ema_m_len)
+    emaS = ema(df_15m["close"], ema_s_len)
     rsi15 = rsi(df_15m["close"], 14)
     atr15 = atr(df_15m, 14)
     diP, diM, adx15 = dmi_adx(df_15m, 14)
@@ -146,27 +202,25 @@ def evaluate_bar(
     macdL = ema(df_15m["close"], 12) - ema(df_15m["close"], 26)
     macdSg = ema(macdL, 9)
     stDir = supertrend_dir(df_15m, 3.0, 10)
+    bbBasis = df_15m["close"].rolling(20).mean()
+    bbDev = 2.0 * df_15m["close"].rolling(20).std(ddof=0)
+    bbUp = bbBasis + bbDev
+    bbLo = bbBasis - bbDev
 
     c, o = float(df_15m["close"].iloc[-1]), float(df_15m["open"].iloc[-1])
     c_p = float(df_15m["close"].iloc[-2])
+    h, l = float(df_15m["high"].iloc[-1]), float(df_15m["low"].iloc[-1])
     v = float(df_15m["volume"].iloc[-1])
     a = float(atr15.iloc[-1])
+    atr_rank = percentrank(atr15, lb100)
+    regime_ok = atr_rank_lo <= atr_rank <= atr_rank_hi
 
-    # Volatility regime gate
-    atr_rank = percentrank(atr15, 100)
-    if not (atr_rank_lo <= atr_rank <= atr_rank_hi):
-        return {
-            "signal": None,
-            "reason": f"Skipped: ATR rank {atr_rank:.1f} outside [{atr_rank_lo}, {atr_rank_hi}]",
-        }
-
-    # Lookbacks
-    hi50p = df_15m["high"].iloc[-51:-1].max()
-    lo50p = df_15m["low"].iloc[-51:-1].min()
-    mid50 = (df_15m["high"].iloc[-50:].max() + df_15m["low"].iloc[-50:].min()) / 2
-    hi100p = df_15m["high"].iloc[-101:-1].max()
-    lo100p = df_15m["low"].iloc[-101:-1].min()
-    slope = linreg_slope(df_15m["close"], 100)
+    hi50p = df_15m["high"].iloc[-(lb50 + 1):-1].max()
+    lo50p = df_15m["low"].iloc[-(lb50 + 1):-1].min()
+    mid50 = (df_15m["high"].iloc[-lb50:].max() + df_15m["low"].iloc[-lb50:].min()) / 2
+    hi100p = df_15m["high"].iloc[-(lb100 + 1):-1].max()
+    lo100p = df_15m["low"].iloc[-(lb100 + 1):-1].min()
+    slope = linreg_slope(df_15m["close"], lb100)
 
     roomL = (c > hi100p) or ((hi100p - c) >= room_atr * a)
     roomS = (c < lo100p) or ((c - lo100p) >= room_atr * a)
@@ -177,89 +231,124 @@ def evaluate_bar(
         else (-1 if (emaF.iloc[-1] < emaM.iloc[-1] and c < emaS.iloc[-1]) else 0)
     )
 
-    # Confluence Scores (max 9)
-    scoreL = sum(
-        [
-            trend15 == 1,
-            dir1 == 1,
-            dir2 == 1,
-            48 < rsi15.iloc[-1] < 70,
-            adx15.iloc[-1] > adx_min and diP.iloc[-1] > diM.iloc[-1],
-            volSup,
-            slope > 0,
-            roomL,
-            c > mid50,
-        ]
-    )
-    scoreS = sum(
-        [
-            trend15 == -1,
-            dir1 == -1,
-            dir2 == -1,
-            30 < rsi15.iloc[-1] < 52,
-            adx15.iloc[-1] > adx_min and diM.iloc[-1] > diP.iloc[-1],
-            volSup,
-            slope < 0,
-            roomS,
-            c < mid50,
-        ]
-    )
+    scoreL = int(sum([
+        trend15 == 1, dir1 == 1, dir2 == 1,
+        48 < rsi15.iloc[-1] < rsi_max_l,
+        adx15.iloc[-1] > adx_min and diP.iloc[-1] > diM.iloc[-1],
+        volSup, slope > 0, roomL, c > mid50,
+    ]))
+    scoreS = int(sum([
+        trend15 == -1, dir1 == -1, dir2 == -1,
+        rsi_min_s < rsi15.iloc[-1] < 52,
+        adx15.iloc[-1] > adx_min and diM.iloc[-1] > diP.iloc[-1],
+        volSup, slope < 0, roomS, c < mid50,
+    ]))
 
-    # 4 Active Triggers (PB, BO, ST, MC)
-    t1L = (
-        (c_p <= emaF.iloc[-2] and c > emaF.iloc[-1])
-        and emaF.iloc[-1] > emaM.iloc[-1] > emaS.iloc[-1]
-        and c > o
-    )
-    t1S = (
-        (c_p >= emaF.iloc[-2] and c < emaF.iloc[-1])
-        and emaF.iloc[-1] < emaM.iloc[-1] < emaS.iloc[-1]
-        and c < o
-    )
+    context = {
+        "price": c,
+        "atr": a,
+        "trend15": trend15,
+        "dir1": dir1,
+        "dir2": dir2,
+        "rsi15": float(rsi15.iloc[-1]),
+        "rsi1": rsi1,
+        "rsi2": rsi2,
+        "adx15": float(adx15.iloc[-1]),
+        "adx1": adx1,
+        "adx2": adx2,
+        "scoreL": scoreL,
+        "scoreS": scoreS,
+        "atr_rank": atr_rank,
+        "regime_ok": regime_ok,
+        "regime": "Vol filter blocks" if not regime_ok else ("Trending" if adx15.iloc[-1] > adx_min else "Ranging / weak"),
+        "btc_dir": btc_dir,
+    }
+
+    if not regime_ok:
+        return {
+            "signal": None,
+            "context": context,
+            "reason": f"Skipped: ATR rank {atr_rank:.1f} outside [{atr_rank_lo}, {atr_rank_hi}]",
+        }
+
+    # 7 Triggers (PB, BO, ST, MC, RV, SQ, AV)
+    t1L = (c_p <= emaF.iloc[-2] and c > emaF.iloc[-1]) and emaF.iloc[-1] > emaM.iloc[-1] > emaS.iloc[-1] and c > o
+    t1S = (c_p >= emaF.iloc[-2] and c < emaF.iloc[-1]) and emaF.iloc[-1] < emaM.iloc[-1] < emaS.iloc[-1] and c < o
     t2L = c > hi50p and v > volMA.iloc[-1] * bo_vol_mult and (c - o) > a * 0.4
     t2S = c < lo50p and v > volMA.iloc[-1] * bo_vol_mult and (o - c) > a * 0.4
     t3L = (stDir.iloc[-1] - stDir.iloc[-2]) < 0
     t3S = (stDir.iloc[-1] - stDir.iloc[-2]) > 0
-    t4L = (
-        (macdL.iloc[-2] <= macdSg.iloc[-2] and macdL.iloc[-1] > macdSg.iloc[-1])
-        and macdL.iloc[-1] < 0
-        and c > emaS.iloc[-1]
-    )
-    t4S = (
-        (macdL.iloc[-2] >= macdSg.iloc[-2] and macdL.iloc[-1] < macdSg.iloc[-1])
-        and macdL.iloc[-1] > 0
-        and c < emaS.iloc[-1]
-    )
+    t4L = (macdL.iloc[-2] <= macdSg.iloc[-2] and macdL.iloc[-1] > macdSg.iloc[-1]) and macdL.iloc[-1] < 0 and c > emaS.iloc[-1]
+    t4S = (macdL.iloc[-2] >= macdSg.iloc[-2] and macdL.iloc[-1] < macdSg.iloc[-1]) and macdL.iloc[-1] > 0 and c < emaS.iloc[-1]
+    t5L = (c_p <= bbLo.iloc[-2] and c > bbLo.iloc[-1]) and rsi15.iloc[-1] < 40 and c > o
+    t5S = (c_p >= bbUp.iloc[-2] and c < bbUp.iloc[-1]) and rsi15.iloc[-1] > 60 and c < o
 
-    mtfOkL = dir1 == 1 and dir2 == 1
-    mtfOkS = dir1 == -1 and dir2 == -1
+    # SQ: Squeeze breakout
+    kcMid = ema(df_15m["close"], 20)
+    kcAtr = atr(df_15m, 20)
+    sqzOn = (bbLo > kcMid - 1.5 * kcAtr) & (bbUp < kcMid + 1.5 * kcAtr)
+    sqz_run_prev = 0
+    for val in reversed(sqzOn.iloc[:-1].to_numpy()):
+        if val:
+            sqz_run_prev += 1
+        else:
+            break
+    sqz_fire = (not bool(sqzOn.iloc[-1])) and (sqz_run_prev >= sqz_min_bars)
+    mid_donch = (df_15m["high"].rolling(20).max() + df_15m["low"].rolling(20).min()) / 2.0
+    sqz_src = df_15m["close"] - (mid_donch + bbBasis) / 2.0
+    sqz_mom = linreg_last(sqz_src, 20)
+    sqz_mom_p = linreg_last(sqz_src.iloc[:-1], 20)
+    t6L = sqz_fire and sqz_mom > 0 and sqz_mom > sqz_mom_p and c > bbBasis.iloc[-1]
+    t6S = sqz_fire and sqz_mom < 0 and sqz_mom < sqz_mom_p and c < bbBasis.iloc[-1]
+
+    # AV: Anchored VWAP pullback
+    avwapL, avwapS = _anchored_vwaps(df_15m, lb50)
+    t7L = not np.isnan(avwapL) and l <= avwapL and c > avwapL and c > o and emaF.iloc[-1] > emaM.iloc[-1]
+    t7S = not np.isnan(avwapS) and h >= avwapS and c < avwapS and c < o and emaF.iloc[-1] < emaM.iloc[-1]
+
+    # Gates
+    mtfOkL = mtf_mode == "Off" or (dir1 == 1 and dir2 == 1 if mtf_mode == "Strict" else (dir2 == 1 and dir1 >= 0))
+    mtfOkS = mtf_mode == "Off" or (dir1 == -1 and dir2 == -1 if mtf_mode == "Strict" else (dir2 == -1 and dir1 <= 0))
+    btcOkL = btc_mode == "Off" or (btc_dir == 1 if btc_mode == "BTC trend agrees" else btc_dir >= 0)
+    btcOkS = btc_mode == "Off" or (btc_dir == -1 if btc_mode == "BTC trend agrees" else btc_dir <= 0)
     htfOkL = rsi1 < htf_rsi_max
     htfOkS = rsi1 > (100 - htf_rsi_max)
+    range_regime = adx15.iloc[-1] < adx_min and adx1 < 25
 
-    long_trigs = [
-        name for name, cond in [("PB", t1L), ("BO", t2L), ("ST", t3L), ("MC", t4L)]
-        if cond and name in enabled_triggers
-    ]
-    short_trigs = [
-        name for name, cond in [("PB", t1S), ("BO", t2S), ("ST", t3S), ("MC", t4S)]
-        if cond and name in enabled_triggers
-    ]
+    trend_trigs_L = [n for n, cond in [("PB", t1L), ("BO", t2L), ("ST", t3L), ("MC", t4L), ("SQ", t6L), ("AV", t7L)] if cond and n in enabled]
+    trend_trigs_S = [n for n, cond in [("PB", t1S), ("BO", t2S), ("ST", t3S), ("MC", t4S), ("SQ", t6S), ("AV", t7S)] if cond and n in enabled]
+
+    trendLong = allow_long and bool(trend_trigs_L) and scoreL >= min_score and mtfOkL and htfOkL and btcOkL
+    trendShort = allow_short and bool(trend_trigs_S) and scoreS >= min_score and mtfOkS and htfOkS and btcOkS
+    rangeLong = allow_long and ("RV" in enabled) and t5L and range_regime and htfOkL and btcOkL
+    rangeShort = allow_short and ("RV" in enabled) and t5S and range_regime and htfOkS and btcOkS
 
     side = None
-    if long_trigs and scoreL >= min_score and mtfOkL and htfOkL:
-        side, sc, trigs = "LONG", scoreL, " ".join(long_trigs)
+    if trendLong or rangeLong:
+        side = "LONG"
+        sc = scoreL
+        trigs = " ".join(trend_trigs_L) if trendLong else "RV"
         swing_lo = float(df_15m["low"].iloc[-swing_len:].min())
-        dist = min(max(c - swing_lo + 0.2 * a, min_stop_atr * a), max_stop_atr * a)
-        sl, tp = c - dist, c + dist * rr_fixed
-    elif short_trigs and scoreS >= min_score and mtfOkS and htfOkS:
-        side, sc, trigs = "SHORT", scoreS, " ".join(short_trigs)
+        dist = a * sl_mult if stop_mode == "ATR" else min(max(c - swing_lo + 0.2 * a, min_stop_atr * a), max_stop_atr * a)
+        sl = c - dist
+        m1 = rr_fixed if fixed_mode else tp1_r
+        m2 = rr_fixed if fixed_mode else tp2_r
+        tp1, tp2 = c + dist * m1, c + dist * m2
+    elif trendShort or rangeShort:
+        side = "SHORT"
+        sc = scoreS
+        trigs = " ".join(trend_trigs_S) if trendShort else "RV"
         swing_hi = float(df_15m["high"].iloc[-swing_len:].max())
-        dist = min(max(swing_hi - c + 0.2 * a, min_stop_atr * a), max_stop_atr * a)
-        sl, tp = c + dist, c - dist * rr_fixed
+        dist = a * sl_mult if stop_mode == "ATR" else min(max(swing_hi - c + 0.2 * a, min_stop_atr * a), max_stop_atr * a)
+        sl = c + dist
+        m1 = rr_fixed if fixed_mode else tp1_r
+        m2 = rr_fixed if fixed_mode else tp2_r
+        tp1, tp2 = c - dist * m1, c - dist * m2
 
     if not side:
         return {
             "signal": None,
+            "context": context,
             "reason": f"No signal | 15m/1h/4h: {trend15}/{dir1}/{dir2} | L:{scoreL}/9 S:{scoreS}/9",
         }
 
@@ -269,33 +358,42 @@ def evaluate_bar(
     if sl_pct > stop_limit_pct:
         return {
             "signal": None,
+            "context": context,
             "reason": f"{side} skipped: SL {sl_pct:.2f}% > max {stop_limit_pct:.2f}%",
         }
 
-    qty = min(risk_usd_target / dist, margin_usd * leverage / c)
-    cost = 2 * (qty * c * fee_pct_side / 100 + slip_ticks * mintick * qty)
+    margin_avail = min(margin_usd, max(equity, 1.0))
+    qty = min(risk_usd_target / dist, margin_avail * leverage / c)
+    cost = 2 * (qty * c * fee_pct_side / 100 + fee_usd_side + slip_ticks * mintick * qty)
     risk_usd = qty * dist
-    cost_pct = (cost / risk_usd) * 100
+    cost_pct = (cost / risk_usd) * 100 if risk_usd > 0 else 999.0
     if use_cost_filter and cost_pct > max_cost_pct:
         return {
             "signal": None,
+            "context": context,
             "reason": f"{side} skipped: Cost {cost_pct:.1f}% > {max_cost_pct}%",
         }
 
-    tp_pct = abs(tp - c) / c * 100
+    reward_mult = rr_fixed if fixed_mode else (tp1_pct / 100.0 * tp1_r + (100 - tp1_pct) / 100.0 * tp2_r)
+    tp_pct = abs((tp2 if fixed_mode else tp1) - c) / c * 100
+
     return {
         "signal": {
             "side": side,
-            "score": int(sc),
+            "score": sc,
             "triggers": trigs,
             "entry": c,
             "sl": sl,
-            "tp": tp,
+            "tp1": tp1,
+            "tp2": tp2,
             "sl_pct": sl_pct,
             "tp_pct": tp_pct,
             "qty": qty,
             "risk_usd": risk_usd,
+            "reward_usd": risk_usd * reward_mult,
             "cost_pct": cost_pct,
+            "exit_mode": exit_mode,
         },
+        "context": context,
         "reason": "SIGNAL",
     }
