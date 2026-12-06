@@ -36,3 +36,29 @@
 ## Changelog
 - **v1.0:** Single-file `sol_usd.py` live on GitHub Actions + `cron-job.org` with HTML Telegram alerts and 4-attempt API retry.
 - **v2.0 (In Progress):** Modular refactor on `refactor` branch with `config.json` and automated `trades.csv` outcome tracking.
+
+## Deployment & Runtime Architecture
+
+### 1. Hosting Environment
+* **Platform:** Oracle Cloud Infrastructure (OCI) Ubuntu VM (Always Free tier).
+* **Resources:** 1 GB RAM + 2 GB swap file (typical bot footprint: ~50 MB RAM, 0 B swap).
+* **Python Runtime:** Isolated virtual environment at `~/sol-usd/.venv`.
+* **GitHub Actions:** Disabled to prevent duplicate alerts and Telegram `409 Conflict` polling errors.
+
+---
+
+### 2. Process Management (`systemd`)
+The bot runs 24/7 in the background as a managed `systemd` service (`/etc/systemd/system/sol-bot.service`), configured to auto-restart on crash or VM reboot.
+
+* **Service Name:** `sol-bot`
+* **Entry Point:** `~/sol-usd/.venv/bin/python ~/sol-usd/main.py`
+* **Environment Injection:** Loads credentials automatically via `EnvironmentFile=/home/ubuntu/sol-usd/.env`.
+
+---
+
+### 3. Secrets & Configuration (`.env`)
+Credentials are stored locally on the VM (never committed to GitHub) at `~/sol-usd/.env` with restricted permissions (`chmod 600`):
+
+```env
+TELEGRAM_TOKEN=<bot_token_from_botfather>
+TELEGRAM_CHAT_ID=<numeric_chat_id>
