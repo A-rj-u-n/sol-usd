@@ -42,6 +42,7 @@ def run_once() -> None:
     now_str = datetime.now(timezone.utc).strftime("%H:%M")
     config = load_json(CONFIG_FILE, {})
     state = load_state()
+    notify_on_close = config.get("notifications", {}).get("notify_on_close", True)
 
     # 1. Process any Telegram /commands
     cfg_changed, state_changed = telegram_bot.process_commands(config, state)
@@ -72,7 +73,14 @@ def run_once() -> None:
         closed = tracker.grade_open_trades(symbol, df_15m, time_stop_hours=time_stop_hours)
         for tr in closed:
             print(f"[{now_str}] Graded {tr['signal_id']}: {tr['status']} ({tr['r_multiple']}R)")
-
+            if notify_on_close:
+                icon = "✅" if tr["status"] == "TP_HIT" else ("🛑" if tr["status"] == "SL_HIT" else "⏱")
+                telegram_bot.send_telegram(
+                    f"{icon} <b>TRADE CLOSED — {tr['symbol']}</b>\n"
+                    f"Side: <b>{tr['side']}</b> ({tr['trigger']}) • Result: <b>{tr['status']}</b>\n"
+                    f"Entry: <code>{tr['entry']}</code> → Exit: <code>{tr['exit_price']}</code>\n"
+                    f"R-Multiple: <b>{tr['r_multiple']}R</b>"
+                )
         # 3. Daily limit & cooldown checks
         if state["alerts_today"] >= max_trades_day:
             print(f"[{now_str}] Locked: reached {max_trades_day} alerts today.")

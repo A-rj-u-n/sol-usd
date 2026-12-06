@@ -113,6 +113,7 @@ def evaluate_bar(
     risk = config.get("risk", {})
 
     min_score = strat.get("min_score", 6)
+    enabled_triggers = set(strat.get("enabled_triggers", ["PB", "BO", "ST", "MC"]))
     atr_rank_lo = strat.get("atr_rank_lo", 15.0)
     atr_rank_hi = strat.get("atr_rank_hi", 95.0)
     room_atr = strat.get("room_atr", 1.5)
@@ -235,8 +236,14 @@ def evaluate_bar(
     htfOkL = rsi1 < htf_rsi_max
     htfOkS = rsi1 > (100 - htf_rsi_max)
 
-    long_trigs = [name for name, cond in [("PB", t1L), ("BO", t2L), ("ST", t3L), ("MC", t4L)] if cond]
-    short_trigs = [name for name, cond in [("PB", t1S), ("BO", t2S), ("ST", t3S), ("MC", t4S)] if cond]
+    long_trigs = [
+        name for name, cond in [("PB", t1L), ("BO", t2L), ("ST", t3L), ("MC", t4L)]
+        if cond and name in enabled_triggers
+    ]
+    short_trigs = [
+        name for name, cond in [("PB", t1S), ("BO", t2S), ("ST", t3S), ("MC", t4S)]
+        if cond and name in enabled_triggers
+    ]
 
     side = None
     if long_trigs and scoreL >= min_score and mtfOkL and htfOkL:

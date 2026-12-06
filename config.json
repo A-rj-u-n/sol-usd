@@ -13,12 +13,34 @@
   "risk": {
     "leverage": 10,
     "rr_fixed": 3.0,
+    "risk_usd": 2.0,
+    "margin_usd": 10.0,
     "max_trades_day": 5,
     "cooldown_bars": 5,
-    "time_stop_hours": 24
+    "time_stop_hours": 24,
+    "max_stop_pct": 3.5,
+    "liq_safety": 0.6,
+    "fee_pct_side": 0.05,
+    "slip_ticks": 2,
+    "mintick": 0.001,
+    "use_cost_filter": true,
+    "max_cost_pct": 25.0
   },
   "strategy": {
-    "min_score": 6
+    "min_score": 6,
+    "enabled_triggers": ["PB", "BO", "ST", "MC"],
+    "atr_rank_lo": 15.0,
+    "atr_rank_hi": 95.0,
+    "room_atr": 1.5,
+    "adx_min": 18.0,
+    "bo_vol_mult": 1.5,
+    "htf_rsi_max": 70.0,
+    "swing_len": 10,
+    "min_stop_atr": 0.8,
+    "max_stop_atr": 2.5
+  },
+  "notifications": {
+    "notify_on_close": true
   },
   "api": {
     "bingx_base_url": "https://open-api.bingx.com",
