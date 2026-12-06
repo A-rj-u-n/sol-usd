@@ -154,11 +154,22 @@ if __name__ == "__main__":
         run_once()
     else:
         print("Started modular MTF Scanner...")
+        next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
         while True:
-            now = time.time()
-            next_run = (math.floor(now / 900) + 1) * 900 + 3
-            time.sleep(max(1, next_run - now))
             try:
-                run_once()
+                # Poll Telegram commands every 3 seconds
+                config = load_json(CONFIG_FILE, {})
+                state = load_state()
+                cfg_changed, state_changed = telegram_bot.process_commands(config, state)
+                if cfg_changed:
+                    save_json(CONFIG_FILE, config)
+                if state_changed:
+                    save_json(STATE_FILE, state)
+
+                # Run full market scan on the 15-minute candle close
+                if time.time() >= next_scan:
+                    run_once()
+                    next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
             except Exception as e:
                 print(f"[ERROR] {e}")
+            time.sleep(3)
