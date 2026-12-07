@@ -4,6 +4,7 @@ import os
 import time
 import requests
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 import backtester
 import bingx_api
 import charting
@@ -226,7 +227,7 @@ def _status_view(config: dict, state: dict) -> tuple[str, dict]:
     open_tr = tracker.get_open_trade(sym)
     pos_txt = f"{open_tr['side']} {open_tr['qty']} @ {open_tr['entry']} (SL {open_tr['sl']})" if open_tr else "FLAT"
     paused = state.get("paused", False)
-    refreshed_utc = datetime.now(timezone.ist).strftime("%H:%M:%S UTC")
+    refreshed_utc = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%H:%M:%S UTC")
     text = (
         f"🤖 <b>SOL-MTF v5.2 Status:</b> {'⏸ PAUSED' if paused else '✅ ACTIVE'}\n"
         f"📈 <b>Trend 15m/1h/4h:</b> {_arrow(ctx.get('trend15', 0))} {_arrow(ctx.get('dir1', 0))} {_arrow(ctx.get('dir2', 0))} ({config['strategy'].get('mtf_mode', 'Strict')})\n"
