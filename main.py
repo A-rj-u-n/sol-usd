@@ -183,7 +183,7 @@ def run_once() -> None:
             alert_fmt=notif_cfg.get("alert_fmt", "Text"),
         )
         print(msg)
-        telegram_bot.send_telegram(msg)
+        telegram_bot.send_telegram(msg, reply_markup=telegram_bot.signal_keyboard(sig))
 
 
 if __name__ == "__main__":
@@ -191,6 +191,7 @@ if __name__ == "__main__":
         run_once()
     else:
         print("Started SOL-MTF v4 Scanner...")
+        telegram_bot.register_commands()
         next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
         while True:
             try:
