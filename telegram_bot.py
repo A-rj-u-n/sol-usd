@@ -3,7 +3,7 @@ import json
 import os
 import time
 import requests
-
+from datetime import datetime, timezone
 import backtester
 import bingx_api
 import charting
@@ -118,16 +118,26 @@ def send_photo(png_buf, caption: str = "") -> None:
         print(f"[CHART SEND ERROR] {e}")
 
 
+from datetime import datetime, timezone
+
 def edit_telegram(message_id: int, message: str, reply_markup: dict | None = None) -> None:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         return
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "message_id": message_id, "text": message, "parse_mode": "HTML", "disable_web_page_preview": True}
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "message_id": message_id,
+        "text": message,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
     if reply_markup:
         payload["reply_markup"] = reply_markup
     try:
-        requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/editMessageText", json=payload, timeout=10)
-    except Exception:
-        pass
+        r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/editMessageText", json=payload, timeout=10)
+        if not r.ok and "message is not modified" not in r.text:
+            print(f"[EDIT TELEGRAM ERROR] {r.text}")
+    except Exception as e:
+        print(f"[EDIT TELEGRAM EXC] {e}")
 
 
 def answer_callback(callback_id: str, text: str = "") -> None:
@@ -320,10 +330,20 @@ def _blocked_view(config: dict) -> str:
 
 
 def _send_live_chart(config: dict) -> None:
-    sym = config.get("symbols", ["SOL-USDT"])[0]
-    df15 = bingx_api.fetch_klines(sym, "15m", 250, config.get("api", {}))
-    png = charting.render_chart_png(df15, sym, config, tracker.get_open_trade(sym))
-    send_photo(png, caption=f"📈 <b>{sym} 15m Live Chart</b>")
+    try:
+        sym = config.get("symbols", ["SOL-USDT"])[0]
+        df15 = bingx_api.fetch_klines(sym, "15m", 250, config.get("api", {}))
+        png = charting.render_chart_png(df15, sym, config, tracker.get_open_trade(sym))
+        r = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto",
+            data={"chat_id": TELEGRAM_CHAT_ID, "caption": f"📈 <b>{sym} 15m Live Chart</b>", "parse_mode": "HTML"},
+            files={"photo": ("chart.png", png, "image/png")},
+            timeout=20,
+        )
+        if not r.ok:
+            send_telegram(f"⚠️ Chart upload failed: <code>{r.text[:200]}</code>")
+    except Exception as e:
+        send_telegram(f"⚠️ Chart error: <code>{e}</code>")
 
 
 def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
