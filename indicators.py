@@ -158,8 +158,6 @@ def compute_htf_context(df: pd.DataFrame, fast_len: int = 20, slow_len: int = 50
 
 def mtf_allows(side: str, mtf_mode: str, ctx1: dict, ctx2: dict) -> bool:
     d1, d2 = ctx1["dir"], ctx2["dir"]
-    mtfOkL = mtf_allows("LONG", mtf_mode, ctx1, ctx2)
-    mtfOkS = mtf_allows("SHORT", mtf_mode, ctx1, ctx2)
     if mtf_mode == "Off":
         return True
     if side == "LONG":
@@ -208,7 +206,7 @@ def _anchored_vwaps(df: pd.DataFrame, lb50: int) -> tuple[float, float]:
     return (pv_l / v_l if v_l > 0 else np.nan), (pv_s / v_s if v_s > 0 else np.nan)
 
 
-# ═══════════════════════════ LIVE SIGNAL EVALUATION (v5.1) ═══════════════════════════
+# ═══════════════════════════ LIVE SIGNAL EVALUATION (v5.2) ═══════════════════════════
 def evaluate_bar(
     df_15m: pd.DataFrame,
     ctx1: dict,
@@ -226,6 +224,7 @@ def evaluate_bar(
     mtf_mode = strat.get("mtf_mode", "Strict")
     btc_mode = strat.get("btc_mode", "Off")
     mem_bars = strat.get("mem_bars", 2)
+    max_chase_atr = strat.get("max_chase_atr", 1.0)
     htf_rsi_max = strat.get("htf_rsi_max", 75.0)
     ema_f_len = strat.get("ema_fast", 21)
     ema_m_len = strat.get("ema_mid", 50)
@@ -389,7 +388,7 @@ def evaluate_bar(
     trend_trigs_L = [n for n, cond in [("PB", t1L), ("BO", t2L), ("ST", t3L), ("MC", t4L), ("SQ", t6L), ("AV", t7L)] if cond and n in enabled]
     trend_trigs_S = [n for n, cond in [("PB", t1S), ("BO", t2S), ("ST", t3S), ("MC", t4S), ("SQ", t6S), ("AV", t7S)] if cond and n in enabled]
 
-    # Trigger memory (v5.1 exact: within mem_bars & price moved <= 1 ATR in trade direction)
+    # Trigger memory (within mem_bars & price moved <= max_chase_atr * ATR)
     bar_ts = int(df_15m["ts"].iloc[-1])
     mem = state.setdefault("trigger_mem", {"LONG": None, "SHORT": None}) if state is not None else {"LONG": None, "SHORT": None}
     if trend_trigs_L:
@@ -407,12 +406,12 @@ def evaluate_bar(
         if mem_bars <= 0 or bars_ago < 0 or bars_ago > mem_bars:
             return None
         moved = (c - float(m["price"])) if side_key == "LONG" else (float(m["price"]) - c)
-        if moved > a:
+        if moved > max_chase_atr * a:
             return None
         return f"{m['trigs']} (late)"
 
-    mtfOkL = mtf_allows("LONG", mtf_mode, dir1, dir2)
-    mtfOkS = mtf_allows("SHORT", mtf_mode, dir1, dir2)
+    mtfOkL = mtf_allows("LONG", mtf_mode, ctx1, ctx2)
+    mtfOkS = mtf_allows("SHORT", mtf_mode, ctx1, ctx2)
     btcOkL = btc_mode == "Off" or (btc_dir == 1 if btc_mode == "BTC trend agrees" else btc_dir >= 0)
     btcOkS = btc_mode == "Off" or (btc_dir == -1 if btc_mode == "BTC trend agrees" else btc_dir <= 0)
     htfOkL = rsi1 < htf_rsi_max

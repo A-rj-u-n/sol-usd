@@ -300,3 +300,51 @@ def run_backtest(
         "n": n, "wins": wins, "wr": (wins / n * 100 if n else 0.0),
         "pf": pf, "net": net, "tot_r": sum(t["r"] for t in trades), "blocked": blk,
     }
+
+if __name__ == "__main__":
+    import copy
+    import json
+    import time
+    import bingx_api
+
+    with open("config.json", "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    sym = cfg.get("symbols", ["SOL-USDT"])[0]
+    api_cfg = cfg.get("api", {})
+    print(f"Fetching BingX klines for {sym}...")
+    df15 = bingx_api.fetch_klines(sym, "15m", 1000, api_cfg)
+    time.sleep(1.1)
+    df1h = bingx_api.fetch_klines(sym, "1h", 300, api_cfg)
+    time.sleep(1.1)
+    df4h = bingx_api.fetch_klines(sym, "4h", 300, api_cfg)
+
+    def make_cfg(**overrides):
+        c = copy.deepcopy(cfg)
+        c["strategy"]["mtf_mode"] = "Strict"
+        c["risk"]["cd_loss_opp"] = c["risk"].get("cd_loss", 5)
+        for k, v in overrides.items():
+            if k in c["strategy"]:
+                c["strategy"][k] = v
+            elif k in c["risk"]:
+                c["risk"][k] = v
+        return c
+
+    no_pb = [t for t in cfg["strategy"]["enabled_triggers"] if t != "PB"]
+
+    scenarios = [
+        ("1. v5.1 Baseline (Strict, sym CD=5) ", make_cfg()),
+        ("2. Strict + opp CD=2                ", make_cfg(cd_loss_opp=2)),
+        ("3. Strict + PB OFF                  ", make_cfg(enabled_triggers=no_pb)),
+        ("4. Strict + PB OFF + opp CD=2       ", make_cfg(enabled_triggers=no_pb, cd_loss_opp=2)),
+        ("5. Strict + PB OFF + BE@1.0R        ", make_cfg(enabled_triggers=no_pb, be_at_r=1.0)),
+        ("6. Strict + PB OFF + Chop<=61.8     ", make_cfg(enabled_triggers=no_pb, chop_max=61.8)),
+    ]
+
+    print(f"\n=== 10-Day Isolation Backtest ({len(df15)} bars) ===")
+    for label, c_run in scenarios:
+        r = run_backtest(df15, df1h, df4h, c_run)
+        print(
+            f"{label}: {r['n']:2d} tr | WR {r['wr']:5.1f}% | "
+            f"PF {r['pf']:4.2f} | Net ${r['net']:+6.2f} ({r['tot_r']:+5.2f}R)"
+        )
