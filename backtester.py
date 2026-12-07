@@ -9,10 +9,16 @@ def _align_htf(ts_15m: np.ndarray, htf_df: pd.DataFrame) -> list[dict]:
     out = []
     for i in idx:
         if i < 0:
-            out.append({"dir": 0, "rsi": 50.0, "adx": 0.0})
+            out.append({"dir": 0, "rsi": 50.0, "adx": 0.0, "above_fast": False, "below_fast": False})
         else:
             row = htf_df.iloc[i]
-            out.append({"dir": int(row["dir"]), "rsi": float(row["rsi"]), "adx": float(row["adx"])})
+            out.append({
+                "dir": int(row["dir"]),
+                "rsi": float(row["rsi"]),
+                "adx": float(row["adx"]),
+                "above_fast": bool(row["above_fast"]),
+                "below_fast": bool(row["below_fast"]),
+            })
     return out
 
 
@@ -61,6 +67,7 @@ def run_backtest(
     mtf_mode = strat.get("mtf_mode", "Strict")
     btc_mode = strat.get("btc_mode", "Off")
     mem_bars = strat.get("mem_bars", 2)
+    max_chase_atr = strat.get("max_chase_atr", 1.0)
     htf_rsi_max = strat.get("htf_rsi_max", 75.0)
     adx_min = strat.get("adx_min", 20.0)
     bo_vol_mult = strat.get("bo_vol_mult", 1.3)
@@ -92,11 +99,13 @@ def run_backtest(
     slip_px = risk.get("slip_ticks", 3) * risk.get("mintick", 0.001)
     use_cost = risk.get("use_cost_filter", True)
     max_cost_pct = risk.get("max_cost_pct", 40.0)
-    cd_win, cd_loss = risk.get("cd_win", 2), risk.get("cd_loss", 5)
+    cd_win = risk.get("cd_win", 2)
+    cd_loss = risk.get("cd_loss", 5)
+    cd_loss_opp = risk.get("cd_loss_opp", 2)
     max_bars = risk.get("max_bars", 96)
 
     pos = None
-    last_exit_i, last_was_loss = -1000, False
+    last_exit_i, last_exit_side, last_was_loss = -1000, None, False
     mem = {"LONG": None, "SHORT": None}
     trades = []
     blk = {
@@ -161,7 +170,7 @@ def run_backtest(
                 net = gross - fees
                 equity += net
                 trades.append({"side": side, "trig": pos["trig"], "pnl": net, "r": net / pos["risk_usd"]})
-                last_exit_i, last_was_loss, pos = i, net < 0, None
+                last_exit_i, last_exit_side, last_was_loss, pos = i, side, net < 0, None
             continue
 
         # Raw triggers
@@ -198,20 +207,17 @@ def run_backtest(
             if mem_bars <= 0 or (i - bi) > mem_bars:
                 return None
             moved = (c[i] - px) if sk == "LONG" else (px - c[i])
-            return f"{ts} (late)" if moved <= a else None
+            return f"{ts} (late)" if moved <= max_chase_atr * a else None
 
         actL, actS = _act("LONG"), _act("SHORT")
         if not (actL or actS or t8L or t8S):
             continue
 
-        # Regime & Cooldown
+        # Regime gate
         atr_win = atr15[i - lb100 + 1: i + 1]
         atr_rank = float(np.sum(atr_win[:-1] <= atr_win[-1]) / (lb100 - 1) * 100)
         if not (atr_lo <= atr_rank <= atr_hi) or (chop_max > 0 and chop15[i] > chop_max):
             blk["Vol/chop"] += 1
-            continue
-        if i - last_exit_i < (cd_loss if last_was_loss else cd_win):
-            blk["Cooldown"] += 1
             continue
 
         ctx1, ctx2 = ctx1_list[i], ctx2_list[i]
@@ -226,7 +232,8 @@ def run_backtest(
         scoreL = sum([trend15 == 1, d1 == 1, d2 == 1, 48 < rsi15[i] < 70, adx15[i] > adx_min and diP[i] > diM[i], volSup, slope > 0, roomL, c[i] > mid50])
         scoreS = sum([trend15 == -1, d1 == -1, d2 == -1, 30 < rsi15[i] < 52, adx15[i] > adx_min and diM[i] > diP[i], volSup, slope < 0, roomS, c[i] < mid50])
 
-        mtfL, mtfS = indicators.mtf_allows("LONG", mtf_mode, d1, d2), indicators.mtf_allows("SHORT", mtf_mode, d1, d2)
+        mtfL = indicators.mtf_allows("LONG", mtf_mode, ctx1, ctx2)
+        mtfS = indicators.mtf_allows("SHORT", mtf_mode, ctx1, ctx2)
         btcL = btc_mode == "Off" or (btc_d == 1 if btc_mode == "BTC trend agrees" else btc_d >= 0)
         btcS = btc_mode == "Off" or (btc_d == -1 if btc_mode == "BTC trend agrees" else btc_d <= 0)
         htfL, htfS = ctx1["rsi"] < htf_rsi_max, ctx1["rsi"] > (100 - htf_rsi_max)
@@ -249,6 +256,12 @@ def run_backtest(
                 blk["TF1 RSI"] += 1
             else:
                 blk["BTC"] += 1
+            continue
+
+        # Directional cooldown check
+        cd_req = (cd_loss if cand_side == last_exit_side else cd_loss_opp) if last_was_loss else cd_win
+        if i - last_exit_i < cd_req:
+            blk["Cooldown"] += 1
             continue
 
         dist = a * sl_mult if stop_mode == "ATR" else (

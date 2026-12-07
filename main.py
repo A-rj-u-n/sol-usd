@@ -27,7 +27,7 @@ def save_json(path: str, data: dict) -> None:
         json.dump(data, f, indent=2)
 
 
-def load_state(initial_capital: float = 50.0) -> dict:
+def load_state(initial_capital: float = 50.0, notify_heartbeat: bool = True) -> dict:
     now = datetime.now(timezone.utc)
     today = now.strftime("%Y-%m-%d")
     week = now.strftime("%Y-W%W")
@@ -37,18 +37,32 @@ def load_state(initial_capital: float = 50.0) -> dict:
             "day": today, "week": week, "alerts_today": 0, "losses_today": 0,
             "equity": initial_capital, "day_start_equity": initial_capital,
             "week_start_equity": initial_capital, "last_exit_ts": 0,
-            "last_was_loss": False, "paused": False, "last_update_id": 0,
-            "last_context": {}, "trigger_mem": {"LONG": None, "SHORT": None},
+            "last_exit_side": None, "last_was_loss": False, "paused": False,
+            "last_update_id": 0, "last_context": {},
+            "trigger_mem": {"LONG": None, "SHORT": None},
         },
     )
     if st.get("day") != today:
+        if notify_heartbeat and st.get("day"):
+            eq = st.get("equity", initial_capital)
+            day_start = st.get("day_start_equity", initial_capital)
+            day_pnl = eq - day_start
+            day_pct = (day_pnl / max(day_start, 1.0)) * 100
+            telegram_bot.send_telegram(
+                f"🌅 <b>Daily Heartbeat ({st['day']} UTC)</b>\n"
+                f"• Trades: <b>{st.get('alerts_today', 0)}</b> | Losses: <b>{st.get('losses_today', 0)}</b>\n"
+                f"• Day P&L: <b>${day_pnl:+.2f}</b> ({day_pct:+.2f}%)\n"
+                f"• Equity: <b>${eq:.2f}</b> • Status: {'⏸ PAUSED' if st.get('paused') else '✅ ACTIVE'}"
+            )
         st["day"] = today
         st["alerts_today"] = 0
         st["losses_today"] = 0
         st["day_start_equity"] = st.get("equity", initial_capital)
+        save_json(STATE_FILE, st)
     if st.get("week") != week:
         st["week"] = week
         st["week_start_equity"] = st.get("equity", initial_capital)
+        save_json(STATE_FILE, st)
     return st
 
 
@@ -69,7 +83,10 @@ def run_once() -> None:
     notif_cfg = config.get("notifications", {})
     api_cfg = config.get("api", {})
 
-    state = load_state(risk_cfg.get("initial_capital", 50.0))
+    state = load_state(
+        risk_cfg.get("initial_capital", 50.0),
+        notif_cfg.get("daily_heartbeat", True),
+    )
 
     cfg_changed, state_changed = telegram_bot.process_commands(config, state)
     if cfg_changed:
@@ -108,6 +125,7 @@ def run_once() -> None:
             pnl = float(tr["pnl_usd"])
             state["equity"] = round(state.get("equity", 50.0) + pnl, 2)
             state["last_exit_ts"] = bar_ts
+            state["last_exit_side"] = tr["side"]
             state["last_was_loss"] = pnl < 0
             if pnl < 0:
                 state["losses_today"] = state.get("losses_today", 0) + 1
@@ -155,18 +173,26 @@ def run_once() -> None:
             print(f"[{now_str}] {symbol} | Daily/weekly lock active.")
             continue
 
-        cd_req = risk_cfg.get("cd_loss", 5) if state.get("last_was_loss") else risk_cfg.get("cd_win", 2)
-        bars_since = (bar_ts - state.get("last_exit_ts", 0)) // (15 * 60 * 1000)
-        if state.get("last_exit_ts", 0) > 0 and bars_since < cd_req:
-            print(f"[{now_str}] {symbol} | Cooldown active ({bars_since}/{cd_req} bars).")
-            continue
-
         sig = res["signal"]
         if not sig:
             print(f"[{now_str}] {symbol} | {res['reason']}")
             continue
 
-        # 4. Log, alert & optional live chart
+        # 4. Directional cooldown check
+        cd_loss_same = risk_cfg.get("cd_loss", 5)
+        cd_loss_opp = risk_cfg.get("cd_loss_opp", 2)
+        cd_win = risk_cfg.get("cd_win", 2)
+        cd_req = (
+            (cd_loss_same if sig["side"] == state.get("last_exit_side") else cd_loss_opp)
+            if state.get("last_was_loss")
+            else cd_win
+        )
+        bars_since = (bar_ts - state.get("last_exit_ts", 0)) // (15 * 60 * 1000)
+        if state.get("last_exit_ts", 0) > 0 and bars_since < cd_req:
+            print(f"[{now_str}] {symbol} | Cooldown active ({bars_since}/{cd_req} bars).")
+            continue
+
+        # 5. Log, alert & optional live chart
         state["alerts_today"] += 1
         save_json(STATE_FILE, state)
         tracker.log_signal(sig, symbol, bar_ts)
@@ -186,13 +212,16 @@ if __name__ == "__main__":
     if "--once" in sys.argv:
         run_once()
     else:
-        print("Started SOL-MTF v5.1 Scanner...")
+        print("Started SOL-MTF v5.2 Scanner...")
         telegram_bot.register_commands()
         next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
         while True:
             try:
                 config = load_json(CONFIG_FILE, {})
-                state = load_state(config.get("risk", {}).get("initial_capital", 50.0))
+                state = load_state(
+                    config.get("risk", {}).get("initial_capital", 50.0),
+                    config.get("notifications", {}).get("daily_heartbeat", True),
+                )
                 cfg_changed, state_changed = telegram_bot.process_commands(config, state)
                 if cfg_changed:
                     save_json(CONFIG_FILE, config)

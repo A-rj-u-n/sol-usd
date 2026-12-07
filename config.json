@@ -29,6 +29,7 @@
     "max_trades_day": 5,
     "cd_win": 2,
     "cd_loss": 5,
+    "cd_loss_opp": 2,
     "use_cost_filter": true,
     "max_cost_pct": 40.0,
     "fee_pct_side": 0.05,
@@ -49,6 +50,7 @@
     "mtf_mode": "Strict",
     "btc_mode": "Off",
     "mem_bars": 2,
+    "max_chase_atr": 1.0,
     "htf_fast": 20,
     "htf_slow": 50,
     "htf_rsi_max": 75.0,
@@ -77,6 +79,7 @@
   "notifications": {
     "notify_on_close": true,
     "send_chart_on_sig": true,
+    "daily_heartbeat": true,
     "alert_fmt": "Text"
   },
   "api": {

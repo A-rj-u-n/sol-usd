@@ -39,16 +39,18 @@ SETTINGS_SCHEMA = {
     "max_daily_loss_pct":  ("risk", float, lambda x: 0.2 <= x <= 50.0, "Max daily loss %"),
     "max_weekly_loss_pct": ("risk", float, lambda x: 0.0 <= x <= 50.0, "Max weekly loss % (0=off)"),
     "cd_win":              ("risk", int,   lambda x: 0 <= x <= 50, "Cooldown after win (bars)"),
-    "cd_loss":             ("risk", int,   lambda x: 0 <= x <= 50, "Cooldown after loss (bars)"),
+    "cd_loss":             ("risk", int,   lambda x: 0 <= x <= 50, "Cooldown same side after loss"),
+    "cd_loss_opp":         ("risk", int,   lambda x: 0 <= x <= 50, "Cooldown opposite side after loss"),
     "max_bars":            ("risk", int,   lambda x: 0 <= x <= 500, "Time stop bars (0=off)"),
     "use_cost_filter":     ("risk", _parse_bool, lambda x: True, "true | false"),
     "max_cost_pct":        ("risk", float, lambda x: 1.0 <= x <= 100.0, "Max fee % of risk"),
     "fee_pct_side":        ("risk", float, lambda x: 0.0 <= x <= 1.0, "Fee % per side"),
     "fee_usd_side":        ("risk", float, lambda x: 0.0 <= x <= 50.0, "Fixed fee $ per side"),
     "min_score":           ("strategy", int,   lambda x: 1 <= x <= 9, "Min score (1-9)"),
-    "mtf_mode":            ("strategy", str,   lambda x: x in ("Strict", "Moderate", "TF1 only", "Off"), "Strict|Moderate|TF1 only|Off"),
+    "mtf_mode":            ("strategy", str,   lambda x: x in ("Strict", "Moderate", "TF1 only", "Dynamic", "Off"), "Strict|Moderate|TF1 only|Dynamic|Off"),
     "btc_mode":            ("strategy", str,   lambda x: x in ("Off", "BTC trend agrees", "BTC not against"), "Off|BTC trend agrees|BTC not against"),
     "mem_bars":            ("strategy", int,   lambda x: 0 <= x <= 6, "Trigger memory bars (0-6)"),
+    "max_chase_atr":       ("strategy", float, lambda x: 0.1 <= x <= 5.0, "Trigger memory max chase (x ATR)"),
     "atr_rank_lo":         ("strategy", float, lambda x: 0 <= x <= 100, "Min ATR percentile"),
     "atr_rank_hi":         ("strategy", float, lambda x: 0 <= x <= 100, "Max ATR percentile"),
     "chop_max":            ("strategy", float, lambda x: 0 <= x <= 100, "Max choppiness (0=off, 61.8)"),
@@ -61,6 +63,7 @@ SETTINGS_SCHEMA = {
     "trade_session":       ("strategy", str,   lambda x: len(x) == 9 and "-" in x, "UTC window e.g. 0000-2359"),
     "notify_on_close":     ("notifications", _parse_bool, lambda x: True, "true | false"),
     "send_chart_on_sig":   ("notifications", _parse_bool, lambda x: True, "true | false"),
+    "daily_heartbeat":     ("notifications", _parse_bool, lambda x: True, "true | false (00:00 UTC summary)"),
     "alert_fmt":           ("notifications", str, lambda x: x in ("Text", "JSON"), "Text | JSON"),
 }
 
@@ -214,7 +217,7 @@ def _status_view(config: dict, state: dict) -> tuple[str, dict]:
     pos_txt = f"{open_tr['side']} {open_tr['qty']} @ {open_tr['entry']} (SL {open_tr['sl']})" if open_tr else "FLAT"
     paused = state.get("paused", False)
     text = (
-        f"🤖 <b>SOL-MTF v5.1 Status:</b> {'⏸ PAUSED' if paused else '✅ ACTIVE'}\n"
+        f"🤖 <b>SOL-MTF v5.2 Status:</b> {'⏸ PAUSED' if paused else '✅ ACTIVE'}\n"
         f"📈 <b>Trend 15m/1h/4h:</b> {_arrow(ctx.get('trend15', 0))} {_arrow(ctx.get('dir1', 0))} {_arrow(ctx.get('dir2', 0))} ({config['strategy'].get('mtf_mode', 'Strict')})\n"
         f"📊 <b>RSI:</b> {ctx.get('rsi15', 0):.0f}/{ctx.get('rsi1', 0):.0f}/{ctx.get('rsi2', 0):.0f} | <b>ADX:</b> {ctx.get('adx15', 0):.0f}/{ctx.get('adx1', 0):.0f}/{ctx.get('adx2', 0):.0f}\n"
         f"🎯 <b>Scores:</b> L {ctx.get('scoreL', 0)}/9 • S {ctx.get('scoreS', 0)}/9 | <b>Regime:</b> {ctx.get('regime', '-')}\n"
@@ -247,23 +250,25 @@ def _config_view(config: dict, tab: str = "triggers", diff_txt: str = "") -> tup
             f"• <code>exit_mode</code>: {r['exit_mode']} ({r['rr_fixed']}R) | <code>be_at_r</code>: {r.get('be_at_r', 0)}R\n"
             f"• <code>max_cost_pct</code>: {r['max_cost_pct']}% | <code>fee_pct_side</code>: {r['fee_pct_side']}% | <code>fee_usd_side</code>: ${r['fee_usd_side']}\n"
             f"• <code>max_trades_day</code>: {r['max_trades_day']} | <code>max_losses_day</code>: {r['max_losses_day']} | <code>max_daily_loss_pct</code>: {r['max_daily_loss_pct']}%\n"
-            f"• <code>cd_win/cd_loss</code>: {r['cd_win']}/{r['cd_loss']} | <code>rev_size_mult</code>: {r.get('rev_size_mult', 0.5)}\n"
+            f"• <code>cd_win/cd_loss/opp</code>: {r['cd_win']}/{r['cd_loss']}/{r.get('cd_loss_opp', 2)} | <code>rev_size_mult</code>: {r.get('rev_size_mult', 0.5)}\n"
             f"<i>Edit any key: /set margin_usd 15</i>"
         )
         rows = tabs + [[{"text": "🤖 Back to Status", "callback_data": "view:status"}]]
     elif tab == "filters":
         body = (
             f"⚙️ <b>Filters, MTF & Memory</b>\n"
-            f"• <code>min_score</code>: {s['min_score']}/9 | <code>mtf_mode</code>: <b>{s['mtf_mode']}</b> | <code>mem_bars</code>: {s.get('mem_bars', 2)}\n"
+            f"• <code>min_score</code>: {s['min_score']}/9 | <code>mtf_mode</code>: <b>{s['mtf_mode']}</b>\n"
+            f"• <code>mem_bars</code>: {s.get('mem_bars', 2)} | <code>max_chase_atr</code>: {s.get('max_chase_atr', 1.0)}\n"
             f"• <code>btc_mode</code>: <b>{s['btc_mode']}</b>\n"
             f"• <code>atr_rank_lo / hi</code>: {s['atr_rank_lo']} / {s['atr_rank_hi']} | <code>chop_max</code>: {s.get('chop_max', 0)}\n"
             f"<i>Edit any key: /set atr_rank_lo 10</i>"
         )
         rows = tabs + [
             [
-                {"text": "MTF: Strict", "callback_data": "qset:mtf_mode:Strict"},
-                {"text": "MTF: TF1 only", "callback_data": "qset:mtf_mode:TF1 only"},
-                {"text": "MTF: Off", "callback_data": "qset:mtf_mode:Off"},
+                {"text": "Strict", "callback_data": "qset:mtf_mode:Strict"},
+                {"text": "Dynamic", "callback_data": "qset:mtf_mode:Dynamic"},
+                {"text": "TF1 only", "callback_data": "qset:mtf_mode:TF1 only"},
+                {"text": "Off", "callback_data": "qset:mtf_mode:Off"},
             ],
             [
                 {"text": "BTC: Off", "callback_data": "qset:btc_mode:Off"},
@@ -273,7 +278,7 @@ def _config_view(config: dict, tab: str = "triggers", diff_txt: str = "") -> tup
             [{"text": "🤖 Back to Status", "callback_data": "view:status"}],
         ]
     else:
-        body = f"⚙️ <b>Active Strategies (v5.1)</b> — tap to toggle\n• <code>min_score</code>: {s['min_score']}/9 | <code>mtf_mode</code>: {s['mtf_mode']} | <code>mem_bars</code>: {s.get('mem_bars', 2)}"
+        body = f"⚙️ <b>Active Strategies (v5.2)</b> — tap to toggle\n• <code>min_score</code>: {s['min_score']}/9 | <code>mtf_mode</code>: {s['mtf_mode']} | <code>mem_bars</code>: {s.get('mem_bars', 2)}"
         r1 = [{"text": f"{'✅' if t in enabled else '❌'} {t}", "callback_data": f"tog:{t}"} for t in ALL_TRIGGERS[:4]]
         r2 = [{"text": f"{'✅' if t in enabled else '❌'} {t}", "callback_data": f"tog:{t}"} for t in ALL_TRIGGERS[4:]]
         rows = tabs + [r1, r2, [{"text": "🤖 Back to Status", "callback_data": "view:status"}]]

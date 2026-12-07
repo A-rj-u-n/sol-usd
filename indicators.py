@@ -140,31 +140,46 @@ def compute_htf_series(df: pd.DataFrame, fast_len: int = 20, slow_len: int = 50)
         "dir": direction,
         "rsi": r.to_numpy(),
         "adx": ax.to_numpy(),
+        "above_fast": (c > e1).to_numpy(),
+        "below_fast": (c < e1).to_numpy(),
     })
 
 
 def compute_htf_context(df: pd.DataFrame, fast_len: int = 20, slow_len: int = 50) -> dict:
     s = compute_htf_series(df, fast_len, slow_len).iloc[-1]
-    return {"dir": int(s["dir"]), "rsi": float(s["rsi"]), "adx": float(s["adx"])}
+    return {
+        "dir": int(s["dir"]),
+        "rsi": float(s["rsi"]),
+        "adx": float(s["adx"]),
+        "above_fast": bool(s["above_fast"]),
+        "below_fast": bool(s["below_fast"]),
+    }
 
 
-def mtf_allows(side: str, mtf_mode: str, dir1: int, dir2: int) -> bool:
+def mtf_allows(side: str, mtf_mode: str, ctx1: dict, ctx2: dict) -> bool:
+    d1, d2 = ctx1["dir"], ctx2["dir"]
+    mtfOkL = mtf_allows("LONG", mtf_mode, ctx1, ctx2)
+    mtfOkS = mtf_allows("SHORT", mtf_mode, ctx1, ctx2)
     if mtf_mode == "Off":
         return True
     if side == "LONG":
         if mtf_mode == "Strict":
-            return dir1 == 1 and dir2 == 1
+            return d1 == 1 and d2 == 1
         if mtf_mode == "Moderate":
-            return dir2 == 1 and dir1 >= 0
+            return d2 == 1 and d1 >= 0
         if mtf_mode == "TF1 only":
-            return dir1 == 1
+            return d1 == 1
+        if mtf_mode == "Dynamic":
+            return d1 == 1 and (d2 == 1 or ctx2.get("above_fast", False) or ctx2.get("rsi", 50) > 45)
     else:
         if mtf_mode == "Strict":
-            return dir1 == -1 and dir2 == -1
+            return d1 == -1 and d2 == -1
         if mtf_mode == "Moderate":
-            return dir2 == -1 and dir1 <= 0
+            return d2 == -1 and d1 <= 0
         if mtf_mode == "TF1 only":
-            return dir1 == -1
+            return d1 == -1
+        if mtf_mode == "Dynamic":
+            return d1 == -1 and (d2 == -1 or ctx2.get("below_fast", False) or ctx2.get("rsi", 50) < 55)
     return False
 
 
