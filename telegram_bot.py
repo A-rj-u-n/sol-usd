@@ -226,6 +226,7 @@ def _status_view(config: dict, state: dict) -> tuple[str, dict]:
     open_tr = tracker.get_open_trade(sym)
     pos_txt = f"{open_tr['side']} {open_tr['qty']} @ {open_tr['entry']} (SL {open_tr['sl']})" if open_tr else "FLAT"
     paused = state.get("paused", False)
+    refreshed_utc = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
     text = (
         f"🤖 <b>SOL-MTF v5.2 Status:</b> {'⏸ PAUSED' if paused else '✅ ACTIVE'}\n"
         f"📈 <b>Trend 15m/1h/4h:</b> {_arrow(ctx.get('trend15', 0))} {_arrow(ctx.get('dir1', 0))} {_arrow(ctx.get('dir2', 0))} ({config['strategy'].get('mtf_mode', 'Strict')})\n"
@@ -233,6 +234,7 @@ def _status_view(config: dict, state: dict) -> tuple[str, dict]:
         f"🎯 <b>Scores:</b> L {ctx.get('scoreL', 0)}/9 • S {ctx.get('scoreS', 0)}/9 | <b>Regime:</b> {ctx.get('regime', '-')}\n"
         f"₿ <b>BTC (1h):</b> {_arrow(ctx.get('btc_dir', 0))} ({config['strategy'].get('btc_mode', 'Off')})\n"
         f"📌 <b>Position:</b> <code>{pos_txt}</code>\n"
+        f"🕒 <b>Updated:</b> <code>{refreshed_utc}</code>\n"
         f"📅 <b>Today:</b> {state.get('alerts_today', 0)}/{config['risk']['max_trades_day']} tr • {state.get('losses_today', 0)}/{config['risk']['max_losses_day']} L • Eq: ${state.get('equity', 50.0):.2f}"
     )
     pause_btn = {"text": "▶️ Resume", "callback_data": "act:resume"} if paused else {"text": "⏸ Pause", "callback_data": "act:pause"}
