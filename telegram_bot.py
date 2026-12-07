@@ -1,31 +1,79 @@
+import copy
 import json
 import os
+import time
 import requests
+
+import backtester
+import bingx_api
+import charting
 import tracker
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", ""))
 
-ALL_TRIGGERS = ["PB", "BO", "ST", "MC", "RV", "SQ", "AV"]
+ALL_TRIGGERS = ["PB", "BO", "ST", "MC", "RV", "SQ", "AV", "RB"]
 
-GUARDRAILS = {
-    "min_score": (1, 9, int, "strategy"),
-    "max_trades_day": (1, 10, int, "risk"),
-    "max_losses_day": (1, 10, int, "risk"),
-    "leverage": (1, 50, int, "risk"),
-    "cd_win": (0, 50, int, "risk"),
-    "cd_loss": (0, 50, int, "risk"),
-    "rr_fixed": (0.5, 10.0, float, "risk"),
+
+def _parse_bool(v: str) -> bool:
+    if v.lower() in ("true", "1", "on", "yes"):
+        return True
+    if v.lower() in ("false", "0", "off", "no"):
+        return False
+    raise ValueError("bool")
+
+
+SETTINGS_SCHEMA = {
+    "margin_usd":          ("risk", float, lambda x: 1 <= x <= 10000, "Margin per trade ($)"),
+    "risk_usd":            ("risk", float, lambda x: 0.5 <= x <= 5000, "Max loss per trade ($)"),
+    "leverage":            ("risk", int,   lambda x: 1 <= x <= 50, "Leverage (1-50x)"),
+    "exit_mode":           ("risk", str,   lambda x: x in ("Fixed R:R", "Scaled"), "Fixed R:R | Scaled"),
+    "rr_fixed":            ("risk", float, lambda x: 0.5 <= x <= 10.0, "Fixed R:R target"),
+    "be_at_r":             ("risk", float, lambda x: 0.0 <= x <= 5.0, "Fixed-mode BE at R (0=off)"),
+    "rev_size_mult":       ("risk", float, lambda x: 0.1 <= x <= 1.0, "RB size multiplier (0.1-1.0)"),
+    "max_stop_pct":        ("risk", float, lambda x: 0.2 <= x <= 10.0, "Max SL % of price"),
+    "allow_long":          ("risk", _parse_bool, lambda x: True, "true | false"),
+    "allow_short":         ("risk", _parse_bool, lambda x: True, "true | false"),
+    "max_trades_day":      ("risk", int,   lambda x: 1 <= x <= 20, "Max trades/day"),
+    "max_losses_day":      ("risk", int,   lambda x: 1 <= x <= 10, "Max losses/day"),
+    "max_daily_loss_pct":  ("risk", float, lambda x: 0.2 <= x <= 50.0, "Max daily loss %"),
+    "max_weekly_loss_pct": ("risk", float, lambda x: 0.0 <= x <= 50.0, "Max weekly loss % (0=off)"),
+    "cd_win":              ("risk", int,   lambda x: 0 <= x <= 50, "Cooldown after win (bars)"),
+    "cd_loss":             ("risk", int,   lambda x: 0 <= x <= 50, "Cooldown after loss (bars)"),
+    "max_bars":            ("risk", int,   lambda x: 0 <= x <= 500, "Time stop bars (0=off)"),
+    "use_cost_filter":     ("risk", _parse_bool, lambda x: True, "true | false"),
+    "max_cost_pct":        ("risk", float, lambda x: 1.0 <= x <= 100.0, "Max fee % of risk"),
+    "fee_pct_side":        ("risk", float, lambda x: 0.0 <= x <= 1.0, "Fee % per side"),
+    "fee_usd_side":        ("risk", float, lambda x: 0.0 <= x <= 50.0, "Fixed fee $ per side"),
+    "min_score":           ("strategy", int,   lambda x: 1 <= x <= 9, "Min score (1-9)"),
+    "mtf_mode":            ("strategy", str,   lambda x: x in ("Strict", "Moderate", "TF1 only", "Off"), "Strict|Moderate|TF1 only|Off"),
+    "btc_mode":            ("strategy", str,   lambda x: x in ("Off", "BTC trend agrees", "BTC not against"), "Off|BTC trend agrees|BTC not against"),
+    "mem_bars":            ("strategy", int,   lambda x: 0 <= x <= 6, "Trigger memory bars (0-6)"),
+    "atr_rank_lo":         ("strategy", float, lambda x: 0 <= x <= 100, "Min ATR percentile"),
+    "atr_rank_hi":         ("strategy", float, lambda x: 0 <= x <= 100, "Max ATR percentile"),
+    "chop_max":            ("strategy", float, lambda x: 0 <= x <= 100, "Max choppiness (0=off, 61.8)"),
+    "adx_min":             ("strategy", float, lambda x: 5 <= x <= 60, "ADX minimum"),
+    "htf_rsi_max":         ("strategy", float, lambda x: 55 <= x <= 95, "1h RSI ceiling"),
+    "bo_vol_mult":         ("strategy", float, lambda x: 1.0 <= x <= 5.0, "Breakout vol mult"),
+    "room_atr":            ("strategy", float, lambda x: 0.0 <= x <= 5.0, "Min room x ATR"),
+    "stop_mode":           ("strategy", str,   lambda x: x in ("Swing", "ATR"), "Swing | ATR"),
+    "sl_mult":             ("strategy", float, lambda x: 0.5 <= x <= 5.0, "ATR SL mult"),
+    "trade_session":       ("strategy", str,   lambda x: len(x) == 9 and "-" in x, "UTC window e.g. 0000-2359"),
+    "notify_on_close":     ("notifications", _parse_bool, lambda x: True, "true | false"),
+    "send_chart_on_sig":   ("notifications", _parse_bool, lambda x: True, "true | false"),
+    "alert_fmt":           ("notifications", str, lambda x: x in ("Text", "JSON"), "Text | JSON"),
 }
 
 BOT_COMMANDS = [
     {"command": "status", "description": "Live MTF context, position & quick controls"},
-    {"command": "config", "description": "View settings & tap-to-toggle strategies"},
-    {"command": "perf", "description": "Overall P&L, win rate, PF & R-multiples"},
+    {"command": "config", "description": "Interactive settings & tap-to-toggle 8 strategies"},
+    {"command": "chart", "description": "Live 15m candlestick chart with EMAs & SL/TP"},
+    {"command": "perf", "description": "Live P&L, win rate, PF & R-multiples"},
     {"command": "strategies", "description": "Per-strategy performance breakdown"},
+    {"command": "blocked", "description": "Why setups were blocked (10d backtest)"},
     {"command": "pause", "description": "Pause market scanning"},
     {"command": "resume", "description": "Resume market scanning"},
-    {"command": "help", "description": "Command list & /set guardrails"},
+    {"command": "help", "description": "All configurable /set keys"},
 ]
 
 
@@ -33,20 +81,11 @@ def _arrow(d: int) -> str:
     return "▲" if d == 1 else ("▼" if d == -1 else "■")
 
 
-def _api_post(method: str, payload: dict) -> dict:
-    if not TELEGRAM_TOKEN:
-        return {}
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}"
-    r = requests.post(url, json=payload, timeout=10)
-    return r.json() if r.ok else {}
-
-
 def register_commands() -> None:
-    """Registers the native Telegram '/' menu on bot startup."""
     if not TELEGRAM_TOKEN:
         return
     try:
-        _api_post("setMyCommands", {"commands": BOT_COMMANDS})
+        requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/setMyCommands", json={"commands": BOT_COMMANDS}, timeout=10)
     except Exception:
         pass
 
@@ -55,28 +94,31 @@ def send_telegram(message: str, reply_markup: dict | None = None) -> None:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         print("[TELEGRAM DRY-RUN]\n" + message)
         return
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": message,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML", "disable_web_page_preview": True}
     if reply_markup:
         payload["reply_markup"] = reply_markup
     r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage", json=payload, timeout=10)
     r.raise_for_status()
 
 
+def send_photo(png_buf, caption: str = "") -> None:
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto",
+            data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption, "parse_mode": "HTML"},
+            files={"photo": ("chart.png", png_buf, "image/png")},
+            timeout=15,
+        )
+    except Exception as e:
+        print(f"[CHART SEND ERROR] {e}")
+
+
 def edit_telegram(message_id: int, message: str, reply_markup: dict | None = None) -> None:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         return
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "message_id": message_id,
-        "text": message,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "message_id": message_id, "text": message, "parse_mode": "HTML", "disable_web_page_preview": True}
     if reply_markup:
         payload["reply_markup"] = reply_markup
     try:
@@ -89,48 +131,61 @@ def answer_callback(callback_id: str, text: str = "") -> None:
     if not TELEGRAM_TOKEN:
         return
     try:
-        _api_post("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})
+        requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/answerCallbackQuery", json={"callback_query_id": callback_id, "text": text}, timeout=10)
     except Exception:
         pass
 
 
-# ═══════════════════════════ SIGNAL ALERTS & COPY BUTTONS ═══════════════════════════
+_BT_CACHE = {"ts": 0.0, "data": None}
+
+
+def _get_bt_data(config: dict):
+    sym = config.get("symbols", ["SOL-USDT"])[0]
+    api_cfg = config.get("api", {})
+    if time.time() - _BT_CACHE["ts"] > 300 or _BT_CACHE["data"] is None:
+        df15 = bingx_api.fetch_klines(sym, "15m", 1000, api_cfg)
+        time.sleep(0.6)
+        df1h = bingx_api.fetch_klines(sym, "1h", 300, api_cfg)
+        time.sleep(0.6)
+        df4h = bingx_api.fetch_klines(sym, "4h", 300, api_cfg)
+        _BT_CACHE["data"] = (df15, df1h, df4h)
+        _BT_CACHE["ts"] = time.time()
+    return _BT_CACHE["data"]
+
+
+def _run_config_diff(old_cfg: dict, new_cfg: dict) -> str:
+    try:
+        df15, df1h, df4h = _get_bt_data(new_cfg)
+        df_btc = None
+        if old_cfg["strategy"].get("btc_mode") != "Off" or new_cfg["strategy"].get("btc_mode") != "Off":
+            df_btc = bingx_api.fetch_klines(new_cfg.get("btc_symbol", "BTC-USDT"), "1h", 300, new_cfg.get("api", {}))
+        b = backtester.run_backtest(df15, df1h, df4h, old_cfg, df_btc)
+        a = backtester.run_backtest(df15, df1h, df4h, new_cfg, df_btc)
+        return (
+            f"\n📊 <b>10d Backtest Impact ({len(df15)} bars):</b>\n"
+            f"• Trades: <b>{b['n']} → {a['n']}</b> | WR: <b>{b['wr']:.1f}% → {a['wr']:.1f}%</b>\n"
+            f"• PF: <b>{b['pf']:.2f} → {a['pf']:.2f}</b> | Net: <b>${b['net']:.2f} → ${a['net']:.2f}</b> ({a['tot_r']:.2f}R)"
+        )
+    except Exception as e:
+        return f"\n<i>(Backtest diff unavailable: {e})</i>"
+
+
 def signal_keyboard(sig: dict) -> dict:
-    """One-tap clipboard copy buttons for Entry, SL, and TP."""
-    entry_s = f"{sig['entry']:.3f}"
-    sl_s = f"{sig['sl']:.3f}"
+    entry_s, sl_s = f"{sig['entry']:.3f}", f"{sig['sl']:.3f}"
     tp_s = f"{sig['tp2']:.3f}" if sig.get("exit_mode") == "Fixed R:R" else f"{sig['tp1']:.3f}"
-    tp_label = "TP" if sig.get("exit_mode") == "Fixed R:R" else "TP1"
+    tp_lbl = "TP" if sig.get("exit_mode") == "Fixed R:R" else "TP1"
+    return {
+        "inline_keyboard": [[
+            {"text": f"📋 Entry {entry_s}", "copy_text": {"text": entry_s}},
+            {"text": f"🛑 SL {sl_s}", "copy_text": {"text": sl_s}},
+            {"text": f"🎯 {tp_lbl} {tp_s}", "copy_text": {"text": tp_s}},
+        ]]
+    }
 
-    row = [
-        {"text": f"📋 Entry {entry_s}", "copy_text": {"text": entry_s}},
-        {"text": f"🛑 SL {sl_s}", "copy_text": {"text": sl_s}},
-        {"text": f"🎯 {tp_label} {tp_s}", "copy_text": {"text": tp_s}},
-    ]
-    return {"inline_keyboard": [row]}
 
-
-def format_signal_alert(
-    symbol: str, sig: dict, leverage: int, alerts_today: int, max_trades_day: int, alert_fmt: str = "Text"
-) -> str:
+def format_signal_alert(symbol: str, sig: dict, leverage: int, alerts_today: int, max_trades_day: int, alert_fmt: str = "Text") -> str:
     if alert_fmt == "JSON":
-        payload = {
-            "action": "buy" if sig["side"] == "LONG" else "sell",
-            "symbol": symbol,
-            "price": round(sig["entry"], 4),
-            "sl": round(sig["sl"], 4),
-            "tp1": round(sig["tp1"], 4),
-            "tp2": round(sig["tp2"], 4),
-            "qty": round(sig["qty"], 3),
-            "notional": round(sig["qty"] * sig["entry"], 2),
-            "margin": round(sig["qty"] * sig["entry"] / leverage, 2),
-            "risk_usd": round(sig["risk_usd"], 2),
-            "reward_usd": round(sig["reward_usd"], 2),
-            "score": sig["score"],
-            "strategy": sig["triggers"],
-        }
-        return f"<code>{json.dumps(payload)}</code>"
-
+        return f"<code>{json.dumps({'action': 'buy' if sig['side'] == 'LONG' else 'sell', 'symbol': symbol, 'price': round(sig['entry'], 4), 'sl': round(sig['sl'], 4), 'tp1': round(sig['tp1'], 4), 'tp2': round(sig['tp2'], 4), 'qty': round(sig['qty'], 3), 'risk_usd': round(sig['risk_usd'], 2), 'score': sig['score'], 'strategy': sig['triggers']})}</code>"
     emoji = "🟢" if sig["side"] == "LONG" else "🔴"
     bar = "█" * int(sig["score"]) + "░" * (9 - int(sig["score"]))
     tp_line = (
@@ -146,133 +201,133 @@ def format_signal_alert(
         f"🛑 <b>SL:</b> <code>{sig['sl']:.3f}</code> (-{sig['sl_pct']:.2f}%)\n"
         f"{tp_line}\n"
         f"━━━━━━━━━━━━━━━\n"
-        f"📦 <b>Qty:</b> <code>{sig['qty']:.3f}</code>\n"
-        f"💵 <b>Notional:</b> ${sig['qty'] * sig['entry']:.2f} | <b>Margin:</b> ${sig['qty'] * sig['entry'] / leverage:.2f}\n"
+        f"📦 <b>Qty:</b> <code>{sig['qty']:.3f}</code> | <b>Margin:</b> ${sig['qty'] * sig['entry'] / leverage:.2f}\n"
         f"⚖️ <b>Risk:</b> ${sig['risk_usd']:.2f} → <b>Reward:</b> ${sig['reward_usd']:.2f}\n"
         f"🧾 <b>Fees:</b> ~{sig['cost_pct']:.0f}% of risk • Alert <b>{alerts_today}/{max_trades_day}</b>"
     )
 
 
-# ═══════════════════════════ INTERACTIVE VIEWS ═══════════════════════════
 def _status_view(config: dict, state: dict) -> tuple[str, dict]:
     ctx = state.get("last_context", {})
     sym = config.get("symbols", ["SOL-USDT"])[0]
     open_tr = tracker.get_open_trade(sym)
     pos_txt = f"{open_tr['side']} {open_tr['qty']} @ {open_tr['entry']} (SL {open_tr['sl']})" if open_tr else "FLAT"
     paused = state.get("paused", False)
-    status_txt = "⏸ PAUSED" if paused else "✅ ACTIVE"
-
     text = (
-        f"🤖 <b>SOL-MTF v4 Status:</b> {status_txt}\n"
-        f"📈 <b>Trend 15m/1h/4h:</b> {_arrow(ctx.get('trend15', 0))} {_arrow(ctx.get('dir1', 0))} {_arrow(ctx.get('dir2', 0))}\n"
-        f"📊 <b>RSI:</b> {ctx.get('rsi15', 0):.0f}/{ctx.get('rsi1', 0):.0f}/{ctx.get('rsi2', 0):.0f} | "
-        f"<b>ADX:</b> {ctx.get('adx15', 0):.0f}/{ctx.get('adx1', 0):.0f}/{ctx.get('adx2', 0):.0f}\n"
+        f"🤖 <b>SOL-MTF v5.1 Status:</b> {'⏸ PAUSED' if paused else '✅ ACTIVE'}\n"
+        f"📈 <b>Trend 15m/1h/4h:</b> {_arrow(ctx.get('trend15', 0))} {_arrow(ctx.get('dir1', 0))} {_arrow(ctx.get('dir2', 0))} ({config['strategy'].get('mtf_mode', 'Strict')})\n"
+        f"📊 <b>RSI:</b> {ctx.get('rsi15', 0):.0f}/{ctx.get('rsi1', 0):.0f}/{ctx.get('rsi2', 0):.0f} | <b>ADX:</b> {ctx.get('adx15', 0):.0f}/{ctx.get('adx1', 0):.0f}/{ctx.get('adx2', 0):.0f}\n"
         f"🎯 <b>Scores:</b> L {ctx.get('scoreL', 0)}/9 • S {ctx.get('scoreS', 0)}/9 | <b>Regime:</b> {ctx.get('regime', '-')}\n"
         f"₿ <b>BTC (1h):</b> {_arrow(ctx.get('btc_dir', 0))} ({config['strategy'].get('btc_mode', 'Off')})\n"
         f"📌 <b>Position:</b> <code>{pos_txt}</code>\n"
-        f"📅 <b>Today:</b> {state.get('alerts_today', 0)}/{config['risk']['max_trades_day']} trades • "
-        f"{state.get('losses_today', 0)}/{config['risk']['max_losses_day']} losses • "
-        f"Eq: ${state.get('equity', config['risk']['initial_capital']):.2f}"
+        f"📅 <b>Today:</b> {state.get('alerts_today', 0)}/{config['risk']['max_trades_day']} tr • {state.get('losses_today', 0)}/{config['risk']['max_losses_day']} L • Eq: ${state.get('equity', 50.0):.2f}"
     )
-    pause_btn = (
-        {"text": "▶️ Resume", "callback_data": "act:resume"}
-        if paused
-        else {"text": "⏸ Pause", "callback_data": "act:pause"}
-    )
-    markup = {
+    pause_btn = {"text": "▶️ Resume", "callback_data": "act:resume"} if paused else {"text": "⏸ Pause", "callback_data": "act:pause"}
+    return text, {
         "inline_keyboard": [
-            [{"text": "🔄 Refresh", "callback_data": "view:status"}, pause_btn],
-            [
-                {"text": "📊 Perf", "callback_data": "view:perf"},
-                {"text": "📋 Strategies", "callback_data": "view:strategies"},
-                {"text": "⚙️ Config", "callback_data": "view:config"},
-            ],
+            [{"text": "🔄 Refresh", "callback_data": "view:status"}, {"text": "📈 Chart", "callback_data": "act:chart"}, pause_btn],
+            [{"text": "📊 Perf", "callback_data": "view:perf"}, {"text": "📋 Strats", "callback_data": "view:strategies"}, {"text": "⚙️ Config", "callback_data": "cfg:triggers"}],
         ]
     }
-    return text, markup
 
 
-def _config_view(config: dict) -> tuple[str, dict]:
+def _config_view(config: dict, tab: str = "triggers", diff_txt: str = "") -> tuple[str, dict]:
     r, s = config["risk"], config["strategy"]
     enabled = set(s.get("enabled_triggers", []))
-    text = (
-        f"⚙️ <b>Current Config</b>\n"
-        f"• <code>min_score</code>: {s['min_score']} | <code>mtf_mode</code>: {s['mtf_mode']}\n"
-        f"• <code>exit_mode</code>: {r['exit_mode']} | <code>rr_fixed</code>: {r['rr_fixed']}\n"
-        f"• <code>leverage</code>: {r['leverage']}x | <code>max_trades_day</code>: {r['max_trades_day']}\n"
-        f"• <code>cd_win/cd_loss</code>: {r['cd_win']}/{r['cd_loss']} bars\n\n"
-        f"<i>Tap any strategy below to toggle ON/OFF:</i>"
-    )
-    row1 = [{"text": f"{'✅' if t in enabled else '❌'} {t}", "callback_data": f"tog:{t}"} for t in ALL_TRIGGERS[:4]]
-    row2 = [{"text": f"{'✅' if t in enabled else '❌'} {t}", "callback_data": f"tog:{t}"} for t in ALL_TRIGGERS[4:]]
-    row3 = [{"text": "🤖 Back to Status", "callback_data": "view:status"}]
-    return text, {"inline_keyboard": [row1, row2, row3]}
+    tabs = [[
+        {"text": "• Triggers •" if tab == "triggers" else "Triggers", "callback_data": "cfg:triggers"},
+        {"text": "• Risk & Fees •" if tab == "risk" else "Risk & Fees", "callback_data": "cfg:risk"},
+        {"text": "• Filters & MTF •" if tab == "filters" else "Filters & MTF", "callback_data": "cfg:filters"},
+    ]]
+
+    if tab == "risk":
+        body = (
+            f"⚙️ <b>Risk, Sizing & Fees</b>\n"
+            f"• <code>margin_usd</code>: ${r['margin_usd']} | <code>risk_usd</code>: ${r['risk_usd']} | <code>leverage</code>: {r['leverage']}x\n"
+            f"• <code>exit_mode</code>: {r['exit_mode']} ({r['rr_fixed']}R) | <code>be_at_r</code>: {r.get('be_at_r', 0)}R\n"
+            f"• <code>max_cost_pct</code>: {r['max_cost_pct']}% | <code>fee_pct_side</code>: {r['fee_pct_side']}% | <code>fee_usd_side</code>: ${r['fee_usd_side']}\n"
+            f"• <code>max_trades_day</code>: {r['max_trades_day']} | <code>max_losses_day</code>: {r['max_losses_day']} | <code>max_daily_loss_pct</code>: {r['max_daily_loss_pct']}%\n"
+            f"• <code>cd_win/cd_loss</code>: {r['cd_win']}/{r['cd_loss']} | <code>rev_size_mult</code>: {r.get('rev_size_mult', 0.5)}\n"
+            f"<i>Edit any key: /set margin_usd 15</i>"
+        )
+        rows = tabs + [[{"text": "🤖 Back to Status", "callback_data": "view:status"}]]
+    elif tab == "filters":
+        body = (
+            f"⚙️ <b>Filters, MTF & Memory</b>\n"
+            f"• <code>min_score</code>: {s['min_score']}/9 | <code>mtf_mode</code>: <b>{s['mtf_mode']}</b> | <code>mem_bars</code>: {s.get('mem_bars', 2)}\n"
+            f"• <code>btc_mode</code>: <b>{s['btc_mode']}</b>\n"
+            f"• <code>atr_rank_lo / hi</code>: {s['atr_rank_lo']} / {s['atr_rank_hi']} | <code>chop_max</code>: {s.get('chop_max', 0)}\n"
+            f"<i>Edit any key: /set atr_rank_lo 10</i>"
+        )
+        rows = tabs + [
+            [
+                {"text": "MTF: Strict", "callback_data": "qset:mtf_mode:Strict"},
+                {"text": "MTF: TF1 only", "callback_data": "qset:mtf_mode:TF1 only"},
+                {"text": "MTF: Off", "callback_data": "qset:mtf_mode:Off"},
+            ],
+            [
+                {"text": "BTC: Off", "callback_data": "qset:btc_mode:Off"},
+                {"text": "BTC: Not Against", "callback_data": "qset:btc_mode:BTC not against"},
+                {"text": "BTC: Agrees", "callback_data": "qset:btc_mode:BTC trend agrees"},
+            ],
+            [{"text": "🤖 Back to Status", "callback_data": "view:status"}],
+        ]
+    else:
+        body = f"⚙️ <b>Active Strategies (v5.1)</b> — tap to toggle\n• <code>min_score</code>: {s['min_score']}/9 | <code>mtf_mode</code>: {s['mtf_mode']} | <code>mem_bars</code>: {s.get('mem_bars', 2)}"
+        r1 = [{"text": f"{'✅' if t in enabled else '❌'} {t}", "callback_data": f"tog:{t}"} for t in ALL_TRIGGERS[:4]]
+        r2 = [{"text": f"{'✅' if t in enabled else '❌'} {t}", "callback_data": f"tog:{t}"} for t in ALL_TRIGGERS[4:]]
+        rows = tabs + [r1, r2, [{"text": "🤖 Back to Status", "callback_data": "view:status"}]]
+
+    return body + diff_txt, {"inline_keyboard": rows}
 
 
 def _perf_view(config: dict) -> tuple[str, dict]:
     ov, _ = tracker.compute_stats(config["risk"].get("initial_capital", 50.0))
     text = (
-        f"📊 <b>PERFORMANCE (fees + slippage)</b>\n"
+        f"📊 <b>LIVE PERFORMANCE (trades.csv)</b>\n"
         f"• Trades: <b>{ov['n']}</b> ({ov['wins']}W / {ov['losses']}L / {ov['be']}BE)\n"
         f"• Win Rate: <b>{ov['wr']:.1f}%</b> | PF: <b>{ov['pf']:.2f}</b>\n"
-        f"• Net P&L: <b>${ov['net']:.2f}</b> ({ov['net_pct']:.1f}%)\n"
-        f"• Total R: <b>{ov['total_r']:.2f}R</b> | Exp: <b>{ov['exp_r']:.2f}R</b>\n"
-        f"• Exits (TP/SL/Other): <b>{ov['tp']}/{ov['sl']}/{ov['other']}</b> | Max Loss Streak: <b>{ov['max_streak']}</b>"
+        f"• Net P&L: <b>${ov['net']:.2f}</b> ({ov['net_pct']:.1f}%) | Total: <b>{ov['total_r']:.2f}R</b>\n"
+        f"• Exits (TP/SL/Other): <b>{ov['tp']}/{ov['sl']}/{ov['other']}</b> | Max Streak: <b>{ov['max_streak']}</b>"
     )
-    markup = {
-        "inline_keyboard": [[
-            {"text": "🔄 Refresh", "callback_data": "view:perf"},
-            {"text": "📋 Strategies", "callback_data": "view:strategies"},
-            {"text": "🤖 Status", "callback_data": "view:status"},
-        ]]
-    }
-    return text, markup
+    return text, {"inline_keyboard": [[{"text": "🔄 Refresh", "callback_data": "view:perf"}, {"text": "📋 Strats", "callback_data": "view:strategies"}, {"text": "🤖 Status", "callback_data": "view:status"}]]}
 
 
 def _strategies_view(config: dict) -> tuple[str, dict]:
     _, by_t = tracker.compute_stats(config["risk"].get("initial_capital", 50.0))
-    lines = ["📋 <b>BY STRATEGY</b>"]
+    lines = ["📋 <b>BY STRATEGY (trades.csv)</b>"]
     for k, v in by_t.items():
         wr = v["wins"] / v["n"] * 100 if v["n"] > 0 else 0.0
-        net = v["gw"] - v["gl"]
-        lines.append(f"• <code>{k}</code>: {v['n']} tr | {wr:.0f}% WR | ${net:.2f}")
-    markup = {
-        "inline_keyboard": [[
-            {"text": "🔄 Refresh", "callback_data": "view:strategies"},
-            {"text": "📊 Perf", "callback_data": "view:perf"},
-            {"text": "🤖 Status", "callback_data": "view:status"},
-        ]]
-    }
-    return "\n".join(lines), markup
+        lines.append(f"• <code>{k}</code>: {v['n']} tr | {wr:.0f}% WR | ${v['gw'] - v['gl']:.2f}")
+    return "\n".join(lines), {"inline_keyboard": [[{"text": "🔄 Refresh", "callback_data": "view:strategies"}, {"text": "📊 Perf", "callback_data": "view:perf"}, {"text": "🤖 Status", "callback_data": "view:status"}]]}
 
 
-def _help_text() -> str:
-    keys = "\n".join(f"• <code>{k}</code> ({lo}–{hi})" for k, (lo, hi, _, _) in GUARDRAILS.items())
-    return (
-        f"📖 <b>SOL-MTF v4 Help</b>\n"
-        f"/status — Live MTF context & quick controls\n"
-        f"/config — Settings & tap-to-toggle strategies\n"
-        f"/perf — Overall P&L & R-multiple stats\n"
-        f"/strategies — Per-trigger breakdown\n"
-        f"/toggle <code>SQ</code> — Toggle any trigger\n"
-        f"/pause | /resume — Pause or resume scanner\n\n"
-        f"<b>Allowed /set keys:</b>\n{keys}\n"
-        f"<i>Example: /set min_score 7</i>"
-    )
+def _blocked_view(config: dict) -> str:
+    df15, df1h, df4h = _get_bt_data(config)
+    res = backtester.run_backtest(df15, df1h, df4h, config)
+    blk = res["blocked"]
+    tot = sum(blk.values()) or 1
+    lines = [f"🚧 <b>WHY SETUPS WERE BLOCKED (10d / {len(df15)} bars)</b>"]
+    for k, v in blk.items():
+        if v > 0:
+            lines.append(f"• {k}: <b>{v}</b> ({v / tot * 100:.1f}%)")
+    return "\n".join(lines)
 
 
-# ═══════════════════════════ COMMAND & BUTTON POLLING ═══════════════════════════
+def _send_live_chart(config: dict) -> None:
+    sym = config.get("symbols", ["SOL-USDT"])[0]
+    df15 = bingx_api.fetch_klines(sym, "15m", 250, config.get("api", {}))
+    png = charting.render_chart_png(df15, sym, config, tracker.get_open_trade(sym))
+    send_photo(png, caption=f"📈 <b>{sym} 15m Live Chart</b>")
+
+
 def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         return False, False
 
     last_id = state.get("last_update_id", 0)
     try:
-        r = requests.get(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates",
-            params={"offset": last_id + 1, "timeout": 5},
-            timeout=10,
-        )
+        r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates", params={"offset": last_id + 1, "timeout": 5}, timeout=10)
         r.raise_for_status()
         updates = r.json().get("result", [])
     except Exception:
@@ -286,32 +341,31 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
             state["last_update_id"] = upd_id
             state_changed = True
 
-        # 1. Handle Inline Button Taps
         cb = upd.get("callback_query")
         if cb:
-            cb_chat = str(cb.get("message", {}).get("chat", {}).get("id", ""))
-            if cb_chat != TELEGRAM_CHAT_ID:
+            if str(cb.get("message", {}).get("chat", {}).get("id", "")) != TELEGRAM_CHAT_ID:
                 continue
-            cb_id = cb["id"]
-            msg_id = cb["message"]["message_id"]
-            data = cb.get("data", "")
+            cb_id, msg_id, data = cb["id"], cb["message"]["message_id"], cb.get("data", "")
 
             if data == "view:status":
                 txt, mk = _status_view(config, state)
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id, "Refreshed")
-            elif data == "view:config":
-                txt, mk = _config_view(config)
-                edit_telegram(msg_id, txt, mk)
-                answer_callback(cb_id)
             elif data == "view:perf":
                 txt, mk = _perf_view(config)
                 edit_telegram(msg_id, txt, mk)
-                answer_callback(cb_id, "Refreshed")
+                answer_callback(cb_id)
             elif data == "view:strategies":
                 txt, mk = _strategies_view(config)
                 edit_telegram(msg_id, txt, mk)
-                answer_callback(cb_id, "Refreshed")
+                answer_callback(cb_id)
+            elif data.startswith("cfg:"):
+                txt, mk = _config_view(config, data.split(":", 1)[1])
+                edit_telegram(msg_id, txt, mk)
+                answer_callback(cb_id)
+            elif data == "act:chart":
+                answer_callback(cb_id, "Rendering chart...")
+                _send_live_chart(config)
             elif data in ("act:pause", "act:resume"):
                 state["paused"] = data == "act:pause"
                 state_changed = True
@@ -321,20 +375,29 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
             elif data.startswith("tog:"):
                 trig = data.split(":", 1)[1]
                 if trig in ALL_TRIGGERS:
-                    enabled = config.setdefault("strategy", {}).setdefault("enabled_triggers", ["PB", "BO", "ST", "MC"])
+                    old_cfg = copy.deepcopy(config)
+                    enabled = config.setdefault("strategy", {}).setdefault("enabled_triggers", ["PB", "BO", "ST", "MC", "RB"])
                     if trig in enabled:
                         enabled.remove(trig)
-                        toast = f"{trig} OFF"
                     else:
                         enabled.append(trig)
-                        toast = f"{trig} ON"
                     config_changed = True
-                    txt, mk = _config_view(config)
+                    answer_callback(cb_id, f"Toggled {trig}, backtesting...")
+                    diff = _run_config_diff(old_cfg, config)
+                    txt, mk = _config_view(config, "triggers", diff)
                     edit_telegram(msg_id, txt, mk)
-                    answer_callback(cb_id, toast)
+            elif data.startswith("qset:"):
+                _, key, val = data.split(":", 2)
+                if key in SETTINGS_SCHEMA:
+                    old_cfg = copy.deepcopy(config)
+                    config[SETTINGS_SCHEMA[key][0]][key] = val
+                    config_changed = True
+                    answer_callback(cb_id, f"{key} = {val}")
+                    diff = _run_config_diff(old_cfg, config)
+                    txt, mk = _config_view(config, "filters", diff)
+                    edit_telegram(msg_id, txt, mk)
             continue
 
-        # 2. Handle Slash Commands
         msg = upd.get("message") or {}
         if str(msg.get("chat", {}).get("id", "")) != TELEGRAM_CHAT_ID:
             continue
@@ -349,55 +412,44 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
             txt, mk = _status_view(config, state)
             send_telegram(txt, mk)
         elif cmd == "/config":
-            txt, mk = _config_view(config)
+            txt, mk = _config_view(config, "triggers")
             send_telegram(txt, mk)
+        elif cmd == "/chart":
+            _send_live_chart(config)
         elif cmd == "/perf":
             txt, mk = _perf_view(config)
             send_telegram(txt, mk)
         elif cmd == "/strategies":
             txt, mk = _strategies_view(config)
             send_telegram(txt, mk)
+        elif cmd == "/blocked":
+            send_telegram(_blocked_view(config))
         elif cmd == "/help":
-            send_telegram(_help_text())
-        elif cmd == "/pause":
-            state["paused"] = True
+            lines = ["📖 <b>Configurable /set Keys:</b>"] + [f"• <code>{k}</code> — {d}" for k, (_, _, _, d) in SETTINGS_SCHEMA.items()]
+            send_telegram("\n".join(lines))
+        elif cmd in ("/pause", "/resume"):
+            state["paused"] = cmd == "/pause"
             state_changed = True
             txt, mk = _status_view(config, state)
             send_telegram(txt, mk)
-        elif cmd == "/resume":
-            state["paused"] = False
-            state_changed = True
-            txt, mk = _status_view(config, state)
-            send_telegram(txt, mk)
-        elif cmd == "/toggle" and len(parts) == 2:
-            trig = parts[1].upper()
-            if trig not in ALL_TRIGGERS:
-                send_telegram(f"❌ Unknown strategy <code>{trig}</code>. Use: {', '.join(ALL_TRIGGERS)}")
+        elif cmd == "/set" and len(parts) >= 3:
+            key, raw_val = parts[1].lower(), " ".join(parts[2:])
+            if key not in SETTINGS_SCHEMA:
+                send_telegram(f"❌ Unknown key <code>{key}</code>. Send /help to see all keys.")
                 continue
-            enabled = config.setdefault("strategy", {}).setdefault("enabled_triggers", ["PB", "BO", "ST", "MC"])
-            if trig in enabled:
-                enabled.remove(trig)
-            else:
-                enabled.append(trig)
-            config_changed = True
-            txt, mk = _config_view(config)
-            send_telegram(txt, mk)
-        elif cmd == "/set" and len(parts) == 3:
-            key, raw_val = parts[1].lower(), parts[2]
-            if key not in GUARDRAILS:
-                send_telegram(f"❌ Unknown setting <code>{key}</code>. Send /help to see allowed keys.")
-                continue
-            lo, hi, cast, section = GUARDRAILS[key]
+            sec, cast, valid_fn, desc = SETTINGS_SCHEMA[key]
             try:
                 val = cast(raw_val)
             except ValueError:
-                send_telegram(f"❌ Invalid value: <code>{raw_val}</code>")
+                send_telegram(f"❌ Invalid value for <code>{key}</code> ({desc}).")
                 continue
-            if not (lo <= val <= hi):
-                send_telegram(f"🛡️ Guardrail: <code>{key}</code> must be between {lo} and {hi}.")
+            if not valid_fn(val):
+                send_telegram(f"🛡️ Out of range for <code>{key}</code> ({desc}).")
                 continue
-            config[section][key] = val
+            old_cfg = copy.deepcopy(config)
+            config[sec][key] = val
             config_changed = True
-            send_telegram(f"✅ Updated <code>{key}</code> to <b>{val}</b>.")
+            diff = _run_config_diff(old_cfg, config)
+            send_telegram(f"✅ Updated <code>{key}</code> → <b>{val}</b>{diff}")
 
     return config_changed, state_changed

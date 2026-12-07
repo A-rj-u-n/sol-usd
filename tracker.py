@@ -9,7 +9,7 @@ TRADES_FILE = "trades.csv"
 COLUMNS = [
     "signal_id", "timestamp_utc", "symbol", "side", "trigger", "score",
     "entry", "sl", "tp1", "tp2", "sl_pct", "tp_pct", "qty", "risk_usd",
-    "exit_mode", "tp1_hit", "status", "exit_price", "exit_time_utc",
+    "exit_mode", "tp1_hit", "be_done", "status", "exit_price", "exit_time_utc",
     "pnl_usd", "r_multiple",
 ]
 
@@ -63,6 +63,7 @@ def log_signal(sig: dict, symbol: str, bar_ts_ms: int) -> str:
         "risk_usd": f"{sig['risk_usd']:.2f}",
         "exit_mode": sig["exit_mode"],
         "tp1_hit": "0",
+        "be_done": "0",
         "status": "OPEN",
         "exit_price": "",
         "exit_time_utc": "",
@@ -76,12 +77,13 @@ def log_signal(sig: dict, symbol: str, bar_ts_ms: int) -> str:
 
 
 def grade_open_trades(symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) -> tuple[list[dict], list[dict]]:
-    """Returns (closed_now, tp1_events)."""
+    """Returns (closed_now, events) where events are TP1 or Fixed-BE notifications."""
     rows = _read_rows()
     if not rows or df_15m.empty:
         return [], []
 
     max_bars = risk_cfg.get("max_bars", 96)
+    be_at_r = risk_cfg.get("be_at_r", 0.0)
     tp1_pct = risk_cfg.get("tp1_pct", 60) / 100.0
     be_buf = risk_cfg.get("be_buf", 0.1) / 100.0
     trail_mult = risk_cfg.get("trail_mult", 2.0)
@@ -90,7 +92,7 @@ def grade_open_trades(symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) -> tupl
     slip_px = risk_cfg.get("slip_ticks", 3) * risk_cfg.get("mintick", 0.001)
 
     atr_series = indicators.atr(df_15m, 14)
-    closed_now, tp1_events = [], []
+    closed_now, events = [], []
     modified = False
 
     for row in rows:
@@ -107,8 +109,9 @@ def grade_open_trades(symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) -> tupl
         side = row["side"]
         fixed_mode = row.get("exit_mode", "Fixed R:R") == "Fixed R:R"
         tp1_done = row.get("tp1_hit", "0") == "1"
-        risk_dist = abs(entry - sl)
-        risk_usd = float(row.get("risk_usd") or (qty * risk_dist))
+        be_done = row.get("be_done", "0") == "1"
+        risk_usd = float(row.get("risk_usd") or 0.0)
+        risk_dist = (risk_usd / qty) if (qty > 0 and risk_usd > 0) else abs(entry - sl)
         if risk_dist == 0:
             continue
 
@@ -118,33 +121,41 @@ def grade_open_trades(symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) -> tupl
             bar_ts = int(bar["ts"])
             high, low, close = float(bar["high"]), float(bar["low"]), float(bar["close"])
             a = float(atr_series.loc[idx])
-
             outcome, exit_price = None, None
 
             if fixed_mode:
                 if side == "LONG":
                     if low <= sl:
-                        outcome, exit_price = "SL_HIT", sl
+                        outcome, exit_price = ("BE_HIT" if be_done else "SL_HIT"), sl
                     elif high >= tp2:
                         outcome, exit_price = "TP_HIT", tp2
+                    elif be_at_r > 0 and not be_done and high >= entry + risk_dist * be_at_r:
+                        be_done = True
+                        sl = max(sl, entry * (1 + be_buf))
+                        row["be_done"], row["sl"] = "1", f"{sl:.4f}"
+                        modified = True
+                        events.append({"type": "BE", "symbol": symbol, "side": side, "be_at_r": be_at_r, "sl": sl})
                 else:
                     if high >= sl:
-                        outcome, exit_price = "SL_HIT", sl
+                        outcome, exit_price = ("BE_HIT" if be_done else "SL_HIT"), sl
                     elif low <= tp2:
                         outcome, exit_price = "TP_HIT", tp2
+                    elif be_at_r > 0 and not be_done and low <= entry - risk_dist * be_at_r:
+                        be_done = True
+                        sl = min(sl, entry * (1 - be_buf))
+                        row["be_done"], row["sl"] = "1", f"{sl:.4f}"
+                        modified = True
+                        events.append({"type": "BE", "symbol": symbol, "side": side, "be_at_r": be_at_r, "sl": sl})
             else:
-                # Scaled mode: check SL, then TP1, then TP2, then trail
                 if side == "LONG":
                     if low <= sl:
                         outcome, exit_price = ("BE_TRAIL" if tp1_done else "SL_HIT"), sl
                     elif not tp1_done and high >= tp1:
                         tp1_done = True
-                        row["tp1_hit"] = "1"
-                        be_lvl = entry * (1 + be_buf)
-                        sl = max(sl, be_lvl)
-                        row["sl"] = f"{sl:.4f}"
+                        sl = max(sl, entry * (1 + be_buf))
+                        row["tp1_hit"], row["sl"] = "1", f"{sl:.4f}"
                         modified = True
-                        tp1_events.append({"symbol": symbol, "side": side, "price": tp1, "be_lvl": sl})
+                        events.append({"type": "TP1", "symbol": symbol, "side": side, "price": tp1, "sl": sl})
                     if outcome is None and high >= tp2:
                         outcome, exit_price = "TP2_HIT", tp2
                     elif outcome is None and tp1_done and trail_mult > 0:
@@ -156,12 +167,10 @@ def grade_open_trades(symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) -> tupl
                         outcome, exit_price = ("BE_TRAIL" if tp1_done else "SL_HIT"), sl
                     elif not tp1_done and low <= tp1:
                         tp1_done = True
-                        row["tp1_hit"] = "1"
-                        be_lvl = entry * (1 - be_buf)
-                        sl = min(sl, be_lvl)
-                        row["sl"] = f"{sl:.4f}"
+                        sl = min(sl, entry * (1 - be_buf))
+                        row["tp1_hit"], row["sl"] = "1", f"{sl:.4f}"
                         modified = True
-                        tp1_events.append({"symbol": symbol, "side": side, "price": tp1, "be_lvl": sl})
+                        events.append({"type": "TP1", "symbol": symbol, "side": side, "price": tp1, "sl": sl})
                     if outcome is None and low <= tp2:
                         outcome, exit_price = "TP2_HIT", tp2
                     elif outcome is None and tp1_done and trail_mult > 0:
@@ -193,17 +202,16 @@ def grade_open_trades(symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) -> tupl
 
     if modified:
         _write_rows(rows)
-    return closed_now, tp1_events
+    return closed_now, events
 
 
 def compute_stats(initial_capital: float = 50.0) -> tuple[dict, dict]:
-    """Computes overall performance and per-strategy breakdown from trades.csv."""
     rows = [r for r in _read_rows() if r.get("status") != "OPEN"]
     overall = {
         "n": 0, "wins": 0, "losses": 0, "be": 0, "gw": 0.0, "gl": 0.0,
         "max_streak": 0, "tp": 0, "sl": 0, "other": 0, "total_r": 0.0, "net": 0.0,
     }
-    by_trig = {k: {"n": 0, "wins": 0, "gw": 0.0, "gl": 0.0} for k in ["PB", "BO", "ST", "MC", "RV", "SQ", "AV"]}
+    by_trig = {k: {"n": 0, "wins": 0, "gw": 0.0, "gl": 0.0} for k in ["PB", "BO", "ST", "MC", "RV", "SQ", "AV", "RB"]}
     cur_streak = 0
 
     for r in rows:
