@@ -6,7 +6,8 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 import requests
 
-MACRO_CACHE_FILE = "macro_cache.json"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MACRO_CACHE_FILE = os.path.join(BASE_DIR, "macro_cache.json")
 MACRO_FEED_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
 RSS_FEEDS = [
@@ -16,8 +17,10 @@ RSS_FEEDS = [
 ]
 
 
-def load_dotenv(path: str = ".env") -> None:
-    """Zero-dependency .env loader so CLI runs (--once / backtester) see secrets too."""
+def load_dotenv(path: str | None = None) -> None:
+    """Zero-dependency .env loader anchored to the project directory."""
+    if path is None:
+        path = os.path.join(BASE_DIR, ".env")
     if not os.path.exists(path):
         return
     try:
@@ -29,7 +32,6 @@ def load_dotenv(path: str = ".env") -> None:
                     os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
     except Exception:
         pass
-
 
 def fetch_recent_headlines(limit: int = 8) -> list[str]:
     headlines = []
@@ -75,7 +77,7 @@ def fetch_auto_macro_events(force: bool = False) -> list[dict]:
                 raw_dt = (item.get("date") or "").replace("Z", "+00:00")
                 if not raw_dt:
                     continue
-                
+
                 try:
                     dt_utc = datetime.fromisoformat(raw_dt).astimezone(timezone.utc)
                     ts_str = dt_utc.strftime("%Y-%m-%d %H:%M")

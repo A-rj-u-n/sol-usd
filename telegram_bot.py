@@ -134,7 +134,7 @@ def register_commands() -> None:
     if not TELEGRAM_TOKEN:
         return
     try:
-        requests.post(f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/setMyCommands", json={"commands": BOT_COMMANDS}, timeout=10)
+        requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/setMyCommands", json={"commands": BOT_COMMANDS}, timeout=10)
     except Exception:
         pass
 
@@ -178,7 +178,7 @@ def send_photo(png_buf, caption: str = "", state: dict | None = None) -> int | N
         return None
     try:
         r = requests.post(
-            f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/sendPhoto",
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto",
             data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption, "parse_mode": "HTML"},
             files={"photo": ("chart.png", png_buf, "image/png")},
             timeout=20,
@@ -203,7 +203,7 @@ def edit_telegram(message_id: int, message: str, reply_markup: dict | None = Non
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
     try:
-        r = requests.post(f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/editMessageText", json=payload, timeout=10)
+        r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/editMessageText", json=payload, timeout=10)
         if not r.ok and "message is not modified" not in r.text:
             print(f"[EDIT TELEGRAM ERROR] {r.text[:200]}")
     except Exception as e:
@@ -214,7 +214,7 @@ def answer_callback(callback_id: str, text: str = "") -> None:
     if not TELEGRAM_TOKEN:
         return
     try:
-        requests.post(f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/answerCallbackQuery", json={"callback_query_id": callback_id, "text": text}, timeout=10)
+        requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/answerCallbackQuery", json={"callback_query_id": callback_id, "text": text}, timeout=10)
     except Exception:
         pass
 
@@ -229,7 +229,7 @@ def clear_chat_messages(state: dict, keep_ids: set[int] | None = None) -> int:
         batch = ids[i : i + 100]
         try:
             r = requests.post(
-                f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/deleteMessages",
+                f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/deleteMessages",
                 json={"chat_id": TELEGRAM_CHAT_ID, "message_ids": batch},
                 timeout=12,
             )
@@ -237,12 +237,11 @@ def clear_chat_messages(state: dict, keep_ids: set[int] | None = None) -> int:
                 deleted += len(batch)
             else:
                 for mid in batch:
-                    requests.post(f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/deleteMessage", json={"chat_id": TELEGRAM_CHAT_ID, "message_id": mid}, timeout=5)
+                    requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/deleteMessage", json={"chat_id": TELEGRAM_CHAT_ID, "message_id": mid}, timeout=5)
         except Exception:
             pass
     state["tracked_msg_ids"] = list(keep)
     return deleted
-
 
 def prune_expired_ai_signals(state: dict, ttl_sec: int = 1800) -> bool:
     """Moves unclicked AI proposals older than 30 mins into shadow_signals.csv and cleans state."""
@@ -565,10 +564,11 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
 
     last_id = state.get("last_update_id", 0)
     try:
-        r = requests.get(f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/getUpdates", params={"offset": last_id + 1, "timeout": 5}, timeout=10)
+        r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates", params={"offset": last_id + 1, "timeout": 5}, timeout=10)
         r.raise_for_status()
         updates = r.json().get("result", [])
     except Exception:
+        print(f"[GETUPDATES ERR] {e}")
         return False, state_changed
 
     for upd in updates:
