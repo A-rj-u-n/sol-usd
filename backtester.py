@@ -13,13 +13,39 @@ def _align_htf(ts_15m: np.ndarray, htf_df: pd.DataFrame) -> list[dict]:
         else:
             row = htf_df.iloc[i]
             out.append({
-                "dir": int(row["dir"]),
-                "rsi": float(row["rsi"]),
-                "adx": float(row["adx"]),
-                "above_fast": bool(row["above_fast"]),
-                "below_fast": bool(row["below_fast"]),
+                "dir": int(row["dir"]), "rsi": float(row["rsi"]), "adx": float(row["adx"]),
+                "above_fast": bool(row["above_fast"]), "below_fast": bool(row["below_fast"]),
             })
     return out
+
+
+def _precompute_avwaps(df: pd.DataFrame, lb50: int) -> tuple[np.ndarray, np.ndarray]:
+    n = len(df)
+    hlc3 = ((df["high"] + df["low"] + df["close"]) / 3.0).to_numpy()
+    vol, lows, highs = df["volume"].to_numpy(), df["low"].to_numpy(), df["high"].to_numpy()
+    roll_lo = df["low"].rolling(lb50, min_periods=1).min().to_numpy()
+    roll_hi = df["high"].rolling(lb50, min_periods=1).max().to_numpy()
+    av_l, av_s = np.full(n, np.nan), np.full(n, np.nan)
+    pv_l = v_l = pv_s = v_s = 0.0
+    for i in range(n):
+        if lows[i] <= roll_lo[i]:
+            pv_l, v_l = hlc3[i] * vol[i], vol[i]
+        else:
+            pv_l += hlc3[i] * vol[i]
+            v_l += vol[i]
+        av_l[i] = pv_l / v_l if v_l > 0 else np.nan
+        if highs[i] >= roll_hi[i]:
+            pv_s, v_s = hlc3[i] * vol[i], vol[i]
+        else:
+            pv_s += hlc3[i] * vol[i]
+            v_s += vol[i]
+        av_s[i] = pv_s / v_s if v_s > 0 else np.nan
+    return av_l, av_s
+
+
+def _linreg_end(arr: np.ndarray) -> float:
+    slope, intercept = np.polyfit(np.arange(len(arr)), arr, 1)
+    return float(slope * (len(arr) - 1) + intercept)
 
 
 def run_backtest(
@@ -31,6 +57,7 @@ def run_backtest(
 ) -> dict:
     strat = config.get("strategy", {})
     risk = config.get("risk", {})
+    shock_cfg = config.get("shock_and_ai", {})
 
     htf_fast, htf_slow = strat.get("htf_fast", 20), strat.get("htf_slow", 50)
     ts_15m = df_15m["ts"].to_numpy()
@@ -57,91 +84,111 @@ def run_backtest(
     macdL = (indicators.ema(df_15m["close"], 12) - indicators.ema(df_15m["close"], 26)).to_numpy()
     macdSg = indicators.ema(pd.Series(macdL), 9).to_numpy()
     stDir = indicators.supertrend_dir(df_15m, 3.0, 10).to_numpy()
+    bbBasis = df_15m["close"].rolling(20).mean().to_numpy()
+    bbDev = (2.0 * df_15m["close"].rolling(20).std(ddof=0)).to_numpy()
+    bbUp, bbLo = bbBasis + bbDev, bbBasis - bbDev
+    kcMid = indicators.ema(df_15m["close"], 20).to_numpy()
+    kcAtr = indicators.atr(df_15m, 20).to_numpy()
+    sqzOn = (bbLo > kcMid - 1.5 * kcAtr) & (bbUp < kcMid + 1.5 * kcAtr)
+    mid_donch = ((df_15m["high"].rolling(20).max() + df_15m["low"].rolling(20).min()) / 2.0).to_numpy()
+    sqz_src = c - (mid_donch + bbBasis) / 2.0
+
     last_ph, last_pl = indicators.pivot_levels(df_15m, 5, 5)
     lb50, lb100 = strat.get("lb50", 50), strat.get("lb100", 100)
     roll_lo50 = df_15m["low"].rolling(lb50).min().to_numpy()
     roll_hi50 = df_15m["high"].rolling(lb50).max().to_numpy()
+    avwapL, avwapS = _precompute_avwaps(df_15m, lb50)
+    lr_weights = np.arange(lb100, dtype=float) - (lb100 - 1) / 2.0  # Exact sign of linreg_slope
 
-    enabled = set(strat.get("enabled_triggers", ["PB", "BO", "ST", "MC", "RB"]))
+    enabled = set(strat.get("enabled_triggers", ["PB", "BO", "ST", "MC", "RB", "SW"]))
     min_score = strat.get("min_score", 6)
-    mtf_mode = strat.get("mtf_mode", "Strict")
-    btc_mode = strat.get("btc_mode", "Off")
-    mem_bars = strat.get("mem_bars", 2)
-    max_chase_atr = strat.get("max_chase_atr", 1.0)
+    mtf_mode, btc_mode = strat.get("mtf_mode", "Strict"), strat.get("btc_mode", "Off")
+    mem_bars, max_chase_atr = strat.get("mem_bars", 2), strat.get("max_chase_atr", 1.0)
     htf_rsi_max = strat.get("htf_rsi_max", 75.0)
-    adx_min = strat.get("adx_min", 20.0)
-    bo_vol_mult = strat.get("bo_vol_mult", 1.3)
-    rev_lookback = strat.get("rev_lookback", 20)
+    rsi_max_l, rsi_min_s = strat.get("rsi_max_l", 70.0), strat.get("rsi_min_s", 30.0)
+    adx_min, bo_vol_mult = strat.get("adx_min", 20.0), strat.get("bo_vol_mult", 1.3)
+    sqz_min_bars, rev_lookback = strat.get("sqz_min_bars", 6), strat.get("rev_lookback", 20)
     room_atr = strat.get("room_atr", 1.5)
     atr_lo, atr_hi = strat.get("atr_rank_lo", 5.0), strat.get("atr_rank_hi", 95.0)
     chop_max = strat.get("chop_max", 0.0)
-    stop_mode = strat.get("stop_mode", "Swing")
-    sl_mult = strat.get("sl_mult", 1.5)
-    swing_len = strat.get("swing_len", 10)
+    stop_mode, sl_mult, swing_len = strat.get("stop_mode", "Swing"), strat.get("sl_mult", 1.5), strat.get("swing_len", 10)
     min_stop_atr, max_stop_atr = strat.get("min_stop_atr", 1.0), strat.get("max_stop_atr", 3.0)
 
-    equity = risk.get("initial_capital", 50.0)
-    margin_usd = risk.get("margin_usd", 10.0)
-    leverage = risk.get("leverage", 10)
-    risk_target = risk.get("risk_usd", 5.0)
-    rev_size_mult = risk.get("rev_size_mult", 0.5)
+    init_cap = risk.get("initial_capital", 50.0)
+    equity = peak_eq = init_cap
+    max_dd_usd = max_dd_pct = 0.0
+
+    margin_usd, leverage = risk.get("margin_usd", 30.0), risk.get("leverage", 10)
+    risk_target, rev_size_mult = risk.get("risk_usd", 3.0), risk.get("rev_size_mult", 0.5)
+    allow_long, allow_short = risk.get("allow_long", True), risk.get("allow_short", True)
+    max_open = int(risk.get("max_open_trades", 2))
+    allow_pyramid, pyramid_min_r = risk.get("allow_pyramid", True), float(risk.get("pyramid_min_r", 0.8))
+    allow_opp_rb = risk.get("allow_opp_rb", True)
+    anti_tilt = risk.get("anti_tilt", True)
+    anti_tilt_losses = int(risk.get("anti_tilt_losses", 2))
+    anti_tilt_mult = float(risk.get("anti_tilt_mult", 0.5))
     fixed_mode = risk.get("exit_mode", "Fixed R:R") == "Fixed R:R"
-    rr_fixed = risk.get("rr_fixed", 2.0)
-    be_at_r = risk.get("be_at_r", 0.0)
+    rr_fixed, be_at_r = risk.get("rr_fixed", 2.0), risk.get("be_at_r", 0.0)
     tp1_r, tp2_r = risk.get("tp1_r", 1.0), risk.get("tp2_r", 2.5)
-    tp1_pct = risk.get("tp1_pct", 60) / 100.0
-    be_buf = risk.get("be_buf", 0.1) / 100.0
+    tp1_pct, be_buf = risk.get("tp1_pct", 60) / 100.0, risk.get("be_buf", 0.1) / 100.0
     trail_mult = risk.get("trail_mult", 2.0)
-    max_stop_pct = risk.get("max_stop_pct", 2.0)
-    liq_safety = risk.get("liq_safety", 0.5)
-    fee_pct = risk.get("fee_pct_side", 0.05) / 100.0
-    fee_usd = risk.get("fee_usd_side", 0.0)
+    max_stop_pct, liq_safety = risk.get("max_stop_pct", 2.0), risk.get("liq_safety", 0.5)
+    fee_pct, fee_usd = risk.get("fee_pct_side", 0.05) / 100.0, risk.get("fee_usd_side", 0.0)
     slip_px = risk.get("slip_ticks", 3) * risk.get("mintick", 0.001)
-    use_cost = risk.get("use_cost_filter", True)
-    max_cost_pct = risk.get("max_cost_pct", 40.0)
-    cd_win = risk.get("cd_win", 2)
-    cd_loss = risk.get("cd_loss", 5)
-    cd_loss_opp = risk.get("cd_loss_opp", 2)
+    use_cost, max_cost_pct = risk.get("use_cost_filter", True), risk.get("max_cost_pct", 40.0)
+    cd_win, cd_loss, cd_loss_opp = risk.get("cd_win", 2), risk.get("cd_loss", 5), risk.get("cd_loss_opp", 2)
     max_bars = risk.get("max_bars", 96)
 
-    pos = None
+    shock_enabled = shock_cfg.get("enabled", True)
+    shock_atr_mult = float(shock_cfg.get("shock_atr_mult", 3.0))
+    shock_vol_mult = float(shock_cfg.get("shock_vol_mult", 3.0))
+    shock_pause_bars = int(shock_cfg.get("shock_pause_bars", 2))
+
+    open_positions: list[dict] = []
     last_exit_i, last_exit_side, last_was_loss = -1000, None, False
+    consec_losses = 0
+    shock_pause_until_i = -1
     mem = {"LONG": None, "SHORT": None}
     trades = []
+    autopsy_tags = {"CLEAN_TP": 0, "LEFT_MONEY": 0, "WICK_OUT_STOP_HUNT": 0, "NEAR_MISS_TP": 0, "WRONG_DIRECTION": 0}
     blk = {
-        "In trade": 0, "Vol/chop": 0, "Cooldown": 0, "Score": 0,
-        "MTF": 0, "TF1 RSI": 0, "BTC": 0, "Stop wide": 0, "Cost": 0, "PASSED": 0,
+        "In trade": 0, "Vol/chop": 0, "Shock pause": 0, "Cooldown": 0,
+        "Score": 0, "MTF": 0, "TF1 RSI": 0, "BTC": 0, "Stop wide": 0, "Cost": 0, "PASSED": 0, "Range/Side": 0
     }
 
+    n_bars = len(df_15m)
     start_i = max(210, lb100 + 2)
-    for i in range(start_i, len(df_15m)):
-        if pos is not None:
-            outcome, exit_px = None, None
+    for i in range(start_i, n_bars):
+        still_open = []
+        for pos in open_positions:
             side = pos["side"]
+            is_long = side == "LONG"
+            fav = (h[i] - pos["entry"]) / pos["dist"] if is_long else (pos["entry"] - l[i]) / pos["dist"]
+            adv = (pos["entry"] - l[i]) / pos["dist"] if is_long else (h[i] - pos["entry"]) / pos["dist"]
+            pos["mfe_r"], pos["mae_r"] = max(pos["mfe_r"], fav), max(pos["mae_r"], adv)
+
+            outcome, exit_px = None, None
             if fixed_mode:
-                if side == "LONG":
+                if is_long:
                     if l[i] <= pos["sl"]:
                         outcome, exit_px = ("BE" if pos["be_done"] else "SL"), pos["sl"]
                     elif h[i] >= pos["tp2"]:
                         outcome, exit_px = "TP", pos["tp2"]
                     elif be_at_r > 0 and not pos["be_done"] and h[i] >= pos["entry"] + pos["dist"] * be_at_r:
-                        pos["be_done"] = True
-                        pos["sl"] = max(pos["sl"], pos["entry"] * (1 + be_buf))
+                        pos["be_done"], pos["sl"] = True, max(pos["sl"], pos["entry"] * (1 + be_buf))
                 else:
                     if h[i] >= pos["sl"]:
                         outcome, exit_px = ("BE" if pos["be_done"] else "SL"), pos["sl"]
                     elif l[i] <= pos["tp2"]:
                         outcome, exit_px = "TP", pos["tp2"]
                     elif be_at_r > 0 and not pos["be_done"] and l[i] <= pos["entry"] - pos["dist"] * be_at_r:
-                        pos["be_done"] = True
-                        pos["sl"] = min(pos["sl"], pos["entry"] * (1 - be_buf))
+                        pos["be_done"], pos["sl"] = True, min(pos["sl"], pos["entry"] * (1 - be_buf))
             else:
-                if side == "LONG":
+                if is_long:
                     if l[i] <= pos["sl"]:
                         outcome, exit_px = ("BE" if pos["tp1_done"] else "SL"), pos["sl"]
                     elif not pos["tp1_done"] and h[i] >= pos["tp1"]:
-                        pos["tp1_done"] = True
-                        pos["sl"] = max(pos["sl"], pos["entry"] * (1 + be_buf))
+                        pos["tp1_done"], pos["sl"] = True, max(pos["sl"], pos["entry"] * (1 + be_buf))
                     if outcome is None and h[i] >= pos["tp2"]:
                         outcome, exit_px = "TP2", pos["tp2"]
                     elif outcome is None and pos["tp1_done"] and trail_mult > 0:
@@ -150,8 +197,7 @@ def run_backtest(
                     if h[i] >= pos["sl"]:
                         outcome, exit_px = ("BE" if pos["tp1_done"] else "SL"), pos["sl"]
                     elif not pos["tp1_done"] and l[i] <= pos["tp1"]:
-                        pos["tp1_done"] = True
-                        pos["sl"] = min(pos["sl"], pos["entry"] * (1 - be_buf))
+                        pos["tp1_done"], pos["sl"] = True, min(pos["sl"], pos["entry"] * (1 - be_buf))
                     if outcome is None and l[i] <= pos["tp2"]:
                         outcome, exit_px = "TP2", pos["tp2"]
                     elif outcome is None and pos["tp1_done"] and trail_mult > 0:
@@ -161,7 +207,7 @@ def run_backtest(
                 outcome, exit_px = "TIME", c[i]
 
             if outcome is not None:
-                sgn = 1 if side == "LONG" else -1
+                sgn = 1 if is_long else -1
                 if not fixed_mode and pos["tp1_done"]:
                     gross = sgn * ((pos["tp1"] - pos["entry"]) * pos["qty"] * tp1_pct + (exit_px - pos["entry"]) * pos["qty"] * (1 - tp1_pct))
                 else:
@@ -169,29 +215,82 @@ def run_backtest(
                 fees = 2 * (pos["qty"] * pos["entry"] * fee_pct + fee_usd + slip_px * pos["qty"])
                 net = gross - fees
                 equity += net
-                trades.append({"side": side, "trig": pos["trig"], "pnl": net, "r": net / pos["risk_usd"]})
-                last_exit_i, last_exit_side, last_was_loss, pos = i, side, net < 0, None
-            continue
+                peak_eq = max(peak_eq, equity)
+                dd_u = peak_eq - equity
+                if dd_u > max_dd_usd:
+                    max_dd_usd = dd_u
+                    max_dd_pct = (dd_u / max(peak_eq, 1.0)) * 100.0
 
-        # Raw triggers
+                post_hi, post_lo = h[i + 1 : min(n_bars, i + 17)], l[i + 1 : min(n_bars, i + 17)]
+                if "TP" in outcome:
+                    extra_r = (
+                        ((post_hi.max() - pos["tp2"]) / pos["dist"] if is_long else (pos["tp2"] - post_lo.min()) / pos["dist"])
+                        if len(post_hi) else 0.0
+                    )
+                    autopsy_tags["LEFT_MONEY" if extra_r >= 1.0 else "CLEAN_TP"] += 1
+                elif outcome == "SL":
+                    wick_tp = bool((np.any(post_hi >= pos["tp2"]) if is_long else np.any(post_lo <= pos["tp2"])) if len(post_hi) else False)
+                    if wick_tp:
+                        autopsy_tags["WICK_OUT_STOP_HUNT"] += 1
+                    elif pos["mfe_r"] >= 1.2:
+                        autopsy_tags["NEAR_MISS_TP"] += 1
+                    else:
+                        autopsy_tags["WRONG_DIRECTION"] += 1
+
+                r_val = net / pos["risk_usd"] if pos["risk_usd"] > 0 else 0.0
+                trades.append({"side": side, "trig": pos["trig"], "pnl": net, "r": r_val, "mfe_r": pos["mfe_r"]})
+                last_exit_i, last_exit_side, last_was_loss = i, side, net < 0
+                consec_losses = (consec_losses + 1) if net < 0 else (0 if net > 0 else consec_losses)
+            else:
+                still_open.append(pos)
+        open_positions = still_open
+
         a = atr15[i]
-        hi50p, lo50p = h[i - lb50: i].max(), l[i - lb50: i].min()
+        v_ma = volMA[i] if (not np.isnan(volMA[i]) and volMA[i] > 0) else 1.0
+        vol_mult = v[i] / v_ma
+        range_atr = (h[i] - l[i]) / max(a, 1e-6)
+        if shock_enabled and (range_atr >= shock_atr_mult or vol_mult >= shock_vol_mult):
+            shock_pause_until_i = max(shock_pause_until_i, i + shock_pause_bars)
+
+        hi50p, lo50p = h[i - lb50 : i].max(), l[i - lb50 : i].min()
+        hi20p, lo20p = h[i - 20 : i].max(), l[i - 20 : i].min()
         t1L = (c[i - 1] <= emaF[i - 1] and c[i] > emaF[i]) and emaF[i] > emaM[i] > emaS[i] and c[i] > o[i]
         t1S = (c[i - 1] >= emaF[i - 1] and c[i] < emaF[i]) and emaF[i] < emaM[i] < emaS[i] and c[i] < o[i]
-        t2L = c[i] > hi50p and v[i] > volMA[i] * bo_vol_mult and (c[i] - o[i]) > a * 0.4
-        t2S = c[i] < lo50p and v[i] > volMA[i] * bo_vol_mult and (o[i] - c[i]) > a * 0.4
+        t2L = c[i] > hi50p and v[i] > v_ma * bo_vol_mult and (c[i] - o[i]) > a * 0.4
+        t2S = c[i] < lo50p and v[i] > v_ma * bo_vol_mult and (o[i] - c[i]) > a * 0.4
         t3L = (stDir[i] - stDir[i - 1]) < 0
         t3S = (stDir[i] - stDir[i - 1]) > 0
         t4L = (macdL[i - 1] <= macdSg[i - 1] and macdL[i] > macdSg[i]) and macdL[i] < 0 and c[i] > emaS[i]
         t4S = (macdL[i - 1] >= macdSg[i - 1] and macdL[i] < macdSg[i]) and macdL[i] > 0 and c[i] < emaS[i]
+        t5L = "RV" in enabled and (c[i - 1] <= bbLo[i - 1] and c[i] > bbLo[i]) and rsi15[i] < 40 and c[i] > o[i]
+        t5S = "RV" in enabled and (c[i - 1] >= bbUp[i - 1] and c[i] < bbUp[i]) and rsi15[i] > 60 and c[i] < o[i]
 
-        low_rec = bool(np.any(l[max(0, i - rev_lookback + 1): i + 1] <= roll_lo50[max(0, i - rev_lookback + 1): i + 1]))
-        hi_rec = bool(np.any(h[max(0, i - rev_lookback + 1): i + 1] >= roll_hi50[max(0, i - rev_lookback + 1): i + 1]))
-        t8L = "RB" in enabled and low_rec and not np.isnan(last_ph[i]) and not np.isnan(last_ph[i - 1]) and (c[i - 1] <= last_ph[i - 1] and c[i] > last_ph[i]) and c[i] > emaF[i] and v[i] > volMA[i] and (c[i] - l[max(0, i - 29): i + 1].min()) <= 6 * a
-        t8S = "RB" in enabled and hi_rec and not np.isnan(last_pl[i]) and not np.isnan(last_pl[i - 1]) and (c[i - 1] >= last_pl[i - 1] and c[i] < last_pl[i]) and c[i] < emaF[i] and v[i] > volMA[i] and (h[max(0, i - 29): i + 1].max() - c[i]) <= 6 * a
+        t6L = t6S = False
+        if "SQ" in enabled and (not sqzOn[i]) and sqzOn[i - 1]:
+            run_prev = 0
+            for k in range(i - 1, max(i - 50, -1), -1):
+                if sqzOn[k]:
+                    run_prev += 1
+                else:
+                    break
+            if run_prev >= sqz_min_bars:
+                sm, sm_p = _linreg_end(sqz_src[i - 19 : i + 1]), _linreg_end(sqz_src[i - 20 : i])
+                t6L = sm > 0 and sm > sm_p and c[i] > bbBasis[i]
+                t6S = sm < 0 and sm < sm_p and c[i] < bbBasis[i]
 
-        trigsL = [n for n, cond in [("PB", t1L), ("BO", t2L), ("ST", t3L), ("MC", t4L)] if cond and n in enabled]
-        trigsS = [n for n, cond in [("PB", t1S), ("BO", t2S), ("ST", t3S), ("MC", t4S)] if cond and n in enabled]
+        t7L = "AV" in enabled and (not np.isnan(avwapL[i])) and l[i] <= avwapL[i] and c[i] > avwapL[i] and c[i] > o[i] and emaF[i] > emaM[i]
+        t7S = "AV" in enabled and (not np.isnan(avwapS[i])) and h[i] >= avwapS[i] and c[i] < avwapS[i] and c[i] < o[i] and emaF[i] < emaM[i]
+
+        low_rec = bool(np.any(l[max(0, i - rev_lookback + 1) : i + 1] <= roll_lo50[max(0, i - rev_lookback + 1) : i + 1]))
+        hi_rec = bool(np.any(h[max(0, i - rev_lookback + 1) : i + 1] >= roll_hi50[max(0, i - rev_lookback + 1) : i + 1]))
+        t8L = "RB" in enabled and low_rec and not np.isnan(last_ph[i]) and not np.isnan(last_ph[i - 1]) and (c[i - 1] <= last_ph[i - 1] and c[i] > last_ph[i]) and c[i] > emaF[i] and v[i] > v_ma and (c[i] - l[max(0, i - 29) : i + 1].min()) <= 6 * a
+        t8S = "RB" in enabled and hi_rec and not np.isnan(last_pl[i]) and not np.isnan(last_pl[i - 1]) and (c[i - 1] >= last_pl[i - 1] and c[i] < last_pl[i]) and c[i] < emaF[i] and v[i] > v_ma and (h[max(0, i - 29) : i + 1].max() - c[i]) <= 6 * a
+
+        t9L = "SW" in enabled and l[i] < lo20p and c[i] > lo20p and (min(o[i], c[i]) - l[i]) >= 1.5 * a and vol_mult >= 2.5
+        t9S = "SW" in enabled and h[i] > hi20p and c[i] < hi20p and (h[i] - max(o[i], c[i])) >= 1.5 * a and vol_mult >= 2.5
+
+        trigsL = [n for n, cond in [("PB", t1L), ("BO", t2L), ("ST", t3L), ("MC", t4L), ("SQ", t6L), ("AV", t7L)] if cond and n in enabled]
+        trigsS = [n for n, cond in [("PB", t1S), ("BO", t2S), ("ST", t3S), ("MC", t4S), ("SQ", t6S), ("AV", t7S)] if cond and n in enabled]
         if trigsL:
             mem["LONG"] = (i, " ".join(trigsL), c[i])
         if trigsS:
@@ -210,43 +309,52 @@ def run_backtest(
             return f"{ts} (late)" if moved <= max_chase_atr * a else None
 
         actL, actS = _act("LONG"), _act("SHORT")
-        if not (actL or actS or t8L or t8S):
+        if not (actL or actS or t5L or t5S or t8L or t8S or t9L or t9S):
             continue
 
-        # Regime gate
-        atr_win = atr15[i - lb100 + 1: i + 1]
+        atr_win = atr15[i - lb100 + 1 : i + 1]
         atr_rank = float(np.sum(atr_win[:-1] <= atr_win[-1]) / (lb100 - 1) * 100)
-        if not (atr_lo <= atr_rank <= atr_hi) or (chop_max > 0 and chop15[i] > chop_max):
+        regime_ok = (atr_lo <= atr_rank <= atr_hi) and (chop_max <= 0 or chop15[i] <= chop_max)
+        sw_ok = atr_rank >= atr_lo
+        if not regime_ok and not (sw_ok and (t9L or t9S)):
             blk["Vol/chop"] += 1
             continue
 
         ctx1, ctx2 = ctx1_list[i], ctx2_list[i]
         d1, d2, btc_d = ctx1["dir"], ctx2["dir"], btc_list[i]["dir"]
-        mid50 = (h[i - lb50 + 1: i + 1].max() + l[i - lb50 + 1: i + 1].min()) / 2.0
-        hi100p, lo100p = h[i - lb100: i].max(), l[i - lb100: i].min()
-        slope = c[i] - c[i - lb100]
+        mid50 = (h[i - lb50 + 1 : i + 1].max() + l[i - lb50 + 1 : i + 1].min()) / 2.0
+        hi100p, lo100p = h[i - lb100 : i].max(), l[i - lb100 : i].min()
+        slope = float(np.dot(lr_weights, c[i - lb100 + 1 : i + 1]))
         trend15 = 1 if (emaF[i] > emaM[i] and c[i] > emaS[i]) else (-1 if (emaF[i] < emaM[i] and c[i] < emaS[i]) else 0)
-        volSup = v[i] > volMA[i]
+        volSup = v[i] > v_ma
         roomL = (c[i] > hi100p) or ((hi100p - c[i]) >= room_atr * a)
         roomS = (c[i] < lo100p) or ((c[i] - lo100p) >= room_atr * a)
-        scoreL = sum([trend15 == 1, d1 == 1, d2 == 1, 48 < rsi15[i] < 70, adx15[i] > adx_min and diP[i] > diM[i], volSup, slope > 0, roomL, c[i] > mid50])
-        scoreS = sum([trend15 == -1, d1 == -1, d2 == -1, 30 < rsi15[i] < 52, adx15[i] > adx_min and diM[i] > diP[i], volSup, slope < 0, roomS, c[i] < mid50])
+        scoreL = sum([trend15 == 1, d1 == 1, d2 == 1, 48 < rsi15[i] < rsi_max_l, adx15[i] > adx_min and diP[i] > diM[i], volSup, slope > 0, roomL, c[i] > mid50])
+        scoreS = sum([trend15 == -1, d1 == -1, d2 == -1, rsi_min_s < rsi15[i] < 52, adx15[i] > adx_min and diM[i] > diP[i], volSup, slope < 0, roomS, c[i] < mid50])
 
-        mtfL = indicators.mtf_allows("LONG", mtf_mode, ctx1, ctx2)
-        mtfS = indicators.mtf_allows("SHORT", mtf_mode, ctx1, ctx2)
+        mtfL, mtfS = indicators.mtf_allows("LONG", mtf_mode, ctx1, ctx2), indicators.mtf_allows("SHORT", mtf_mode, ctx1, ctx2)
         btcL = btc_mode == "Off" or (btc_d == 1 if btc_mode == "BTC trend agrees" else btc_d >= 0)
         btcS = btc_mode == "Off" or (btc_d == -1 if btc_mode == "BTC trend agrees" else btc_d <= 0)
         htfL, htfS = ctx1["rsi"] < htf_rsi_max, ctx1["rsi"] > (100 - htf_rsi_max)
+        range_regime = adx15[i] < adx_min and ctx1["adx"] < 25
 
-        cand_side, cand_trig, is_rev = None, None, False
-        if actL and scoreL >= min_score and mtfL and htfL and btcL:
+        cand_side, cand_trig, is_rev, is_sw = None, None, False, False
+        if allow_long and regime_ok and actL and scoreL >= min_score and mtfL and htfL and btcL:
             cand_side, cand_trig = "LONG", actL
-        elif t8L and htfL and btcL:
+        elif allow_long and regime_ok and t5L and range_regime and htfL and btcL:
+            cand_side, cand_trig = "LONG", "RV"
+        elif allow_long and regime_ok and t8L and htfL and btcL:
             cand_side, cand_trig, is_rev = "LONG", "RB", True
-        elif actS and scoreS >= min_score and mtfS and htfS and btcS:
+        elif allow_long and sw_ok and t9L:
+            cand_side, cand_trig, is_rev, is_sw = "LONG", "SW", True, True
+        elif allow_short and regime_ok and actS and scoreS >= min_score and mtfS and htfS and btcS:
             cand_side, cand_trig = "SHORT", actS
-        elif t8S and htfS and btcS:
+        elif allow_short and regime_ok and t5S and range_regime and htfS and btcS:
+            cand_side, cand_trig = "SHORT", "RV"
+        elif allow_short and regime_ok and t8S and htfS and btcS:
             cand_side, cand_trig, is_rev = "SHORT", "RB", True
+        elif allow_short and sw_ok and t9S:
+            cand_side, cand_trig, is_rev, is_sw = "SHORT", "SW", True, True
         else:
             if (actL and scoreL < min_score) or (actS and scoreS < min_score):
                 blk["Score"] += 1
@@ -254,40 +362,70 @@ def run_backtest(
                 blk["MTF"] += 1
             elif (actL and not htfL) or (actS and not htfS):
                 blk["TF1 RSI"] += 1
-            else:
+            elif (actL and not btcL) or (actS and not btcS) or (t8L and not btcL) or (t8S and not btcS):
                 blk["BTC"] += 1
+            else:
+                blk["Range/Side"] += 1
             continue
 
-        # Directional cooldown check
+        if i < shock_pause_until_i and not is_sw:
+            blk["Shock pause"] += 1
+            continue
+
+        if open_positions:
+            if len(open_positions) >= max_open:
+                blk["In trade"] += 1
+                continue
+            first_tr = cand_trig.split()[0]
+            same_s = [p for p in open_positions if p["side"] == cand_side]
+            opp_s = [p for p in open_positions if p["side"] != cand_side]
+            if same_s:
+                p0 = same_s[0]
+                sgn0 = 1 if p0["side"] == "LONG" else -1
+                cur_r = sgn0 * (c[i] - p0["entry"]) / max(p0["dist"], 1e-6)
+                diff_fam = first_tr != p0["trig"].split()[0]
+                if not (allow_pyramid and (cur_r >= pyramid_min_r or diff_fam)):
+                    blk["In trade"] += 1
+                    continue
+            elif opp_s:
+                if not (allow_opp_rb and first_tr in ("RB", "SW")):
+                    blk["In trade"] += 1
+                    continue
+
         cd_req = (cd_loss if cand_side == last_exit_side else cd_loss_opp) if last_was_loss else cd_win
         if i - last_exit_i < cd_req:
             blk["Cooldown"] += 1
             continue
 
-        dist = a * sl_mult if stop_mode == "ATR" else (
-            min(max(c[i] - l[i - swing_len + 1: i + 1].min() + 0.2 * a, min_stop_atr * a), max_stop_atr * a)
-            if cand_side == "LONG"
-            else min(max(h[i - swing_len + 1: i + 1].max() - c[i] + 0.2 * a, min_stop_atr * a), max_stop_atr * a)
-        )
-        if (dist / c[i] * 100) > min(max_stop_pct, liq_safety * 100 / leverage):
+        if is_sw:
+            dist = max((c[i] - l[i] if cand_side == "LONG" else h[i] - c[i]) + 0.1 * a, min_stop_atr * a)
+        else:
+            dist = a * sl_mult if stop_mode == "ATR" else (
+                min(max(c[i] - l[i - swing_len + 1 : i + 1].min() + 0.2 * a, min_stop_atr * a), max_stop_atr * a)
+                if cand_side == "LONG"
+                else min(max(h[i - swing_len + 1 : i + 1].max() - c[i] + 0.2 * a, min_stop_atr * a), max_stop_atr * a)
+            )
+        if (dist / c[i] * 100) > min(max_stop_pct * (1.25 if is_sw else 1.0), liq_safety * 100 / leverage):
             blk["Stop wide"] += 1
             continue
 
-        qty = min(risk_target / dist, min(margin_usd, max(equity, 1.0)) * leverage / c[i]) * (rev_size_mult if is_rev else 1.0)
+        tilt_m = anti_tilt_mult if (anti_tilt and consec_losses >= anti_tilt_losses) else 1.0
+        qty = min(risk_target / dist, min(margin_usd, max(equity, 1.0)) * leverage / c[i]) * (rev_size_mult if is_rev else 1.0) * tilt_m
         risk_usd = qty * dist
         cost = 2 * (qty * c[i] * fee_pct + fee_usd + slip_px * qty)
-        if use_cost and (cost / risk_usd * 100) > max_cost_pct:
+        if use_cost and risk_usd > 0 and (cost / risk_usd * 100) > max_cost_pct:
             blk["Cost"] += 1
             continue
 
         blk["PASSED"] += 1
         m1, m2 = (rr_fixed, rr_fixed) if fixed_mode else (tp1_r, tp2_r)
         sgn = 1 if cand_side == "LONG" else -1
-        pos = {
+        open_positions.append({
             "side": cand_side, "trig": cand_trig, "entry_i": i, "entry": c[i], "dist": dist,
             "sl": c[i] - sgn * dist, "tp1": c[i] + sgn * dist * m1, "tp2": c[i] + sgn * dist * m2,
             "qty": qty, "risk_usd": risk_usd, "tp1_done": False, "be_done": False,
-        }
+            "mfe_r": 0.0, "mae_r": 0.0,
+        })
         mem[cand_side] = None
 
     n = len(trades)
@@ -295,16 +433,19 @@ def run_backtest(
     gw = sum(t["pnl"] for t in trades if t["pnl"] > 0)
     gl = sum(-t["pnl"] for t in trades if t["pnl"] < 0)
     net = gw - gl
+    tot_r = sum(t["r"] for t in trades)
     pf = gw / gl if gl > 0 else (99.0 if gw > 0 else 0.0)
     return {
         "n": n, "wins": wins, "wr": (wins / n * 100 if n else 0.0),
-        "pf": pf, "net": net, "tot_r": sum(t["r"] for t in trades), "blocked": blk,
+        "pf": pf, "net": net, "tot_r": tot_r, "exp_r": (tot_r / n if n else 0.0),
+        "max_dd_usd": max_dd_usd, "max_dd_pct": max_dd_pct,
+        "blocked": blk, "autopsy": autopsy_tags,
     }
+
 
 if __name__ == "__main__":
     import copy
     import json
-    import time
     import bingx_api
 
     with open("config.json", "r", encoding="utf-8") as f:
@@ -312,39 +453,34 @@ if __name__ == "__main__":
 
     sym = cfg.get("symbols", ["SOL-USDT"])[0]
     api_cfg = cfg.get("api", {})
-    print(f"Fetching BingX klines for {sym}...")
-    df15 = bingx_api.fetch_klines(sym, "15m", 1000, api_cfg)
-    time.sleep(1.1)
-    df1h = bingx_api.fetch_klines(sym, "1h", 300, api_cfg)
-    time.sleep(1.1)
-    df4h = bingx_api.fetch_klines(sym, "4h", 300, api_cfg)
+    print(f"Fetching 30-day BingX klines for {sym}...")
+    df15 = bingx_api.fetch_klines_paginated(sym, "15m", 3000, api_cfg)
+    df1h = bingx_api.fetch_klines_paginated(sym, "1h", 800, api_cfg)
+    df4h = bingx_api.fetch_klines(sym, "4h", 250, api_cfg)
 
     def make_cfg(**overrides):
-        c = copy.deepcopy(cfg)
-        c["strategy"]["mtf_mode"] = "Strict"
-        c["risk"]["cd_loss_opp"] = c["risk"].get("cd_loss", 5)
+        c_run = copy.deepcopy(cfg)
         for k, v in overrides.items():
-            if k in c["strategy"]:
-                c["strategy"][k] = v
-            elif k in c["risk"]:
-                c["risk"][k] = v
-        return c
-
-    no_pb = [t for t in cfg["strategy"]["enabled_triggers"] if t != "PB"]
+            if k in c_run["strategy"]:
+                c_run["strategy"][k] = v
+            elif k in c_run["risk"]:
+                c_run["risk"][k] = v
+            elif k in c_run.get("shock_and_ai", {}):
+                c_run["shock_and_ai"][k] = v
+        return c_run
 
     scenarios = [
-        ("1. v5.1 Baseline (Strict, sym CD=5) ", make_cfg()),
-        ("2. Strict + opp CD=2                ", make_cfg(cd_loss_opp=2)),
-        ("3. Strict + PB OFF                  ", make_cfg(enabled_triggers=no_pb)),
-        ("4. Strict + PB OFF + opp CD=2       ", make_cfg(enabled_triggers=no_pb, cd_loss_opp=2)),
-        ("5. Strict + PB OFF + BE@1.0R        ", make_cfg(enabled_triggers=no_pb, be_at_r=1.0)),
-        ("6. Strict + PB OFF + Chop<=61.8     ", make_cfg(enabled_triggers=no_pb, chop_max=61.8)),
+        ("1. v5.3 Active Default (2 open, SW ON) ", make_cfg()),
+        ("2. Single-Trade Mode (max_open=1)      ", make_cfg(max_open_trades=1)),
+        ("3. SW Disabled (PB/BO/ST/MC/RB only)   ", make_cfg(enabled_triggers=["PB", "BO", "ST", "MC", "RB"])),
+        ("4. Anti-Tilt OFF                       ", make_cfg(anti_tilt=False)),
+        ("5. Dynamic MTF                         ", make_cfg(mtf_mode="Dynamic")),
     ]
 
-    print(f"\n=== 10-Day Isolation Backtest ({len(df15)} bars) ===")
+    print(f"\n=== 30-Day Backtest ({len(df15)} bars) ===")
     for label, c_run in scenarios:
         r = run_backtest(df15, df1h, df4h, c_run)
         print(
-            f"{label}: {r['n']:2d} tr | WR {r['wr']:5.1f}% | "
-            f"PF {r['pf']:4.2f} | Net ${r['net']:+6.2f} ({r['tot_r']:+5.2f}R)"
+            f"{label}: {r['n']:2d} tr | WR {r['wr']:5.1f}% | PF {r['pf']:4.2f} | "
+            f"Exp {r['exp_r']:+.2f}R | Net ${r['net']:+6.2f} | DD {r['max_dd_pct']:4.1f}%"
         )

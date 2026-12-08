@@ -2,83 +2,146 @@ import csv
 import os
 from datetime import datetime, timezone
 import pandas as pd
-
 import indicators
 
 TRADES_FILE = "trades.csv"
+SHADOW_FILE = "shadow_signals.csv"
+
 COLUMNS = [
     "signal_id", "timestamp_utc", "symbol", "side", "trigger", "score",
-    "entry", "sl", "tp1", "tp2", "sl_pct", "tp_pct", "qty", "risk_usd",
-    "exit_mode", "tp1_hit", "be_done", "status", "exit_price", "exit_time_utc",
-    "pnl_usd", "r_multiple",
+    "entry", "init_sl", "sl", "tp1", "tp2", "sl_pct", "tp_pct", "qty", "risk_usd",
+    "exit_mode", "tp1_hit", "be_done", "last_graded_ts", "status",
+    "exit_price", "exit_time_utc", "pnl_usd", "r_multiple",
+    "bars_held", "mfe_r", "mae_r", "post_bars_tracked", "post_tp_max_r",
+    "wick_out_to_tp", "sl_overshoot_atr", "autopsy_tag", "atr_at_entry",
 ]
 
 
-def _ensure_file() -> None:
-    if not os.path.exists(TRADES_FILE):
-        with open(TRADES_FILE, "w", newline="", encoding="utf-8") as f:
+def _ensure_file(path: str = TRADES_FILE) -> None:
+    if not os.path.exists(path):
+        with open(path, "w", newline="", encoding="utf-8") as f:
             csv.writer(f).writerow(COLUMNS)
 
 
-def _read_rows() -> list[dict]:
-    if not os.path.exists(TRADES_FILE):
+def _read_rows(path: str = TRADES_FILE) -> list[dict]:
+    if not os.path.exists(path):
         return []
-    with open(TRADES_FILE, "r", newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
+    with open(path, "r", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    for r in rows:
+        for k in COLUMNS:
+            if r.get(k) is None:
+                r[k] = ""
+        if not r.get("init_sl") and r.get("sl"):
+            r["init_sl"] = r["sl"]
+    return rows
 
 
-def _write_rows(rows: list[dict]) -> None:
-    with open(TRADES_FILE, "w", newline="", encoding="utf-8") as f:
+def _write_rows(rows: list[dict], path: str = TRADES_FILE) -> None:
+    with open(path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=COLUMNS, extrasaction="ignore")
         writer.writeheader()
         for r in rows:
             writer.writerow({k: r.get(k, "") for k in COLUMNS})
 
 
+def _parse_ts_ms(ts_str: str) -> int:
+    if not ts_str:
+        return 0
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return int(datetime.strptime(ts_str, fmt).replace(tzinfo=timezone.utc).timestamp() * 1000)
+        except Exception:
+            continue
+    return 0
+
+
+def get_open_trades(symbol: str | None = None) -> list[dict]:
+    return [
+        r for r in _read_rows(TRADES_FILE)
+        if r.get("status") == "OPEN" and (symbol is None or r.get("symbol") == symbol)
+    ]
+
+
 def get_open_trade(symbol: str) -> dict | None:
-    for r in reversed(_read_rows()):
-        if r.get("symbol") == symbol and r.get("status") == "OPEN":
-            return r
-    return None
+    opens = get_open_trades(symbol)
+    return opens[-1] if opens else None
 
 
-def log_signal(sig: dict, symbol: str, bar_ts_ms: int) -> str:
-    _ensure_file()
+def _build_signal_row(sig: dict, symbol: str, bar_ts_ms: int) -> dict:
     dt = datetime.fromtimestamp(bar_ts_ms / 1000, tz=timezone.utc)
-    signal_id = f"{symbol}_{bar_ts_ms}"
-    row = {
+    signal_id = f"{symbol}_{bar_ts_ms}_{sig.get('triggers', 'SIG').replace(' ', '_')}"
+    return {
         "signal_id": signal_id,
         "timestamp_utc": dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "symbol": symbol,
         "side": sig["side"],
         "trigger": sig["triggers"],
-        "score": int(sig["score"]),
+        "score": int(sig.get("score", 0)),
         "entry": f"{sig['entry']:.4f}",
+        "init_sl": f"{sig['sl']:.4f}",
         "sl": f"{sig['sl']:.4f}",
-        "tp1": f"{sig['tp1']:.4f}",
+        "tp1": f"{sig.get('tp1', sig['tp2']):.4f}",
         "tp2": f"{sig['tp2']:.4f}",
-        "sl_pct": f"{sig['sl_pct']:.2f}",
-        "tp_pct": f"{sig['tp_pct']:.2f}",
+        "sl_pct": f"{sig.get('sl_pct', 0.0):.2f}",
+        "tp_pct": f"{sig.get('tp_pct', 0.0):.2f}",
         "qty": f"{sig['qty']:.4f}",
         "risk_usd": f"{sig['risk_usd']:.2f}",
-        "exit_mode": sig["exit_mode"],
+        "exit_mode": sig.get("exit_mode", "Fixed R:R"),
         "tp1_hit": "0",
         "be_done": "0",
+        "last_graded_ts": str(bar_ts_ms),
         "status": "OPEN",
-        "exit_price": "",
-        "exit_time_utc": "",
-        "pnl_usd": "",
-        "r_multiple": "",
+        "exit_price": "", "exit_time_utc": "", "pnl_usd": "", "r_multiple": "",
+        "bars_held": "0", "mfe_r": "0.00", "mae_r": "0.00",
+        "post_bars_tracked": "0", "post_tp_max_r": "0.00",
+        "wick_out_to_tp": "False", "sl_overshoot_atr": "0.00",
+        "autopsy_tag": "", "atr_at_entry": f"{sig.get('atr', 0.5):.4f}",
     }
-    rows = _read_rows()
+
+
+def log_signal(sig: dict, symbol: str, bar_ts_ms: int) -> str:
+    _ensure_file(TRADES_FILE)
+    row = _build_signal_row(sig, symbol, bar_ts_ms)
+    rows = _read_rows(TRADES_FILE)
+    if any(r.get("signal_id") == row["signal_id"] for r in rows):
+        return row["signal_id"]
     rows.append(row)
-    _write_rows(rows)
-    return signal_id
+    _write_rows(rows, TRADES_FILE)
+    return row["signal_id"]
 
 
-def grade_open_trades(symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) -> tuple[list[dict], list[dict]]:
-    """Returns (closed_now, events) where events are TP1 or Fixed-BE notifications."""
-    rows = _read_rows()
+def log_shadow_signal(sig: dict, symbol: str, bar_ts_ms: int) -> str:
+    _ensure_file(SHADOW_FILE)
+    row = _build_signal_row(sig, symbol, bar_ts_ms)
+    rows = _read_rows(SHADOW_FILE)
+    if any(r.get("signal_id") == row["signal_id"] for r in rows):
+        return row["signal_id"]
+    rows.append(row)
+    _write_rows(rows, SHADOW_FILE)
+    return row["signal_id"]
+
+
+def _classify_autopsy(row: dict) -> str:
+    st = row.get("status", "")
+    mfe = float(row.get("mfe_r") or 0.0)
+    post_r = float(row.get("post_tp_max_r") or 0.0)
+    wick_tp = row.get("wick_out_to_tp") == "True"
+    if "TP" in st:
+        return "LEFT_MONEY" if post_r >= 1.0 else "CLEAN_TP"
+    if "SL" in st:
+        if wick_tp:
+            return "WICK_OUT_STOP_HUNT"
+        if mfe >= 1.2:
+            return "NEAR_MISS_TP"
+        return "WRONG_DIRECTION"
+    if "BE" in st:
+        return "BREAKEVEN_EXIT"
+    return "TIME_OR_MANUAL"
+
+
+def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) -> tuple[list[dict], list[dict]]:
+    rows = _read_rows(path)
     if not rows or df_15m.empty:
         return [], []
 
@@ -96,122 +159,207 @@ def grade_open_trades(symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) -> tupl
     modified = False
 
     for row in rows:
-        if row.get("status") != "OPEN" or row.get("symbol") != symbol:
+        if row.get("symbol") != symbol:
             continue
 
-        entry_dt = datetime.strptime(row["timestamp_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-        entry_ts_ms = int(entry_dt.timestamp() * 1000)
         entry = float(row["entry"])
+        init_sl = float(row.get("init_sl") or row["sl"])
         sl = float(row["sl"])
-        tp1 = float(row.get("tp1") or row.get("tp", entry))
-        tp2 = float(row.get("tp2") or row.get("tp", entry))
+        tp1 = float(row.get("tp1") or row.get("tp2", entry))
+        tp2 = float(row.get("tp2") or entry)
         qty = float(row["qty"])
         side = row["side"]
-        fixed_mode = row.get("exit_mode", "Fixed R:R") == "Fixed R:R"
-        tp1_done = row.get("tp1_hit", "0") == "1"
-        be_done = row.get("be_done", "0") == "1"
+        is_long = side == "LONG"
         risk_usd = float(row.get("risk_usd") or 0.0)
-        risk_dist = (risk_usd / qty) if (qty > 0 and risk_usd > 0) else abs(entry - sl)
-        if risk_dist == 0:
+        risk_dist = abs(entry - init_sl)
+        if risk_dist <= 0:
             continue
 
-        future_idx = df_15m.index[df_15m["ts"] > entry_ts_ms]
-        for bars_elapsed, idx in enumerate(future_idx, start=1):
-            bar = df_15m.loc[idx]
-            bar_ts = int(bar["ts"])
-            high, low, close = float(bar["high"]), float(bar["low"]), float(bar["close"])
-            a = float(atr_series.loc[idx])
-            outcome, exit_price = None, None
+        if row.get("status") == "OPEN":
+            entry_ts_ms = _parse_ts_ms(row["timestamp_utc"])
+            last_graded = int(row.get("last_graded_ts") or entry_ts_ms)
+            fixed_mode = row.get("exit_mode", "Fixed R:R") == "Fixed R:R"
+            tp1_done = row.get("tp1_hit", "0") == "1"
+            be_done = row.get("be_done", "0") == "1"
+            mfe_r = float(row.get("mfe_r") or 0.0)
+            mae_r = float(row.get("mae_r") or 0.0)
+            bars_held = int(row.get("bars_held") or 0)
 
-            if fixed_mode:
-                if side == "LONG":
-                    if low <= sl:
-                        outcome, exit_price = ("BE_HIT" if be_done else "SL_HIT"), sl
-                    elif high >= tp2:
-                        outcome, exit_price = "TP_HIT", tp2
-                    elif be_at_r > 0 and not be_done and high >= entry + risk_dist * be_at_r:
-                        be_done = True
-                        sl = max(sl, entry * (1 + be_buf))
-                        row["be_done"], row["sl"] = "1", f"{sl:.4f}"
-                        modified = True
-                        events.append({"type": "BE", "symbol": symbol, "side": side, "be_at_r": be_at_r, "sl": sl})
-                else:
-                    if high >= sl:
-                        outcome, exit_price = ("BE_HIT" if be_done else "SL_HIT"), sl
-                    elif low <= tp2:
-                        outcome, exit_price = "TP_HIT", tp2
-                    elif be_at_r > 0 and not be_done and low <= entry - risk_dist * be_at_r:
-                        be_done = True
-                        sl = min(sl, entry * (1 - be_buf))
-                        row["be_done"], row["sl"] = "1", f"{sl:.4f}"
-                        modified = True
-                        events.append({"type": "BE", "symbol": symbol, "side": side, "be_at_r": be_at_r, "sl": sl})
-            else:
-                if side == "LONG":
-                    if low <= sl:
-                        outcome, exit_price = ("BE_TRAIL" if tp1_done else "SL_HIT"), sl
-                    elif not tp1_done and high >= tp1:
-                        tp1_done = True
-                        sl = max(sl, entry * (1 + be_buf))
-                        row["tp1_hit"], row["sl"] = "1", f"{sl:.4f}"
-                        modified = True
-                        events.append({"type": "TP1", "symbol": symbol, "side": side, "price": tp1, "sl": sl})
-                    if outcome is None and high >= tp2:
-                        outcome, exit_price = "TP2_HIT", tp2
-                    elif outcome is None and tp1_done and trail_mult > 0:
-                        sl = max(sl, entry * (1 + be_buf), close - a * trail_mult)
-                        row["sl"] = f"{sl:.4f}"
-                        modified = True
-                else:
-                    if high >= sl:
-                        outcome, exit_price = ("BE_TRAIL" if tp1_done else "SL_HIT"), sl
-                    elif not tp1_done and low <= tp1:
-                        tp1_done = True
-                        sl = min(sl, entry * (1 - be_buf))
-                        row["tp1_hit"], row["sl"] = "1", f"{sl:.4f}"
-                        modified = True
-                        events.append({"type": "TP1", "symbol": symbol, "side": side, "price": tp1, "sl": sl})
-                    if outcome is None and low <= tp2:
-                        outcome, exit_price = "TP2_HIT", tp2
-                    elif outcome is None and tp1_done and trail_mult > 0:
-                        sl = min(sl, entry * (1 - be_buf), close + a * trail_mult)
-                        row["sl"] = f"{sl:.4f}"
-                        modified = True
+            new_idx = df_15m.index[df_15m["ts"] > last_graded]
+            for idx in new_idx:
+                bar = df_15m.loc[idx]
+                bar_ts = int(bar["ts"])
+                high, low, close = float(bar["high"]), float(bar["low"]), float(bar["close"])
+                a = float(atr_series.loc[idx])
+                bars_held += 1
 
-            if outcome is None and max_bars > 0 and bars_elapsed >= max_bars:
-                outcome, exit_price = "TIME_STOP", close
-
-            if outcome is not None:
-                sgn = 1 if side == "LONG" else -1
-                if not fixed_mode and tp1_done:
-                    gross = sgn * ((tp1 - entry) * qty * tp1_pct + (exit_price - entry) * qty * (1 - tp1_pct))
-                else:
-                    gross = sgn * (exit_price - entry) * qty
-                fees = 2 * (qty * entry * fee_pct + fee_usd + slip_px * qty)
-                net_pnl = gross - fees
-                r_mult = net_pnl / risk_usd if risk_usd > 0 else 0.0
-
-                row["status"] = outcome
-                row["exit_price"] = f"{exit_price:.4f}"
-                row["exit_time_utc"] = datetime.fromtimestamp(bar_ts / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                row["pnl_usd"] = f"{net_pnl:.2f}"
-                row["r_multiple"] = f"{r_mult:.2f}"
+                fav = (high - entry) / risk_dist if is_long else (entry - low) / risk_dist
+                adv = (entry - low) / risk_dist if is_long else (high - entry) / risk_dist
+                mfe_r, mae_r = max(mfe_r, fav), max(mae_r, adv)
+                row["bars_held"] = str(bars_held)
+                row["mfe_r"], row["mae_r"] = f"{mfe_r:.2f}", f"{mae_r:.2f}"
+                row["last_graded_ts"] = str(bar_ts)
                 modified = True
-                closed_now.append(dict(row))
-                break
+
+                outcome, exit_price = None, None
+                if fixed_mode:
+                    if is_long:
+                        if low <= sl:
+                            outcome, exit_price = ("BE_HIT" if be_done else "SL_HIT"), sl
+                        elif high >= tp2:
+                            outcome, exit_price = "TP_HIT", tp2
+                        elif be_at_r > 0 and not be_done and high >= entry + risk_dist * be_at_r:
+                            be_done = True
+                            sl = max(sl, entry * (1 + be_buf))
+                            row["be_done"], row["sl"] = "1", f"{sl:.4f}"
+                            events.append({"type": "BE", "symbol": symbol, "side": side, "be_at_r": be_at_r, "sl": sl})
+                    else:
+                        if high >= sl:
+                            outcome, exit_price = ("BE_HIT" if be_done else "SL_HIT"), sl
+                        elif low <= tp2:
+                            outcome, exit_price = "TP_HIT", tp2
+                        elif be_at_r > 0 and not be_done and low <= entry - risk_dist * be_at_r:
+                            be_done = True
+                            sl = min(sl, entry * (1 - be_buf))
+                            row["be_done"], row["sl"] = "1", f"{sl:.4f}"
+                            events.append({"type": "BE", "symbol": symbol, "side": side, "be_at_r": be_at_r, "sl": sl})
+                else:
+                    if is_long:
+                        if low <= sl:
+                            outcome, exit_price = ("BE_TRAIL" if tp1_done else "SL_HIT"), sl
+                        elif not tp1_done and high >= tp1:
+                            tp1_done = True
+                            sl = max(sl, entry * (1 + be_buf))
+                            row["tp1_hit"], row["sl"] = "1", f"{sl:.4f}"
+                            events.append({"type": "TP1", "symbol": symbol, "side": side, "price": tp1, "sl": sl})
+                        if outcome is None and high >= tp2:
+                            outcome, exit_price = "TP2_HIT", tp2
+                        elif outcome is None and tp1_done and trail_mult > 0:
+                            sl = max(sl, entry * (1 + be_buf), close - a * trail_mult)
+                            row["sl"] = f"{sl:.4f}"
+                    else:
+                        if high >= sl:
+                            outcome, exit_price = ("BE_TRAIL" if tp1_done else "SL_HIT"), sl
+                        elif not tp1_done and low <= tp1:
+                            tp1_done = True
+                            sl = min(sl, entry * (1 - be_buf))
+                            row["tp1_hit"], row["sl"] = "1", f"{sl:.4f}"
+                            events.append({"type": "TP1", "symbol": symbol, "side": side, "price": tp1, "sl": sl})
+                        if outcome is None and low <= tp2:
+                            outcome, exit_price = "TP2_HIT", tp2
+                        elif outcome is None and tp1_done and trail_mult > 0:
+                            sl = min(sl, entry * (1 - be_buf), close + a * trail_mult)
+                            row["sl"] = f"{sl:.4f}"
+
+                if outcome is None and max_bars > 0 and bars_held >= max_bars:
+                    outcome, exit_price = "TIME_STOP", close
+
+                if outcome is not None:
+                    sgn = 1 if is_long else -1
+                    if not fixed_mode and tp1_done:
+                        gross = sgn * ((tp1 - entry) * qty * tp1_pct + (exit_price - entry) * qty * (1 - tp1_pct))
+                    else:
+                        gross = sgn * (exit_price - entry) * qty
+                    fees = 2 * (qty * entry * fee_pct + fee_usd + slip_px * qty)
+                    net_pnl = gross - fees
+                    r_mult = net_pnl / risk_usd if risk_usd > 0 else 0.0
+
+                    row["status"] = outcome
+                    row["exit_price"] = f"{exit_price:.4f}"
+                    row["exit_time_utc"] = datetime.fromtimestamp(bar_ts / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    row["pnl_usd"] = f"{net_pnl:.2f}"
+                    row["r_multiple"] = f"{r_mult:.2f}"
+                    row["autopsy_tag"] = _classify_autopsy(row)
+                    closed_now.append(dict(row))
+                    break
+
+        # 16-bar (4-hour) post-exit autopsy tracking
+        if row.get("status") != "OPEN" and row.get("exit_time_utc"):
+            tracked = int(row.get("post_bars_tracked") or 0)
+            if tracked < 16:
+                exit_ts_ms = _parse_ts_ms(row["exit_time_utc"])
+                window_end = exit_ts_ms + 16 * 900_000
+                if int(df_15m["ts"].iloc[0]) > window_end:
+                    row["post_bars_tracked"] = "16"
+                    modified = True
+                    continue
+                post_idx = df_15m.index[(df_15m["ts"] > exit_ts_ms) & (df_15m["ts"] <= window_end)]
+            
+                if len(post_idx) > tracked:
+                    atr_e = max(float(row.get("atr_at_entry") or 0.5), 1e-6)
+                    post_tp_max = float(row.get("post_tp_max_r") or 0.0)
+                    wick_tp = row.get("wick_out_to_tp") == "True"
+                    overshoot_max = float(row.get("sl_overshoot_atr") or 0.0)
+
+                    for idx in post_idx:
+                        b = df_15m.loc[idx]
+                        hi, lo = float(b["high"]), float(b["low"])
+                        if "TP" in row["status"]:
+                            extra_r = ((hi - tp2) / risk_dist) if is_long else ((tp2 - lo) / risk_dist)
+                            post_tp_max = max(post_tp_max, extra_r)
+                        elif "SL" in row["status"]:
+                            if (is_long and hi >= tp2) or (not is_long and lo <= tp2):
+                                wick_tp = True
+                            ov = ((init_sl - lo) / atr_e) if is_long else ((hi - init_sl) / atr_e)
+                            overshoot_max = max(overshoot_max, ov)
+
+                    row["post_bars_tracked"] = str(len(post_idx))
+                    row["post_tp_max_r"] = f"{post_tp_max:.2f}"
+                    row["wick_out_to_tp"] = "True" if wick_tp else "False"
+                    row["sl_overshoot_atr"] = f"{overshoot_max:.2f}"
+                    row["autopsy_tag"] = _classify_autopsy(row)
+                    modified = True
 
     if modified:
-        _write_rows(rows)
+        _write_rows(rows, path)
     return closed_now, events
 
 
+def grade_open_trades(symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) -> tuple[list[dict], list[dict]]:
+    _grade_file(SHADOW_FILE, symbol, df_15m, risk_cfg)
+    return _grade_file(TRADES_FILE, symbol, df_15m, risk_cfg)
+
+
+def force_close_all_open(symbol: str, live_price: float, risk_cfg: dict | None = None) -> tuple[int, float]:
+    """Closes all OPEN paper trades at live_price with fees deducted, returning (count, total_pnl)."""
+    risk_cfg = risk_cfg or {}
+    fee_pct = risk_cfg.get("fee_pct_side", 0.05) / 100.0
+    fee_usd = risk_cfg.get("fee_usd_side", 0.0)
+    slip_px = risk_cfg.get("slip_ticks", 3) * risk_cfg.get("mintick", 0.001)
+
+    rows = _read_rows(TRADES_FILE)
+    count, total_pnl = 0, 0.0
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for row in rows:
+        if row.get("symbol") == symbol and row.get("status") == "OPEN":
+            entry, qty = float(row["entry"]), float(row["qty"])
+            risk_usd = float(row.get("risk_usd") or 0.0)
+            sgn = 1 if row["side"] == "LONG" else -1
+            gross = sgn * (live_price - entry) * qty
+            fees = 2 * (qty * entry * fee_pct + fee_usd + slip_px * qty)
+            net_pnl = gross - fees
+            r_mult = net_pnl / risk_usd if risk_usd > 0 else 0.0
+            row["status"] = "MANUAL_CLOSE"
+            row["exit_price"] = f"{live_price:.4f}"
+            row["exit_time_utc"] = now_str
+            row["pnl_usd"] = f"{net_pnl:.2f}"
+            row["r_multiple"] = f"{r_mult:.2f}"
+            row["autopsy_tag"] = "TIME_OR_MANUAL"
+            count += 1
+            total_pnl += net_pnl
+    if count:
+        _write_rows(rows, TRADES_FILE)
+    return count, round(total_pnl, 2)
+
+
 def compute_stats(initial_capital: float = 50.0) -> tuple[dict, dict]:
-    rows = [r for r in _read_rows() if r.get("status") != "OPEN"]
+    rows = [r for r in _read_rows(TRADES_FILE) if r.get("status") != "OPEN"]
     overall = {
         "n": 0, "wins": 0, "losses": 0, "be": 0, "gw": 0.0, "gl": 0.0,
         "max_streak": 0, "tp": 0, "sl": 0, "other": 0, "total_r": 0.0, "net": 0.0,
     }
-    by_trig = {k: {"n": 0, "wins": 0, "gw": 0.0, "gl": 0.0} for k in ["PB", "BO", "ST", "MC", "RV", "SQ", "AV", "RB"]}
+    trig_keys = ["PB", "BO", "ST", "MC", "RV", "SQ", "AV", "RB", "SW", "NC_LONG", "NC_SHORT", "SW_LONG", "SW_SHORT"]
+    by_trig = {k: {"n": 0, "wins": 0, "gw": 0.0, "gl": 0.0} for k in trig_keys}
     cur_streak = 0
 
     for r in rows:
@@ -239,15 +387,14 @@ def compute_stats(initial_capital: float = 50.0) -> tuple[dict, dict]:
         else:
             overall["other"] += 1
 
-        first_trig = (r.get("trigger") or "RV").split()[0]
-        if first_trig in by_trig:
-            t = by_trig[first_trig]
-            t["n"] += 1
-            if pnl > 0:
-                t["wins"] += 1
-                t["gw"] += pnl
-            elif pnl < 0:
-                t["gl"] += -pnl
+        first_trig = (r.get("trigger") or "UNK").split()[0]
+        t = by_trig.setdefault(first_trig, {"n": 0, "wins": 0, "gw": 0.0, "gl": 0.0})
+        t["n"] += 1
+        if pnl > 0:
+            t["wins"] += 1
+            t["gw"] += pnl
+        elif pnl < 0:
+            t["gl"] += -pnl
 
     overall["net"] = overall["gw"] - overall["gl"]
     overall["net_pct"] = overall["net"] / initial_capital * 100 if initial_capital > 0 else 0.0
@@ -255,3 +402,91 @@ def compute_stats(initial_capital: float = 50.0) -> tuple[dict, dict]:
     overall["pf"] = overall["gw"] / overall["gl"] if overall["gl"] > 0 else (99.0 if overall["gw"] > 0 else 0.0)
     overall["exp_r"] = overall["total_r"] / overall["n"] if overall["n"] > 0 else 0.0
     return overall, by_trig
+
+
+def compute_autopsy_report() -> str:
+    closed = [r for r in _read_rows(TRADES_FILE) if r.get("status") != "OPEN"]
+    shadows = [r for r in _read_rows(SHADOW_FILE) if r.get("status") != "OPEN"]
+    if not closed and not shadows:
+        return "🔬 <b>Autopsy:</b> No closed trades or shadow signals yet."
+
+    lines = ["🔬 <b>Trade Autopsy Report</b>"]
+    if closed:
+        tags, by_trig = {}, {}
+        for r in closed:
+            tag = r.get("autopsy_tag") or "PENDING"
+            tags[tag] = tags.get(tag, 0) + 1
+            tr = (r.get("trigger") or "UNK").split()[0]
+            by_trig.setdefault(tr, {"r": [], "mfe": [], "bars": []})
+            by_trig[tr]["r"].append(float(r.get("r_multiple") or 0.0))
+            by_trig[tr]["mfe"].append(float(r.get("mfe_r") or 0.0))
+            by_trig[tr]["bars"].append(int(r.get("bars_held") or 0))
+
+        lines.append("<b>Diagnosis Breakdown:</b>")
+        for k, v in sorted(tags.items(), key=lambda x: -x[1]):
+            lines.append(f"• {k}: <b>{v}</b>")
+
+        lines.append("\n<b>Trigger Efficiency (Avg R | MFE | Bars):</b>")
+        for tr, d in by_trig.items():
+            avg_r = sum(d["r"]) / len(d["r"])
+            avg_mfe = sum(d["mfe"]) / len(d["mfe"])
+            avg_b = sum(d["bars"]) / len(d["bars"])
+            lines.append(f"• <b>{tr}</b> ({len(d['r'])}): {avg_r:+.2f}R | MFE {avg_mfe:.2f}R | {avg_b:.1f} bars")
+
+    if shadows:
+        # Same-window Taken vs. Shadow comparison
+        window_beats, window_matches = 0, []
+        for tr in closed:
+            t_start = _parse_ts_ms(tr.get("timestamp_utc", ""))
+            t_end = _parse_ts_ms(tr.get("exit_time_utc", "")) or (t_start + 900_000)
+            tr_r = float(tr.get("r_multiple") or 0.0)
+            peers = [
+                s for s in shadows
+                if (t_start - 900_000) <= _parse_ts_ms(s.get("timestamp_utc", "")) <= t_end
+            ]
+            if peers:
+                best_p = max(peers, key=lambda x: float(x.get("r_multiple") or 0.0))
+                worst_p = min(peers, key=lambda x: float(x.get("r_multiple") or 0.0))
+                bp_r = float(best_p.get("r_multiple") or 0.0)
+                wp_r = float(worst_p.get("r_multiple") or 0.0)
+                if bp_r > tr_r:
+                    window_beats += 1
+                window_matches.append(
+                    f"• Taken {tr['trigger']} ({tr_r:+.2f}R) vs. Best {best_p['trigger']} ({bp_r:+.2f}R) / Worst {worst_p['trigger']} ({wp_r:+.2f}R)"
+                )
+
+        best_sh = max(shadows, key=lambda x: float(x.get("r_multiple") or 0.0))
+        worst_sh = min(shadows, key=lambda x: float(x.get("r_multiple") or 0.0))
+        lines.append(
+            f"\n👻 <b>Shadow Signals ({len(shadows)} closed):</b>\n"
+            f"• Overall Best: <b>{best_sh['trigger']}</b> ({float(best_sh.get('r_multiple') or 0.0):+.2f}R)\n"
+            f"• Overall Worst: <b>{worst_sh['trigger']}</b> ({float(worst_sh.get('r_multiple') or 0.0):+.2f}R)"
+        )
+        if window_matches:
+            lines.append(f"\n⚖️ <b>Same-Window Taken vs. Shadow</b> (outperformed {window_beats}/{len(window_matches)}x):")
+            lines.extend(window_matches[-3:])
+
+    return "\n".join(lines)
+
+
+def compute_session_heatmap() -> str:
+    closed = [r for r in _read_rows(TRADES_FILE) if r.get("status") != "OPEN"]
+    if not closed:
+        return "🕒 <b>Session Heatmap:</b> No closed trades yet."
+    sessions = {"Asia (00-08 UTC)": [], "London (08-16 UTC)": [], "NY (16-24 UTC)": []}
+    for r in closed:
+        try:
+            ts = r["timestamp_utc"]
+            hr = int(ts.split("T")[1].split(":")[0]) if "T" in ts else int(ts.split(" ")[1].split(":")[0])
+            key = "Asia (00-08 UTC)" if hr < 8 else ("London (08-16 UTC)" if hr < 16 else "NY (16-24 UTC)")
+            sessions[key].append(float(r.get("r_multiple") or 0.0))
+        except Exception:
+            continue
+    lines = ["🕒 <b>Session Win-Rate Heatmap</b>"]
+    for name, rs in sessions.items():
+        if not rs:
+            lines.append(f"• {name}: 0 trades")
+            continue
+        wr = sum(1 for x in rs if x > 0) / len(rs) * 100
+        lines.append(f"• <b>{name}</b>: {len(rs)} trades | {wr:.0f}% WR | {sum(rs):+.2f}R")
+    return "\n".join(lines)

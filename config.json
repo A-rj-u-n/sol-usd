@@ -13,18 +13,25 @@
   },
   "risk": {
     "initial_capital": 50.0,
-    "margin_usd": 10.0,
+    "margin_usd": 30.0,
     "leverage": 10,
-    "risk_usd": 5.0,
+    "risk_usd": 3.0,
     "exit_mode": "Fixed R:R",
     "rr_fixed": 2.0,
     "max_stop_pct": 2.0,
     "liq_safety": 0.5,
+    "max_open_trades": 2,
+    "allow_pyramid": true,
+    "pyramid_min_r": 0.8,
+    "allow_opp_rb": true,
     "allow_long": true,
     "allow_short": true,
+    "anti_tilt": true,
+    "anti_tilt_losses": 2,
+    "anti_tilt_mult": 0.5,
     "rev_size_mult": 0.5,
     "max_losses_day": 3,
-    "max_daily_loss_pct": 7.0,
+    "max_daily_loss_pct": 15.0,
     "max_weekly_loss_pct": 0.0,
     "max_trades_day": 5,
     "cd_win": 2,
@@ -45,7 +52,7 @@
     "trail_mult": 2.0
   },
   "strategy": {
-    "enabled_triggers": ["PB", "BO", "ST", "MC", "RB"],
+    "enabled_triggers": ["PB", "BO", "ST", "MC", "RB", "SW"],
     "min_score": 6,
     "mtf_mode": "Strict",
     "btc_mode": "Off",
@@ -76,10 +83,23 @@
     "min_stop_atr": 1.0,
     "max_stop_atr": 3.0
   },
+  "shock_and_ai": {
+    "enabled": true,
+    "shock_atr_mult": 3.0,
+    "shock_vol_mult": 3.0,
+    "shock_pause_bars": 2,
+    "gemini_model": "gemini-3.5-flash-lite",
+    "ai_auto_paper": false,
+    "auto_macro_calendar": true,
+    "macro_defense_min_before": 15,
+    "macro_defense_min_after": 15,
+    "macro_events_utc": []
+  },
   "notifications": {
     "notify_on_close": true,
     "send_chart_on_sig": true,
     "daily_heartbeat": true,
+    "proximity_alert_pct": 0.2,
     "alert_fmt": "Text"
   },
   "api": {

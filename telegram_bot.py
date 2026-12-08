@@ -3,17 +3,26 @@ import json
 import os
 import time
 import requests
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
+import html
+from datetime import datetime, timedelta, timezone
+
+try:
+    from zoneinfo import ZoneInfo
+    _IST = ZoneInfo("Asia/Kolkata")
+except Exception:
+    _IST = timezone(timedelta(hours=5, minutes=30))
+
+import ai_analyst
 import backtester
 import bingx_api
 import charting
 import tracker
 
+ai_analyst.load_dotenv()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", ""))
 
-ALL_TRIGGERS = ["PB", "BO", "ST", "MC", "RV", "SQ", "AV", "RB"]
+ALL_TRIGGERS = ["PB", "BO", "ST", "MC", "RV", "SQ", "AV", "RB", "SW"]
 
 
 def _parse_bool(v: str) -> bool:
@@ -24,57 +33,82 @@ def _parse_bool(v: str) -> bool:
     raise ValueError("bool")
 
 
+# (section, config_key, cast, validator, description, run_backtest_diff)
 SETTINGS_SCHEMA = {
-    "margin_usd":          ("risk", float, lambda x: 1 <= x <= 10000, "Margin per trade ($)"),
-    "risk_usd":            ("risk", float, lambda x: 0.5 <= x <= 5000, "Max loss per trade ($)"),
-    "leverage":            ("risk", int,   lambda x: 1 <= x <= 50, "Leverage (1-50x)"),
-    "exit_mode":           ("risk", str,   lambda x: x in ("Fixed R:R", "Scaled"), "Fixed R:R | Scaled"),
-    "rr_fixed":            ("risk", float, lambda x: 0.5 <= x <= 10.0, "Fixed R:R target"),
-    "be_at_r":             ("risk", float, lambda x: 0.0 <= x <= 5.0, "Fixed-mode BE at R (0=off)"),
-    "rev_size_mult":       ("risk", float, lambda x: 0.1 <= x <= 1.0, "RB size multiplier (0.1-1.0)"),
-    "max_stop_pct":        ("risk", float, lambda x: 0.2 <= x <= 10.0, "Max SL % of price"),
-    "allow_long":          ("risk", _parse_bool, lambda x: True, "true | false"),
-    "allow_short":         ("risk", _parse_bool, lambda x: True, "true | false"),
-    "max_trades_day":      ("risk", int,   lambda x: 1 <= x <= 20, "Max trades/day"),
-    "max_losses_day":      ("risk", int,   lambda x: 1 <= x <= 10, "Max losses/day"),
-    "max_daily_loss_pct":  ("risk", float, lambda x: 0.2 <= x <= 50.0, "Max daily loss %"),
-    "max_weekly_loss_pct": ("risk", float, lambda x: 0.0 <= x <= 50.0, "Max weekly loss % (0=off)"),
-    "cd_win":              ("risk", int,   lambda x: 0 <= x <= 50, "Cooldown after win (bars)"),
-    "cd_loss":             ("risk", int,   lambda x: 0 <= x <= 50, "Cooldown same side after loss"),
-    "cd_loss_opp":         ("risk", int,   lambda x: 0 <= x <= 50, "Cooldown opposite side after loss"),
-    "max_bars":            ("risk", int,   lambda x: 0 <= x <= 500, "Time stop bars (0=off)"),
-    "use_cost_filter":     ("risk", _parse_bool, lambda x: True, "true | false"),
-    "max_cost_pct":        ("risk", float, lambda x: 1.0 <= x <= 100.0, "Max fee % of risk"),
-    "fee_pct_side":        ("risk", float, lambda x: 0.0 <= x <= 1.0, "Fee % per side"),
-    "fee_usd_side":        ("risk", float, lambda x: 0.0 <= x <= 50.0, "Fixed fee $ per side"),
-    "min_score":           ("strategy", int,   lambda x: 1 <= x <= 9, "Min score (1-9)"),
-    "mtf_mode":            ("strategy", str,   lambda x: x in ("Strict", "Moderate", "TF1 only", "Dynamic", "Off"), "Strict|Moderate|TF1 only|Dynamic|Off"),
-    "btc_mode":            ("strategy", str,   lambda x: x in ("Off", "BTC trend agrees", "BTC not against"), "Off|BTC trend agrees|BTC not against"),
-    "mem_bars":            ("strategy", int,   lambda x: 0 <= x <= 6, "Trigger memory bars (0-6)"),
-    "max_chase_atr":       ("strategy", float, lambda x: 0.1 <= x <= 5.0, "Trigger memory max chase (x ATR)"),
-    "atr_rank_lo":         ("strategy", float, lambda x: 0 <= x <= 100, "Min ATR percentile"),
-    "atr_rank_hi":         ("strategy", float, lambda x: 0 <= x <= 100, "Max ATR percentile"),
-    "chop_max":            ("strategy", float, lambda x: 0 <= x <= 100, "Max choppiness (0=off, 61.8)"),
-    "adx_min":             ("strategy", float, lambda x: 5 <= x <= 60, "ADX minimum"),
-    "htf_rsi_max":         ("strategy", float, lambda x: 55 <= x <= 95, "1h RSI ceiling"),
-    "bo_vol_mult":         ("strategy", float, lambda x: 1.0 <= x <= 5.0, "Breakout vol mult"),
-    "room_atr":            ("strategy", float, lambda x: 0.0 <= x <= 5.0, "Min room x ATR"),
-    "stop_mode":           ("strategy", str,   lambda x: x in ("Swing", "ATR"), "Swing | ATR"),
-    "sl_mult":             ("strategy", float, lambda x: 0.5 <= x <= 5.0, "ATR SL mult"),
-    "trade_session":       ("strategy", str,   lambda x: len(x) == 9 and "-" in x, "UTC window e.g. 0000-2359"),
-    "notify_on_close":     ("notifications", _parse_bool, lambda x: True, "true | false"),
-    "send_chart_on_sig":   ("notifications", _parse_bool, lambda x: True, "true | false"),
-    "daily_heartbeat":     ("notifications", _parse_bool, lambda x: True, "true | false (00:00 UTC summary)"),
-    "alert_fmt":           ("notifications", str, lambda x: x in ("Text", "JSON"), "Text | JSON"),
+    "margin_usd":               ("risk", "margin_usd", float, lambda x: 1 <= x <= 10000, "Margin per trade ($)", True),
+    "risk_usd":                 ("risk", "risk_usd", float, lambda x: 0.5 <= x <= 5000, "Max loss per trade ($)", True),
+    "leverage":                 ("risk", "leverage", int, lambda x: 1 <= x <= 50, "Leverage (1-50x)", True),
+    "exit_mode":                ("risk", "exit_mode", str, lambda x: x in ("Fixed R:R", "Scaled"), "Fixed R:R | Scaled", True),
+    "rr_fixed":                 ("risk", "rr_fixed", float, lambda x: 0.5 <= x <= 10.0, "Fixed R:R target", True),
+    "be_at_r":                  ("risk", "be_at_r", float, lambda x: 0.0 <= x <= 5.0, "Fixed-mode BE at R (0=off)", True),
+    "rev_size_mult":            ("risk", "rev_size_mult", float, lambda x: 0.1 <= x <= 1.0, "RB/SW size mult (0.1-1.0)", True),
+    "max_stop_pct":             ("risk", "max_stop_pct", float, lambda x: 0.2 <= x <= 10.0, "Max SL % of price", True),
+    "max_open_trades":          ("risk", "max_open_trades", int, lambda x: 1 <= x <= 5, "Max concurrent open trades (1-5)", True),
+    "allow_pyramid":            ("risk", "allow_pyramid", _parse_bool, lambda x: True, "Same-side pyramiding (true|false)", True),
+    "pyramid_min_r":            ("risk", "pyramid_min_r", float, lambda x: 0.0 <= x <= 3.0, "Min +R on Trade #1 to pyramid", True),
+    "allow_opp_rb":             ("risk", "allow_opp_rb", _parse_bool, lambda x: True, "Allow opposite RB/SW while open", True),
+    "anti_tilt":                ("risk", "anti_tilt", _parse_bool, lambda x: True, "Halve size after losing streak", True),
+    "anti_tilt_losses":         ("risk", "anti_tilt_losses", int, lambda x: 1 <= x <= 5, "Consecutive losses for anti-tilt", True),
+    "anti_tilt_mult":           ("risk", "anti_tilt_mult", float, lambda x: 0.2 <= x <= 1.0, "Anti-tilt size multiplier", True),
+    "allow_long":               ("risk", "allow_long", _parse_bool, lambda x: True, "true | false", True),
+    "allow_short":              ("risk", "allow_short", _parse_bool, lambda x: True, "true | false", True),
+    "max_trades_day":           ("risk", "max_trades_day", int, lambda x: 1 <= x <= 20, "Max trades/day", False),
+    "max_losses_day":           ("risk", "max_losses_day", int, lambda x: 1 <= x <= 10, "Max losses/day", False),
+    "max_daily_loss_pct":       ("risk", "max_daily_loss_pct", float, lambda x: 0.2 <= x <= 50.0, "Max daily loss %", False),
+    "max_weekly_loss_pct":      ("risk", "max_weekly_loss_pct", float, lambda x: 0.0 <= x <= 50.0, "Max weekly loss % (0=off)", False),
+    "cd_win":                   ("risk", "cd_win", int, lambda x: 0 <= x <= 50, "Cooldown after win (bars)", True),
+    "cd_loss":                  ("risk", "cd_loss", int, lambda x: 0 <= x <= 50, "Cooldown same side after loss", True),
+    "cd_loss_opp":              ("risk", "cd_loss_opp", int, lambda x: 0 <= x <= 50, "Cooldown opposite side after loss", True),
+    "max_bars":                 ("risk", "max_bars", int, lambda x: 0 <= x <= 500, "Time stop bars (0=off)", True),
+    "use_cost_filter":          ("risk", "use_cost_filter", _parse_bool, lambda x: True, "true | false", True),
+    "max_cost_pct":             ("risk", "max_cost_pct", float, lambda x: 1.0 <= x <= 100.0, "Max fee % of risk", True),
+    "fee_pct_side":             ("risk", "fee_pct_side", float, lambda x: 0.0 <= x <= 1.0, "Fee % per side", True),
+    "fee_usd_side":             ("risk", "fee_usd_side", float, lambda x: 0.0 <= x <= 50.0, "Fixed fee $ per side", True),
+    "min_score":                ("strategy", "min_score", int, lambda x: 1 <= x <= 9, "Min score (1-9)", True),
+    "mtf_mode":                 ("strategy", "mtf_mode", str, lambda x: x in ("Strict", "Moderate", "TF1 only", "Dynamic", "Off"), "Strict|Moderate|TF1 only|Dynamic|Off", True),
+    "btc_mode":                 ("strategy", "btc_mode", str, lambda x: x in ("Off", "BTC trend agrees", "BTC not against"), "Off|BTC trend agrees|BTC not against", True),
+    "mem_bars":                 ("strategy", "mem_bars", int, lambda x: 0 <= x <= 6, "Trigger memory bars (0-6)", True),
+    "max_chase_atr":            ("strategy", "max_chase_atr", float, lambda x: 0.1 <= x <= 5.0, "Trigger memory max chase (x ATR)", True),
+    "atr_rank_lo":              ("strategy", "atr_rank_lo", float, lambda x: 0 <= x <= 100, "Min ATR percentile", True),
+    "atr_rank_hi":              ("strategy", "atr_rank_hi", float, lambda x: 0 <= x <= 100, "Max ATR percentile", True),
+    "chop_max":                 ("strategy", "chop_max", float, lambda x: 0 <= x <= 100, "Max choppiness (0=off, 61.8)", True),
+    "adx_min":                  ("strategy", "adx_min", float, lambda x: 5 <= x <= 60, "ADX minimum", True),
+    "htf_rsi_max":              ("strategy", "htf_rsi_max", float, lambda x: 55 <= x <= 95, "1h RSI ceiling", True),
+    "bo_vol_mult":              ("strategy", "bo_vol_mult", float, lambda x: 1.0 <= x <= 5.0, "Breakout vol mult", True),
+    "room_atr":                 ("strategy", "room_atr", float, lambda x: 0.0 <= x <= 5.0, "Min room x ATR", True),
+    "stop_mode":                ("strategy", "stop_mode", str, lambda x: x in ("Swing", "ATR"), "Swing | ATR", True),
+    "sl_mult":                  ("strategy", "sl_mult", float, lambda x: 0.5 <= x <= 5.0, "ATR SL mult", True),
+    "trade_session":            ("strategy", "trade_session", str, lambda x: len(x) == 9 and "-" in x, "UTC window e.g. 0000-2359", False),
+    "shock_enabled":            ("shock_and_ai", "enabled", _parse_bool, lambda x: True, "Enable shock tripwire & AI", True),
+    "gemini_model":             ("shock_and_ai", "gemini_model", str, lambda x: len(x) >= 6, "Gemini model ID (e.g. gemini-3.5-flash-lite)", False),
+    "ai_auto_paper":            ("shock_and_ai", "ai_auto_paper", _parse_bool, lambda x: True, "Auto paper-take AI shock triggers", False),
+    "auto_macro_calendar":      ("shock_and_ai", "auto_macro_calendar", _parse_bool, lambda x: True, "Auto-sync USD High-Impact macro calendar", False),
+    "macro_defense_min_before": ("shock_and_ai", "macro_defense_min_before", int, lambda x: 0 <= x <= 120, "Minutes before macro event to lock", False),
+    "macro_defense_min_after":  ("shock_and_ai", "macro_defense_min_after", int, lambda x: 0 <= x <= 120, "Minutes after macro event to lock", False),
+    "shock_atr_mult":           ("shock_and_ai", "shock_atr_mult", float, lambda x: 1.5 <= x <= 8.0, "Shock range x ATR threshold", True),
+    "shock_vol_mult":           ("shock_and_ai", "shock_vol_mult", float, lambda x: 1.5 <= x <= 10.0, "Shock volume x VolMA threshold", True),
+    "shock_pause_bars":         ("shock_and_ai", "shock_pause_bars", int, lambda x: 0 <= x <= 10, "Bars to pause trend after shock", True),
+    "notify_on_close":          ("notifications", "notify_on_close", _parse_bool, lambda x: True, "true | false", False),
+    "send_chart_on_sig":        ("notifications", "send_chart_on_sig", _parse_bool, lambda x: True, "true | false", False),
+    "daily_heartbeat":          ("notifications", "daily_heartbeat", _parse_bool, lambda x: True, "true | false (00:00 UTC summary)", False),
+    "proximity_alert_pct":      ("notifications", "proximity_alert_pct", float, lambda x: 0.0 <= x <= 5.0, "SL/TP proximity alert % (0=off)", False),
+    "alert_fmt":                ("notifications", "alert_fmt", str, lambda x: x in ("Text", "JSON"), "Text | JSON", False),
 }
 
 BOT_COMMANDS = [
-    {"command": "status", "description": "Live MTF context, position & quick controls"},
-    {"command": "config", "description": "Interactive settings & tap-to-toggle 8 strategies"},
-    {"command": "chart", "description": "Live 15m candlestick chart with EMAs & SL/TP"},
+    {"command": "status", "description": "Live perp price, funding, positions & controls"},
+    {"command": "config", "description": "Interactive settings & tap-to-toggle 9 strategies"},
+    {"command": "chart", "description": "Live 15m chart with EMAs & all open positions"},
     {"command": "perf", "description": "Live P&L, win rate, PF & R-multiples"},
     {"command": "strategies", "description": "Per-strategy performance breakdown"},
-    {"command": "blocked", "description": "Why setups were blocked (10d backtest)"},
+    {"command": "autopsy", "description": "MFE/MAE, post-exit autopsy & taken vs shadow"},
+    {"command": "hours", "description": "Session win-rate heatmap (Asia/London/NY)"},
+    {"command": "news", "description": "On-demand Gemini AI market & headlines brief"},
+    {"command": "last", "description": "TradingView parity diagnostics for last bar"},
+    {"command": "blocked", "description": "30d backtest blockers & autopsy summary"},
+    {"command": "macro", "description": "Upcoming USD High-Impact events & manual shields"},
+    {"command": "close_paper", "description": "Force-close all OPEN paper trades at live price"},
+    {"command": "clear", "description": "Delete cluttered chat messages (last 48h)"},
     {"command": "pause", "description": "Pause market scanning"},
     {"command": "resume", "description": "Resume market scanning"},
     {"command": "help", "description": "All configurable /set keys"},
@@ -85,58 +119,93 @@ def _arrow(d: int) -> str:
     return "▲" if d == 1 else ("▼" if d == -1 else "■")
 
 
+def _track_msg_id(state: dict | None, msg_id: int | None) -> None:
+    if state is None or not msg_id:
+        return
+    ids = state.setdefault("tracked_msg_ids", [])
+    mid = int(msg_id)
+    if mid not in ids:
+        ids.append(mid)
+        if len(ids) > 180:
+            del ids[:-180]
+
+
 def register_commands() -> None:
     if not TELEGRAM_TOKEN:
         return
     try:
-        requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/setMyCommands", json={"commands": BOT_COMMANDS}, timeout=10)
+        requests.post(f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/setMyCommands", json={"commands": BOT_COMMANDS}, timeout=10)
     except Exception:
         pass
 
+def _split_html_chunks(text: str, limit: int = 3900) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks, cur = [], ""
+    for line in text.splitlines(keepends=True):
+        if len(cur) + len(line) > limit and cur:
+            chunks.append(cur.rstrip("\n"))
+            cur = line
+        else:
+            cur += line
+    if cur:
+        chunks.append(cur.rstrip("\n"))
+    return chunks or [""]
 
-def send_telegram(message: str, reply_markup: dict | None = None) -> None:
+def send_telegram(message: str, reply_markup: dict | None = None, state: dict | None = None) -> int | None:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         print("[TELEGRAM DRY-RUN]\n" + message)
-        return
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML", "disable_web_page_preview": True}
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
-    r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage", json=payload, timeout=10)
-    r.raise_for_status()
-
-
-def send_photo(png_buf, caption: str = "") -> None:
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        return
+        return None
+    chunks = _split_html_chunks(message, 3900)
+    last_mid = None
     try:
-        requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto",
+        for idx_c, chunk in enumerate(chunks):
+            payload = {"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True}
+            if reply_markup and idx_c == len(chunks) - 1:
+                payload["reply_markup"] = reply_markup
+            r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage", json=payload, timeout=10)
+            if not r.ok:
+                print(f"[SEND TELEGRAM ERROR] {r.status_code}: {r.text[:200]}")
+                continue
+            last_mid = r.json().get("result", {}).get("message_id")
+            _track_msg_id(state, last_mid)
+    except Exception as e:
+        print(f"[SEND TELEGRAM EXC] {e}")
+    return last_mid
+
+def send_photo(png_buf, caption: str = "", state: dict | None = None) -> int | None:
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return None
+    try:
+        r = requests.post(
+            f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/sendPhoto",
             data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption, "parse_mode": "HTML"},
             files={"photo": ("chart.png", png_buf, "image/png")},
-            timeout=15,
+            timeout=20,
         )
+        if r.ok:
+            mid = r.json().get("result", {}).get("message_id")
+            _track_msg_id(state, mid)
+            return mid
+        print(f"[CHART SEND ERROR] {r.text[:200]}")
     except Exception as e:
         print(f"[CHART SEND ERROR] {e}")
+    return None
 
-
-from datetime import datetime, timezone
 
 def edit_telegram(message_id: int, message: str, reply_markup: dict | None = None) -> None:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         return
     payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "message_id": message_id,
-        "text": message,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
+        "chat_id": TELEGRAM_CHAT_ID, "message_id": message_id,
+        "text": message, "parse_mode": "HTML", "disable_web_page_preview": True,
     }
-    if reply_markup:
+    if reply_markup is not None:
         payload["reply_markup"] = reply_markup
     try:
-        r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/editMessageText", json=payload, timeout=10)
+        r = requests.post(f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/editMessageText", json=payload, timeout=10)
         if not r.ok and "message is not modified" not in r.text:
-            print(f"[EDIT TELEGRAM ERROR] {r.text}")
+            print(f"[EDIT TELEGRAM ERROR] {r.text[:200]}")
     except Exception as e:
         print(f"[EDIT TELEGRAM EXC] {e}")
 
@@ -145,44 +214,87 @@ def answer_callback(callback_id: str, text: str = "") -> None:
     if not TELEGRAM_TOKEN:
         return
     try:
-        requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/answerCallbackQuery", json={"callback_query_id": callback_id, "text": text}, timeout=10)
+        requests.post(f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/answerCallbackQuery", json={"callback_query_id": callback_id, "text": text}, timeout=10)
     except Exception:
         pass
 
 
-_BT_CACHE = {"ts": 0.0, "data": None}
+def clear_chat_messages(state: dict, keep_ids: set[int] | None = None) -> int:
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return 0
+    keep = keep_ids or set()
+    ids = [m for m in state.get("tracked_msg_ids", []) if m not in keep]
+    deleted = 0
+    for i in range(0, len(ids), 100):
+        batch = ids[i : i + 100]
+        try:
+            r = requests.post(
+                f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/deleteMessages",
+                json={"chat_id": TELEGRAM_CHAT_ID, "message_ids": batch},
+                timeout=12,
+            )
+            if r.ok:
+                deleted += len(batch)
+            else:
+                for mid in batch:
+                    requests.post(f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/deleteMessage", json={"chat_id": TELEGRAM_CHAT_ID, "message_id": mid}, timeout=5)
+        except Exception:
+            pass
+    state["tracked_msg_ids"] = list(keep)
+    return deleted
 
 
-def _get_bt_data(config: dict):
+def prune_expired_ai_signals(state: dict, ttl_sec: int = 1800) -> bool:
+    """Moves unclicked AI proposals older than 30 mins into shadow_signals.csv and cleans state."""
+    pending = state.get("pending_ai_signals", {})
+    if not pending:
+        return False
+    now = time.time()
+    expired_keys = [k for k, v in pending.items() if (now - float(v.get("ts", 0))) > ttl_sec]
+    for k in expired_keys:
+        item = pending.pop(k)
+        tracker.log_shadow_signal(item["sig"], item["symbol"], item["bar_ts"])
+    return bool(expired_keys)
+
+
+_BT_CACHE = {"ts": 0.0, "data": None, "btc_ts": 0.0, "btc": None}
+
+
+def _get_bt_data(config: dict, need_btc: bool = False):
     sym = config.get("symbols", ["SOL-USDT"])[0]
     api_cfg = config.get("api", {})
     if time.time() - _BT_CACHE["ts"] > 300 or _BT_CACHE["data"] is None:
-        df15 = bingx_api.fetch_klines(sym, "15m", 1000, api_cfg)
-        time.sleep(0.6)
-        df1h = bingx_api.fetch_klines(sym, "1h", 300, api_cfg)
-        time.sleep(0.6)
-        df4h = bingx_api.fetch_klines(sym, "4h", 300, api_cfg)
+        df15 = bingx_api.fetch_klines_paginated(sym, "15m", 3000, api_cfg)
+        df1h = bingx_api.fetch_klines_paginated(sym, "1h", 800, api_cfg)
+        df4h = bingx_api.fetch_klines(sym, "4h", 250, api_cfg)
         _BT_CACHE["data"] = (df15, df1h, df4h)
         _BT_CACHE["ts"] = time.time()
-    return _BT_CACHE["data"]
+
+    df_btc = None
+    if need_btc:
+        if time.time() - _BT_CACHE["btc_ts"] > 300 or _BT_CACHE["btc"] is None:
+            btc_sym = config.get("btc_symbol", "BTC-USDT")
+            _BT_CACHE["btc"] = bingx_api.fetch_klines_paginated(btc_sym, "1h", 800, api_cfg)
+            _BT_CACHE["btc_ts"] = time.time()
+        df_btc = _BT_CACHE["btc"]
+
+    return _BT_CACHE["data"], df_btc
 
 
 def _run_config_diff(old_cfg: dict, new_cfg: dict) -> str:
     try:
-        df15, df1h, df4h = _get_bt_data(new_cfg)
-        df_btc = None
-        if old_cfg["strategy"].get("btc_mode") != "Off" or new_cfg["strategy"].get("btc_mode") != "Off":
-            df_btc = bingx_api.fetch_klines(new_cfg.get("btc_symbol", "BTC-USDT"), "1h", 300, new_cfg.get("api", {}))
+        need_btc = old_cfg["strategy"].get("btc_mode") != "Off" or new_cfg["strategy"].get("btc_mode") != "Off"
+        (df15, df1h, df4h), df_btc = _get_bt_data(new_cfg, need_btc=need_btc)
         b = backtester.run_backtest(df15, df1h, df4h, old_cfg, df_btc)
         a = backtester.run_backtest(df15, df1h, df4h, new_cfg, df_btc)
         return (
-            f"\n📊 <b>10d Backtest Impact ({len(df15)} bars):</b>\n"
+            f"\n📊 <b>30d Backtest Impact ({len(df15)} bars):</b>\n"
             f"• Trades: <b>{b['n']} → {a['n']}</b> | WR: <b>{b['wr']:.1f}% → {a['wr']:.1f}%</b>\n"
-            f"• PF: <b>{b['pf']:.2f} → {a['pf']:.2f}</b> | Net: <b>${b['net']:.2f} → ${a['net']:.2f}</b> ({a['tot_r']:.2f}R)"
+            f"• PF: <b>{b['pf']:.2f} → {a['pf']:.2f}</b> | Exp: <b>{b['exp_r']:+.2f}R → {a['exp_r']:+.2f}R</b>\n"
+            f"• Net: <b>${b['net']:+.2f} → ${a['net']:+.2f}</b> | MaxDD: <b>{b['max_dd_pct']:.1f}% → {a['max_dd_pct']:.1f}%</b>"
         )
     except Exception as e:
-        return f"\n<i>(Backtest diff unavailable: {e})</i>"
-
+        return f"\n<i>(Backtest diff unavailable: {html.escape(str(e))})</i>"
 
 def signal_keyboard(sig: dict) -> dict:
     entry_s, sl_s = f"{sig['entry']:.3f}", f"{sig['sl']:.3f}"
@@ -197,6 +309,15 @@ def signal_keyboard(sig: dict) -> dict:
     }
 
 
+def ai_signal_keyboard(pending_id: str, sig: dict) -> dict:
+    base_rows = signal_keyboard(sig)["inline_keyboard"]
+    base_rows.append([
+        {"text": "✅ Paper-Take", "callback_data": f"ai_take:{pending_id}"},
+        {"text": "❌ Skip (Shadow)", "callback_data": f"ai_skip:{pending_id}"},
+    ])
+    return {"inline_keyboard": base_rows}
+
+
 def format_signal_alert(symbol: str, sig: dict, leverage: int, alerts_today: int, max_trades_day: int, alert_fmt: str = "Text") -> str:
     if alert_fmt == "JSON":
         return f"<code>{json.dumps({'action': 'buy' if sig['side'] == 'LONG' else 'sell', 'symbol': symbol, 'price': round(sig['entry'], 4), 'sl': round(sig['sl'], 4), 'tp1': round(sig['tp1'], 4), 'tp2': round(sig['tp2'], 4), 'qty': round(sig['qty'], 3), 'risk_usd': round(sig['risk_usd'], 2), 'score': sig['score'], 'strategy': sig['triggers']})}</code>"
@@ -207,9 +328,10 @@ def format_signal_alert(symbol: str, sig: dict, leverage: int, alerts_today: int
         if sig["exit_mode"] == "Fixed R:R"
         else f"🎯 <b>TP1:</b> <code>{sig['tp1']:.3f}</code> | <b>TP2:</b> <code>{sig['tp2']:.3f}</code>"
     )
+    tilt_note = " • 🛡️ <i>Anti-Tilt 50%</i>" if sig.get("tilt_mult", 1.0) < 1.0 else ""
     return (
         f"{emoji} <b>{sig['side']} {symbol}</b>\n"
-        f"<code>{sig['triggers']}</code> • Score: <b>{sig['score']}/9</b> <code>{bar}</code>\n"
+        f"<code>{sig['triggers']}</code> • Score: <b>{sig['score']}/9</b> <code>{bar}</code>{tilt_note}\n"
         f"━━━━━━━━━━━━━━━\n"
         f"📍 <b>Entry:</b> <code>{sig['entry']:.3f}</code>\n"
         f"🛑 <b>SL:</b> <code>{sig['sl']:.3f}</code> (-{sig['sl_pct']:.2f}%)\n"
@@ -224,57 +346,100 @@ def format_signal_alert(symbol: str, sig: dict, leverage: int, alerts_today: int
 def _status_view(config: dict, state: dict) -> tuple[str, dict]:
     ctx = state.get("last_context", {})
     sym = config.get("symbols", ["SOL-USDT"])[0]
-    open_tr = tracker.get_open_trade(sym)
-    pos_txt = f"{open_tr['side']} {open_tr['qty']} @ {open_tr['entry']} (SL {open_tr['sl']})" if open_tr else "FLAT"
+    tk = bingx_api.fetch_live_ticker(sym)
+    live_px = tk.get("price") or ctx.get("price")
+    chg, fr = tk.get("change_pct"), tk.get("funding_rate")
+
+    px_line = f"<code>${live_px:.3f}</code>" if live_px else "N/A"
+    if chg is not None:
+        px_line += f" ({chg:+.2f}% 24h)"
+    if fr is not None:
+        px_line += f" | FR: <code>{fr:+.4f}%</code>"
+
+    open_trades = tracker.get_open_trades(sym)
+    max_bars = config["risk"].get("max_bars", 96)
+    if not open_trades:
+        pos_block = "📌 <b>Positions:</b> <code>FLAT</code>"
+    else:
+        pos_lines = [f"📌 <b>Open Positions ({len(open_trades)}/{config['risk'].get('max_open_trades', 2)}):</b>"]
+        for t in open_trades:
+            entry, qty = float(t["entry"]), float(t["qty"])
+            risk_u = max(float(t.get("risk_usd") or 1.0), 0.01)
+            bars_h = t.get("bars_held") or "0"
+            if live_px:
+                sgn = 1 if t["side"] == "LONG" else -1
+                upnl = sgn * (live_px - entry) * qty
+                pnl_s = f" | uPnL: <b>${upnl:+.2f}</b> ({upnl / risk_u:+.2f}R)"
+            else:
+                pnl_s = ""
+            pos_lines.append(
+                f"• <b>{t['side']}</b> <code>{t['trigger']}</code> @ <code>{entry:.3f}</code> (SL {float(t['sl']):.3f} / TP {float(t['tp2']):.3f}){pnl_s} [{bars_h}/{max_bars}b]"
+            )
+        pos_block = "\n".join(pos_lines)
+
     paused = state.get("paused", False)
-    refreshed_utc = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%H:%M:%S IST")
+    macro = ai_analyst.check_macro_defense(config)
+    shields = []
+    if macro["active"]:
+        shields.append(f"🛡️ Macro Lock ({html.escape(str(macro['event']))})")
+    elif macro["warning"]:
+        shields.append(f"⚠️ Macro in {macro['mins_to_event']}m")
+    if state.get("consecutive_losses", 0) >= config["risk"].get("anti_tilt_losses", 2) and config["risk"].get("anti_tilt", True):
+        shields.append("🛡️ Anti-Tilt 50%")
+    shield_line = f"\n⚠️ <b>Guardrails:</b> {' | '.join(shields)}" if shields else ""
+
+    refreshed_ist = datetime.now(_IST).strftime("%H:%M:%S IST")
     text = (
-        f"🤖 <b>SOL-MTF v5.2 Status:</b> {'⏸ PAUSED' if paused else '✅ ACTIVE'}\n"
+        f"🤖 <b>SOL-MTF v5.3 Status:</b> {'⏸ PAUSED' if paused else '✅ ACTIVE'}\n"
+        f"💰 <b>{sym} Perp:</b> {px_line}\n"
         f"📈 <b>Trend 15m/1h/4h:</b> {_arrow(ctx.get('trend15', 0))} {_arrow(ctx.get('dir1', 0))} {_arrow(ctx.get('dir2', 0))} ({config['strategy'].get('mtf_mode', 'Strict')})\n"
         f"📊 <b>RSI:</b> {ctx.get('rsi15', 0):.0f}/{ctx.get('rsi1', 0):.0f}/{ctx.get('rsi2', 0):.0f} | <b>ADX:</b> {ctx.get('adx15', 0):.0f}/{ctx.get('adx1', 0):.0f}/{ctx.get('adx2', 0):.0f}\n"
         f"🎯 <b>Scores:</b> L {ctx.get('scoreL', 0)}/9 • S {ctx.get('scoreS', 0)}/9 | <b>Regime:</b> {ctx.get('regime', '-')}\n"
-        f"₿ <b>BTC (1h):</b> {_arrow(ctx.get('btc_dir', 0))} ({config['strategy'].get('btc_mode', 'Off')})\n"
-        f"📌 <b>Position:</b> <code>{pos_txt}</code>\n"
-        f"🕒 <b>Updated:</b> <code>{refreshed_utc}</code>\n"
-        f"📅 <b>Today:</b> {state.get('alerts_today', 0)}/{config['risk']['max_trades_day']} tr • {state.get('losses_today', 0)}/{config['risk']['max_losses_day']} L • Eq: ${state.get('equity', 50.0):.2f}"
+        f"{pos_block}{shield_line}\n"
+        f"📅 <b>Today:</b> {state.get('alerts_today', 0)}/{config['risk']['max_trades_day']} tr • {state.get('losses_today', 0)}/{config['risk']['max_losses_day']} L • Eq: ${state.get('equity', 50.0):.2f}\n"
+        f"🕒 <b>Updated:</b> <code>{refreshed_ist}</code>"
     )
     pause_btn = {"text": "▶️ Resume", "callback_data": "act:resume"} if paused else {"text": "⏸ Pause", "callback_data": "act:pause"}
     return text, {
         "inline_keyboard": [
             [{"text": "🔄 Refresh", "callback_data": "view:status"}, {"text": "📈 Chart", "callback_data": "act:chart"}, pause_btn],
-            [{"text": "📊 Perf", "callback_data": "view:perf"}, {"text": "📋 Strats", "callback_data": "view:strategies"}, {"text": "⚙️ Config", "callback_data": "cfg:triggers"}],
+            [{"text": "📊 Perf", "callback_data": "view:perf"}, {"text": "🔬 Autopsy", "callback_data": "view:autopsy"}, {"text": "🕒 Hours", "callback_data": "view:hours"}],
+            [{"text": "📋 Strats", "callback_data": "view:strategies"}, {"text": "⚙️ Config", "callback_data": "cfg:triggers"}, {"text": "🧹 Clear", "callback_data": "act:clear"}],
         ]
     }
 
 
 def _config_view(config: dict, tab: str = "triggers", diff_txt: str = "") -> tuple[str, dict]:
-    r, s = config["risk"], config["strategy"]
+    r, s, ai = config["risk"], config["strategy"], config.get("shock_and_ai", {})
     enabled = set(s.get("enabled_triggers", []))
     tabs = [[
         {"text": "• Triggers •" if tab == "triggers" else "Triggers", "callback_data": "cfg:triggers"},
         {"text": "• Risk & Fees •" if tab == "risk" else "Risk & Fees", "callback_data": "cfg:risk"},
-        {"text": "• Filters & MTF •" if tab == "filters" else "Filters & MTF", "callback_data": "cfg:filters"},
+        {"text": "• Filters & AI •" if tab == "filters" else "Filters & AI", "callback_data": "cfg:filters"},
     ]]
 
     if tab == "risk":
         body = (
-            f"⚙️ <b>Risk, Sizing & Fees</b>\n"
+            f"⚙️ <b>Risk, Sizing, Fees & Multi-Trade</b>\n"
             f"• <code>margin_usd</code>: ${r['margin_usd']} | <code>risk_usd</code>: ${r['risk_usd']} | <code>leverage</code>: {r['leverage']}x\n"
-            f"• <code>exit_mode</code>: {r['exit_mode']} ({r['rr_fixed']}R) | <code>be_at_r</code>: {r.get('be_at_r', 0)}R\n"
+            f"• <code>max_open_trades</code>: {r.get('max_open_trades', 2)} | <code>allow_pyramid</code>: {r.get('allow_pyramid', True)} (≥{r.get('pyramid_min_r', 0.8)}R) | <code>allow_opp_rb</code>: {r.get('allow_opp_rb', True)}\n"
+            f"• <code>anti_tilt</code>: {r.get('anti_tilt', True)} ({r.get('anti_tilt_losses', 2)}L → {r.get('anti_tilt_mult', 0.5)}x) | <code>rev_size_mult</code>: {r.get('rev_size_mult', 0.5)}\n"
+            f"• <code>exit_mode</code>: {r['exit_mode']} ({r['rr_fixed']}R) | <code>be_at_r</code>: {r.get('be_at_r', 0)}R | <code>max_stop_pct</code>: {r['max_stop_pct']}%\n"
             f"• <code>max_cost_pct</code>: {r['max_cost_pct']}% | <code>fee_pct_side</code>: {r['fee_pct_side']}% | <code>fee_usd_side</code>: ${r['fee_usd_side']}\n"
-            f"• <code>max_trades_day</code>: {r['max_trades_day']} | <code>max_losses_day</code>: {r['max_losses_day']} | <code>max_daily_loss_pct</code>: {r['max_daily_loss_pct']}%\n"
-            f"• <code>cd_win/cd_loss/opp</code>: {r['cd_win']}/{r['cd_loss']}/{r.get('cd_loss_opp', 2)} | <code>rev_size_mult</code>: {r.get('rev_size_mult', 0.5)}\n"
-            f"<i>Edit any key: /set margin_usd 15</i>"
+            f"• <code>cd_win/loss/opp</code>: {r['cd_win']}/{r['cd_loss']}/{r.get('cd_loss_opp', 2)} | <code>max_trades/losses</code>: {r['max_trades_day']}/{r['max_losses_day']}\n"
+            f"<i>Edit any key: /set margin_usd 30</i>"
         )
         rows = tabs + [[{"text": "🤖 Back to Status", "callback_data": "view:status"}]]
     elif tab == "filters":
         body = (
-            f"⚙️ <b>Filters, MTF & Memory</b>\n"
-            f"• <code>min_score</code>: {s['min_score']}/9 | <code>mtf_mode</code>: <b>{s['mtf_mode']}</b>\n"
+            f"⚙️ <b>Filters, MTF, Shock & AI</b>\n"
+            f"• <code>min_score</code>: {s['min_score']}/9 | <code>mtf_mode</code>: <b>{s['mtf_mode']}</b> | <code>btc_mode</code>: <b>{s['btc_mode']}</b>\n"
             f"• <code>mem_bars</code>: {s.get('mem_bars', 2)} | <code>max_chase_atr</code>: {s.get('max_chase_atr', 1.0)}\n"
-            f"• <code>btc_mode</code>: <b>{s['btc_mode']}</b>\n"
             f"• <code>atr_rank_lo / hi</code>: {s['atr_rank_lo']} / {s['atr_rank_hi']} | <code>chop_max</code>: {s.get('chop_max', 0)}\n"
-            f"<i>Edit any key: /set atr_rank_lo 10</i>"
+            f"• <code>shock_enabled</code>: {ai.get('enabled', True)} | <code>shock_atr_mult</code>: {ai.get('shock_atr_mult', 3.0)} | <code>shock_pause_bars</code>: {ai.get('shock_pause_bars', 2)}\n"
+            f"• <code>gemini_model</code>: <code>{ai.get('gemini_model', 'gemini-3.5-flash-lite')}</code> | <code>ai_auto_paper</code>: {ai.get('ai_auto_paper', False)}\n"
+            f"• <code>auto_macro_calendar</code>: {ai.get('auto_macro_calendar', True)} | <code>proximity_alert_pct</code>: {config.get('notifications', {}).get('proximity_alert_pct', 0.2)}%\n"
+            f"<i>Edit any key: /set ai_auto_paper true</i>"
         )
         rows = tabs + [
             [
@@ -291,10 +456,11 @@ def _config_view(config: dict, tab: str = "triggers", diff_txt: str = "") -> tup
             [{"text": "🤖 Back to Status", "callback_data": "view:status"}],
         ]
     else:
-        body = f"⚙️ <b>Active Strategies (v5.2)</b> — tap to toggle\n• <code>min_score</code>: {s['min_score']}/9 | <code>mtf_mode</code>: {s['mtf_mode']} | <code>mem_bars</code>: {s.get('mem_bars', 2)}"
-        r1 = [{"text": f"{'✅' if t in enabled else '❌'} {t}", "callback_data": f"tog:{t}"} for t in ALL_TRIGGERS[:4]]
-        r2 = [{"text": f"{'✅' if t in enabled else '❌'} {t}", "callback_data": f"tog:{t}"} for t in ALL_TRIGGERS[4:]]
-        rows = tabs + [r1, r2, [{"text": "🤖 Back to Status", "callback_data": "view:status"}]]
+        body = f"⚙️ <b>Active Strategies (v5.3)</b> — tap to toggle\n• <code>min_score</code>: {s['min_score']}/9 | <code>mtf_mode</code>: {s['mtf_mode']} | <code>mem_bars</code>: {s.get('mem_bars', 2)}"
+        r1 = [{"text": f"{'✅' if t in enabled else '❌'} {t}", "callback_data": f"tog:{t}"} for t in ALL_TRIGGERS[:3]]
+        r2 = [{"text": f"{'✅' if t in enabled else '❌'} {t}", "callback_data": f"tog:{t}"} for t in ALL_TRIGGERS[3:6]]
+        r3 = [{"text": f"{'✅' if t in enabled else '❌'} {t}", "callback_data": f"tog:{t}"} for t in ALL_TRIGGERS[6:]]
+        rows = tabs + [r1, r2, r3, [{"text": "🤖 Back to Status", "callback_data": "view:status"}]]
 
     return body + diff_txt, {"inline_keyboard": rows}
 
@@ -304,64 +470,106 @@ def _perf_view(config: dict) -> tuple[str, dict]:
     text = (
         f"📊 <b>LIVE PERFORMANCE (trades.csv)</b>\n"
         f"• Trades: <b>{ov['n']}</b> ({ov['wins']}W / {ov['losses']}L / {ov['be']}BE)\n"
-        f"• Win Rate: <b>{ov['wr']:.1f}%</b> | PF: <b>{ov['pf']:.2f}</b>\n"
-        f"• Net P&L: <b>${ov['net']:.2f}</b> ({ov['net_pct']:.1f}%) | Total: <b>{ov['total_r']:.2f}R</b>\n"
-        f"• Exits (TP/SL/Other): <b>{ov['tp']}/{ov['sl']}/{ov['other']}</b> | Max Streak: <b>{ov['max_streak']}</b>"
+        f"• Win Rate: <b>{ov['wr']:.1f}%</b> | PF: <b>{ov['pf']:.2f}</b> | Exp: <b>{ov['exp_r']:+.2f}R</b>\n"
+        f"• Net P&L: <b>${ov['net']:+.2f}</b> ({ov['net_pct']:+.1f}%) | Total: <b>{ov['total_r']:+.2f}R</b>\n"
+        f"• Exits (TP/SL/Other): <b>{ov['tp']}/{ov['sl']}/{ov['other']}</b> | Max Loss Streak: <b>{ov['max_streak']}</b>"
     )
-    return text, {"inline_keyboard": [[{"text": "🔄 Refresh", "callback_data": "view:perf"}, {"text": "📋 Strats", "callback_data": "view:strategies"}, {"text": "🤖 Status", "callback_data": "view:status"}]]}
+    return text, {"inline_keyboard": [[{"text": "🔄 Refresh", "callback_data": "view:perf"}, {"text": "🔬 Autopsy", "callback_data": "view:autopsy"}, {"text": "🤖 Status", "callback_data": "view:status"}]]}
 
 
 def _strategies_view(config: dict) -> tuple[str, dict]:
     _, by_t = tracker.compute_stats(config["risk"].get("initial_capital", 50.0))
     lines = ["📋 <b>BY STRATEGY (trades.csv)</b>"]
     for k, v in by_t.items():
+        if v["n"] == 0 and k in ("NC_LONG", "NC_SHORT", "SW_LONG", "SW_SHORT"):
+            continue
         wr = v["wins"] / v["n"] * 100 if v["n"] > 0 else 0.0
-        lines.append(f"• <code>{k}</code>: {v['n']} tr | {wr:.0f}% WR | ${v['gw'] - v['gl']:.2f}")
+        lines.append(f"• <code>{k}</code>: {v['n']} tr | {wr:.0f}% WR | ${v['gw'] - v['gl']:+.2f}")
     return "\n".join(lines), {"inline_keyboard": [[{"text": "🔄 Refresh", "callback_data": "view:strategies"}, {"text": "📊 Perf", "callback_data": "view:perf"}, {"text": "🤖 Status", "callback_data": "view:status"}]]}
 
 
+def _last_diagnostics_view(state: dict) -> str:
+    ctx = state.get("last_context", {})
+    if not ctx:
+        return "🔍 No bar context recorded yet."
+    ph = f"{ctx['last_ph']:.4f}" if ctx.get("last_ph") is not None else "N/A"
+    pl = f"{ctx['last_pl']:.4f}" if ctx.get("last_pl") is not None else "N/A"
+    return (
+        f"🔍 <b>Last 15m Bar Parity Diagnostics</b>\n"
+        f"• Close: <code>{ctx.get('price', 0):.4f}</code> | ATR(14): <code>{ctx.get('atr', 0):.4f}</code> (Rank {ctx.get('atr_rank', 0):.1f}%)\n"
+        f"• Range/ATR: <b>{ctx.get('range_atr', 0)}x</b> | Vol/VolMA: <b>{ctx.get('vol_mult', 0)}x</b>\n"
+        f"• EMAs 21/50/200: <code>{ctx.get('ema21', 0):.3f}</code> / <code>{ctx.get('ema50', 0):.3f}</code> / <code>{ctx.get('ema200', 0):.3f}</code>\n"
+        f"• Pivots (5,5): PH <code>{ph}</code> | PL <code>{pl}</code>\n"
+        f"• RSI 15m/1h/4h: <b>{ctx.get('rsi15', 0):.1f}</b> / {ctx.get('rsi1', 0):.1f} / {ctx.get('rsi2', 0):.1f}\n"
+        f"• ADX 15m/1h/4h: <b>{ctx.get('adx15', 0):.1f}</b> / {ctx.get('adx1', 0):.1f} / {ctx.get('adx2', 0):.1f}\n"
+        f"• Scores: L <b>{ctx.get('scoreL', 0)}/9</b> | S <b>{ctx.get('scoreS', 0)}/9</b> | Chop: {ctx.get('chop', 0):.1f}"
+    )
+
+
 def _blocked_view(config: dict) -> str:
-    df15, df1h, df4h = _get_bt_data(config)
-    res = backtester.run_backtest(df15, df1h, df4h, config)
+    need_btc = config["strategy"].get("btc_mode", "Off") != "Off"
+    (df15, df1h, df4h), df_btc = _get_bt_data(config, need_btc=need_btc)
+    res = backtester.run_backtest(df15, df1h, df4h, config, df_btc)
     blk = res["blocked"]
     tot = sum(blk.values()) or 1
-    lines = [f"🚧 <b>WHY SETUPS WERE BLOCKED (10d / {len(df15)} bars)</b>"]
+    lines = [f"🚧 <b>30d BLOCKERS & AUTOPSY ({len(df15)} bars)</b>"]
     for k, v in blk.items():
         if v > 0:
             lines.append(f"• {k}: <b>{v}</b> ({v / tot * 100:.1f}%)")
+    aut = res.get("autopsy", {})
+    if any(aut.values()):
+        lines.append("\n🔬 <b>30d Backtest Autopsy:</b>")
+        for k, v in aut.items():
+            if v > 0:
+                lines.append(f"• {k}: <b>{v}</b>")
+    lines.append(f"\n📈 <b>30d Summary:</b> {res['n']} tr | {res['wr']:.1f}% WR | PF {res['pf']:.2f} | MaxDD {res['max_dd_pct']:.1f}%")
     return "\n".join(lines)
 
-
-def _send_live_chart(config: dict) -> None:
+def _send_live_chart(config: dict, state: dict | None = None) -> None:
     try:
         sym = config.get("symbols", ["SOL-USDT"])[0]
         df15 = bingx_api.fetch_klines(sym, "15m", 250, config.get("api", {}))
-        png = charting.render_chart_png(df15, sym, config, tracker.get_open_trade(sym))
-        r = requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto",
-            data={"chat_id": TELEGRAM_CHAT_ID, "caption": f"📈 <b>{sym} 15m Live Chart</b>", "parse_mode": "HTML"},
-            files={"photo": ("chart.png", png, "image/png")},
-            timeout=20,
-        )
-        if not r.ok:
-            send_telegram(f"⚠️ Chart upload failed: <code>{r.text[:200]}</code>")
+        png = charting.render_chart_png(df15, sym, config, tracker.get_open_trades(sym))
+        send_photo(png, caption=f"📈 <b>{sym} 15m Live Chart</b>", state=state)
     except Exception as e:
-        send_telegram(f"⚠️ Chart error: <code>{e}</code>")
+        send_telegram(f"⚠️ Chart error: <code>{html.escape(str(e))}</code>", state=state)
 
+def _run_on_demand_news(config: dict, state: dict) -> str:
+    sym = config.get("symbols", ["SOL-USDT"])[0]
+    ctx = state.get("last_context", {})
+    tk = bingx_api.fetch_live_ticker(sym)
+    candle = {
+        "open": ctx.get("open", ctx.get("price", 0)),
+        "high": ctx.get("high", ctx.get("price", 0)),
+        "low": ctx.get("low", ctx.get("price", 0)),
+        "close": tk.get("price") or ctx.get("price", 0),
+        "range_atr": ctx.get("range_atr", 1.0),
+        "vol_mult": ctx.get("vol_mult", 1.0),
+    }
+    res = ai_analyst.analyze_market_with_gemini(sym, candle, tk.get("funding_rate"), config, is_shock=False)
+    hl_txt = "\n".join(f"• {html.escape(str(h))}" for h in res.get("headlines", [])[:4]) or "• None fetched"
+    summary = html.escape(str(res.get("summary", "")))
+    return (
+        f"🧠 <b>AI Market & News Brief ({sym})</b>\n"
+        f"• Regime: <b>{res.get('classification')}</b> | Bias: <code>{res.get('trigger')}</code> ({res.get('confidence', 0)}%)\n"
+        f"• Summary: {summary}\n\n"
+        f"<b>Latest Headlines:</b>\n{hl_txt}"
+    )
 
 def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         return False, False
 
+    state_changed = prune_expired_ai_signals(state)
+    config_changed = False
+
     last_id = state.get("last_update_id", 0)
     try:
-        r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates", params={"offset": last_id + 1, "timeout": 5}, timeout=10)
+        r = requests.get(f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/getUpdates", params={"offset": last_id + 1, "timeout": 5}, timeout=10)
         r.raise_for_status()
         updates = r.json().get("result", [])
     except Exception:
-        return False, False
-
-    config_changed = state_changed = False
+        return False, state_changed
 
     for upd in updates:
         upd_id = upd.get("update_id", 0)
@@ -374,11 +582,12 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
             if str(cb.get("message", {}).get("chat", {}).get("id", "")) != TELEGRAM_CHAT_ID:
                 continue
             cb_id, msg_id, data = cb["id"], cb["message"]["message_id"], cb.get("data", "")
+            _track_msg_id(state, msg_id)
 
             if data == "view:status":
                 txt, mk = _status_view(config, state)
                 edit_telegram(msg_id, txt, mk)
-                answer_callback(cb_id, "Refreshed")
+                answer_callback(cb_id, "Refreshed live price")
             elif data == "view:perf":
                 txt, mk = _perf_view(config)
                 edit_telegram(msg_id, txt, mk)
@@ -387,38 +596,73 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 txt, mk = _strategies_view(config)
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id)
+            elif data == "view:autopsy":
+                edit_telegram(msg_id, tracker.compute_autopsy_report(), {"inline_keyboard": [[{"text": "🕒 Hours", "callback_data": "view:hours"}, {"text": "🤖 Status", "callback_data": "view:status"}]]})
+                answer_callback(cb_id)
+            elif data == "view:hours":
+                edit_telegram(msg_id, tracker.compute_session_heatmap(), {"inline_keyboard": [[{"text": "🔬 Autopsy", "callback_data": "view:autopsy"}, {"text": "🤖 Status", "callback_data": "view:status"}]]})
+                answer_callback(cb_id)
             elif data.startswith("cfg:"):
                 txt, mk = _config_view(config, data.split(":", 1)[1])
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id)
             elif data == "act:chart":
                 answer_callback(cb_id, "Rendering chart...")
-                _send_live_chart(config)
+                _send_live_chart(config, state)
+                state_changed = True
+            elif data == "act:clear":
+                answer_callback(cb_id, "Clearing chat...")
+                clear_chat_messages(state)
+                txt, mk = _status_view(config, state)
+                send_telegram(txt, mk, state=state)
+                state_changed = True
             elif data in ("act:pause", "act:resume"):
                 state["paused"] = data == "act:pause"
                 state_changed = True
                 txt, mk = _status_view(config, state)
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id, "Paused" if state["paused"] else "Resumed")
+            elif data.startswith("ai_take:") or data.startswith("ai_skip:"):
+                action, pid = data.split(":", 1)
+                pending = state.setdefault("pending_ai_signals", {})
+                item = pending.pop(pid, None)
+                state_changed = True
+                orig_txt = html.escape(cb.get("message", {}).get("text", ""))
+                if not item:
+                    answer_callback(cb_id, "Expired or already handled.")
+                elif time.time() - float(item.get("ts", 0)) > 1800:
+                    tracker.log_shadow_signal(item["sig"], item["symbol"], item["bar_ts"])
+                    edit_telegram(msg_id, orig_txt + "\n\n⏱ <b>Expired (>30m) — Shadow Tracked</b>", reply_markup={"inline_keyboard": []})
+                    answer_callback(cb_id, "Expired (>30m old)")
+                elif action == "ai_take":
+                    tracker.log_signal(item["sig"], item["symbol"], item["bar_ts"])
+                    state["alerts_today"] = state.get("alerts_today", 0) + 1
+                    edit_telegram(msg_id, orig_txt + "\n\n✅ <b>Paper-Trade Taken</b>", reply_markup=signal_keyboard(item["sig"]))
+                    answer_callback(cb_id, "Paper-trade logged!")
+                else:
+                    tracker.log_shadow_signal(item["sig"], item["symbol"], item["bar_ts"])
+                    edit_telegram(msg_id, orig_txt + "\n\n❌ <b>Skipped (Shadow Tracked)</b>", reply_markup={"inline_keyboard": []})
+                    answer_callback(cb_id, "Skipped (tracked in shadow CSV)")
             elif data.startswith("tog:"):
                 trig = data.split(":", 1)[1]
                 if trig in ALL_TRIGGERS:
                     old_cfg = copy.deepcopy(config)
-                    enabled = config.setdefault("strategy", {}).setdefault("enabled_triggers", ["PB", "BO", "ST", "MC", "RB"])
+                    enabled = config.setdefault("strategy", {}).setdefault("enabled_triggers", ["PB", "BO", "ST", "MC", "RB", "SW"])
                     if trig in enabled:
                         enabled.remove(trig)
                     else:
                         enabled.append(trig)
                     config_changed = True
-                    answer_callback(cb_id, f"Toggled {trig}, backtesting...")
+                    answer_callback(cb_id, f"Toggled {trig}, running 30d backtest...")
                     diff = _run_config_diff(old_cfg, config)
                     txt, mk = _config_view(config, "triggers", diff)
                     edit_telegram(msg_id, txt, mk)
             elif data.startswith("qset:"):
                 _, key, val = data.split(":", 2)
                 if key in SETTINGS_SCHEMA:
+                    sec, cfg_k = SETTINGS_SCHEMA[key][0], SETTINGS_SCHEMA[key][1]
                     old_cfg = copy.deepcopy(config)
-                    config[SETTINGS_SCHEMA[key][0]][key] = val
+                    config.setdefault(sec, {})[cfg_k] = val
                     config_changed = True
                     answer_callback(cb_id, f"{key} = {val}")
                     diff = _run_config_diff(old_cfg, config)
@@ -429,6 +673,9 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
         msg = upd.get("message") or {}
         if str(msg.get("chat", {}).get("id", "")) != TELEGRAM_CHAT_ID:
             continue
+        _track_msg_id(state, msg.get("message_id"))
+        state_changed = True
+
         text = (msg.get("text") or "").strip()
         if not text.startswith("/"):
             continue
@@ -438,46 +685,89 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
 
         if cmd == "/status":
             txt, mk = _status_view(config, state)
-            send_telegram(txt, mk)
+            send_telegram(txt, mk, state=state)
         elif cmd == "/config":
             txt, mk = _config_view(config, "triggers")
-            send_telegram(txt, mk)
+            send_telegram(txt, mk, state=state)
         elif cmd == "/chart":
-            _send_live_chart(config)
+            _send_live_chart(config, state)
         elif cmd == "/perf":
             txt, mk = _perf_view(config)
-            send_telegram(txt, mk)
+            send_telegram(txt, mk, state=state)
         elif cmd == "/strategies":
             txt, mk = _strategies_view(config)
-            send_telegram(txt, mk)
+            send_telegram(txt, mk, state=state)
+        elif cmd == "/autopsy":
+            send_telegram(tracker.compute_autopsy_report(), state=state)
+        elif cmd == "/hours":
+            send_telegram(tracker.compute_session_heatmap(), state=state)
+        elif cmd == "/last":
+            send_telegram(_last_diagnostics_view(state), state=state)
+        elif cmd == "/news":
+            send_telegram(_run_on_demand_news(config, state), state=state)
         elif cmd == "/blocked":
-            send_telegram(_blocked_view(config))
+            send_telegram(_blocked_view(config), state=state)
+        elif cmd == "/close_paper":
+            sym = config.get("symbols", ["SOL-USDT"])[0]
+            tk = bingx_api.fetch_live_ticker(sym)
+            px = tk.get("price") or state.get("last_context", {}).get("price", 0.0)
+            n, pnl = tracker.force_close_all_open(sym, float(px), config.get("risk", {}))
+            if n:
+                state["equity"] = round(state.get("equity", 50.0) + pnl, 2)
+                state["proximity_alerted"] = []
+            send_telegram(f"🧹 Closed <b>{n}</b> open paper trade(s) for {sym} @ <code>{px:.3f}</code> (Net: <b>${pnl:+.2f}</b> | Eq: <b>${state['equity']:.2f}</b>).", state=state)
+        elif cmd == "/clear":
+            clear_chat_messages(state)
+            txt, mk = _status_view(config, state)
+            send_telegram(txt, mk, state=state)
+        elif cmd == "/macro":
+            events = config.setdefault("shock_and_ai", {}).setdefault("macro_events_utc", [])
+            if len(parts) >= 4 and parts[1].lower() == "add":
+                ev = f"{parts[2]} {parts[3]}"
+                events.append(ev)
+                config_changed = True
+                send_telegram(f"🛡️ Added manual Macro Shield: <code>{ev} UTC</code>", state=state)
+            elif len(parts) >= 2 and parts[1].lower() == "clear":
+                events.clear()
+                config_changed = True
+                send_telegram("🛡️ Cleared manual Macro Shield events.", state=state)
+            elif len(parts) >= 2 and parts[1].lower() == "refresh":
+                auto_ev = ai_analyst.fetch_auto_macro_events(force=True)
+                send_telegram(f"🔄 Synced <b>{len(auto_ev)}</b> High-Impact USD macro events for this week.", state=state)
+            else:
+                macro = ai_analyst.check_macro_defense(config)
+                up_lines = [f"• <code>{html.escape(str(e['label']))}</code>" for e in macro.get("upcoming", [])] or ["• None upcoming this week"]
+                send_telegram(
+                    "🛡️ <b>Upcoming Macro Defense Events (Auto + Manual):</b>\n"
+                    + "\n".join(up_lines)
+                    + "\n<i>Commands: /macro add YYYY-MM-DD HH:MM | /macro refresh | /macro clear</i>",
+                    state=state,
+                )
         elif cmd == "/help":
-            lines = ["📖 <b>Configurable /set Keys:</b>"] + [f"• <code>{k}</code> — {d}" for k, (_, _, _, d) in SETTINGS_SCHEMA.items()]
-            send_telegram("\n".join(lines))
+            lines = ["📖 <b>Configurable /set Keys:</b>"] + [f"• <code>{k}</code> — {d}" for k, (_, _, _, _, d, _) in SETTINGS_SCHEMA.items()]
+            send_telegram("\n".join(lines), state=state)
         elif cmd in ("/pause", "/resume"):
             state["paused"] = cmd == "/pause"
-            state_changed = True
             txt, mk = _status_view(config, state)
-            send_telegram(txt, mk)
+            send_telegram(txt, mk, state=state)
         elif cmd == "/set" and len(parts) >= 3:
             key, raw_val = parts[1].lower(), " ".join(parts[2:])
             if key not in SETTINGS_SCHEMA:
-                send_telegram(f"❌ Unknown key <code>{key}</code>. Send /help to see all keys.")
+                send_telegram(f"❌ Unknown key <code>{key}</code>. Send /help to see all keys.", state=state)
                 continue
-            sec, cast, valid_fn, desc = SETTINGS_SCHEMA[key]
+            sec, cfg_k, cast, valid_fn, desc, run_bt = SETTINGS_SCHEMA[key]
             try:
                 val = cast(raw_val)
             except ValueError:
-                send_telegram(f"❌ Invalid value for <code>{key}</code> ({desc}).")
+                send_telegram(f"❌ Invalid value for <code>{key}</code> ({desc}).", state=state)
                 continue
             if not valid_fn(val):
-                send_telegram(f"🛡️ Out of range for <code>{key}</code> ({desc}).")
+                send_telegram(f"🛡️ Out of range for <code>{key}</code> ({desc}).", state=state)
                 continue
             old_cfg = copy.deepcopy(config)
-            config[sec][key] = val
+            config.setdefault(sec, {})[cfg_k] = val
             config_changed = True
-            diff = _run_config_diff(old_cfg, config)
-            send_telegram(f"✅ Updated <code>{key}</code> → <b>{val}</b>{diff}")
+            diff = _run_config_diff(old_cfg, config) if run_bt else ""
+            send_telegram(f"✅ Updated <code>{key}</code> → <b>{val}</b>{diff}", state=state)
 
     return config_changed, state_changed
