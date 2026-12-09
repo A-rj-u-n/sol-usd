@@ -1,11 +1,16 @@
 import csv
 import os
+import time
 from datetime import datetime, timezone
 import pandas as pd
+
+import bingx_api
+import execution
 import indicators
 
-TRADES_FILE = "trades.csv"
-SHADOW_FILE = "shadow_signals.csv"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+TRADES_FILE = os.path.join(BASE_DIR, "trades.csv")
+SHADOW_FILE = os.path.join(BASE_DIR, "shadow_signals.csv")
 
 COLUMNS = [
     "signal_id", "timestamp_utc", "symbol", "side", "trigger", "score",
@@ -14,6 +19,7 @@ COLUMNS = [
     "exit_price", "exit_time_utc", "pnl_usd", "r_multiple",
     "bars_held", "mfe_r", "mae_r", "post_bars_tracked", "post_tp_max_r",
     "wick_out_to_tp", "sl_overshoot_atr", "autopsy_tag", "atr_at_entry",
+    "exec_mode", "order_id",
 ]
 
 
@@ -68,7 +74,13 @@ def get_open_trade(symbol: str) -> dict | None:
     return opens[-1] if opens else None
 
 
-def _build_signal_row(sig: dict, symbol: str, bar_ts_ms: int) -> dict:
+def _build_signal_row(
+    sig: dict,
+    symbol: str,
+    bar_ts_ms: int,
+    exec_mode: str = "paper",
+    order_id: str = "",
+) -> dict:
     dt = datetime.fromtimestamp(bar_ts_ms / 1000, tz=timezone.utc)
     signal_id = f"{symbol}_{bar_ts_ms}_{sig.get('triggers', 'SIG').replace(' ', '_')}"
     return {
@@ -97,12 +109,20 @@ def _build_signal_row(sig: dict, symbol: str, bar_ts_ms: int) -> dict:
         "post_bars_tracked": "0", "post_tp_max_r": "0.00",
         "wick_out_to_tp": "False", "sl_overshoot_atr": "0.00",
         "autopsy_tag": "", "atr_at_entry": f"{sig.get('atr', 0.5):.4f}",
+        "exec_mode": exec_mode,
+        "order_id": str(order_id or ""),
     }
 
 
-def log_signal(sig: dict, symbol: str, bar_ts_ms: int) -> str:
+def log_signal(
+    sig: dict,
+    symbol: str,
+    bar_ts_ms: int,
+    exec_mode: str = "paper",
+    order_id: str = "",
+) -> str:
     _ensure_file(TRADES_FILE)
-    row = _build_signal_row(sig, symbol, bar_ts_ms)
+    row = _build_signal_row(sig, symbol, bar_ts_ms, exec_mode=exec_mode, order_id=order_id)
     rows = _read_rows(TRADES_FILE)
     if any(r.get("signal_id") == row["signal_id"] for r in rows):
         return row["signal_id"]
@@ -113,13 +133,92 @@ def log_signal(sig: dict, symbol: str, bar_ts_ms: int) -> str:
 
 def log_shadow_signal(sig: dict, symbol: str, bar_ts_ms: int) -> str:
     _ensure_file(SHADOW_FILE)
-    row = _build_signal_row(sig, symbol, bar_ts_ms)
+    row = _build_signal_row(sig, symbol, bar_ts_ms, exec_mode="shadow", order_id="")
     rows = _read_rows(SHADOW_FILE)
     if any(r.get("signal_id") == row["signal_id"] for r in rows):
         return row["signal_id"]
     rows.append(row)
     _write_rows(rows, SHADOW_FILE)
     return row["signal_id"]
+
+
+def open_trade_with_execution(sig: dict, symbol: str, bar_ts_ms: int, config: dict) -> dict:
+    """
+    Executes on BingX (VST or Live) when execution.enabled is True, fetches the actual fill,
+    and logs to trades.csv with exec_mode + order_id. Falls back to paper when disabled.
+    """
+    exec_cfg = config.get("execution", {})
+    if not exec_cfg.get("enabled", False):
+        sig_id = log_signal(sig, symbol, bar_ts_ms, exec_mode="paper", order_id="")
+        return {"ok": True, "mode": "paper", "order_id": "", "signal_id": sig_id, "sig": sig, "msg": "Paper logged"}
+
+    mode = exec_cfg.get("mode", "vst").lower()
+    test_only = bool(exec_cfg.get("test_only", False))
+
+    # Prevent same-side Hedge Mode merging while an exchange trade on that side is already open
+    open_ex = [
+        t for t in get_open_trades(symbol)
+        if t.get("exec_mode") in ("vst", "live") and t.get("side", "").upper() == sig["side"].upper()
+    ]
+    if open_ex:
+        return {
+            "ok": False,
+            "mode": mode,
+            "code": -10,
+            "msg": f"Same-side {sig['side']} already open on BingX ({open_ex[0]['signal_id']})",
+        }
+
+    res = execution.place_bracket_order(symbol, sig, config, test_only=test_only)
+    if not res.get("ok"):
+        return {
+            "ok": False,
+            "mode": mode,
+            "code": res.get("code"),
+            "msg": res.get("msg", "BingX order rejected"),
+        }
+
+    raw_data = res.get("data") or {}
+    order_data = raw_data.get("order", raw_data) if isinstance(raw_data, dict) else {}
+    order_id = str(order_data.get("orderId") or order_data.get("orderID") or "")
+    sub = res.get("submitted", {})
+
+    filled_qty = float(sub.get("qty") or sig["qty"])
+    fill_px = float(order_data.get("avgPrice") or 0)
+
+    if not test_only and order_id and fill_px <= 0:
+        time.sleep(0.4)
+        q_res = execution.get_order(symbol, order_id, exec_cfg)
+        if q_res.get("ok"):
+            q_raw = q_res.get("data") or {}
+            od = q_raw.get("order", q_raw) if isinstance(q_raw, dict) else {}
+            if float(od.get("avgPrice") or 0) > 0:
+                fill_px = float(od["avgPrice"])
+            if float(od.get("executedQty") or 0) > 0:
+                filled_qty = float(od["executedQty"])
+
+    actual_sig = dict(sig)
+    actual_sig["qty"] = filled_qty
+    if fill_px > 0:
+        actual_sig["entry"] = fill_px
+    if sub.get("sl"):
+        actual_sig["sl"] = float(sub["sl"])
+    if sub.get("tp"):
+        actual_sig["tp2"] = float(sub["tp"])
+        if actual_sig.get("exit_mode") == "Fixed R:R":
+            actual_sig["tp1"] = float(sub["tp"])
+    actual_sig["risk_usd"] = round(filled_qty * abs(actual_sig["entry"] - actual_sig["sl"]), 2)
+
+    # Dry-run /order/test does not open a real exchange position, so grade it as paper
+    logged_mode = "paper" if test_only else mode
+    sig_id = log_signal(actual_sig, symbol, bar_ts_ms, exec_mode=logged_mode, order_id=order_id)
+    return {
+        "ok": True,
+        "mode": f"{mode}_test" if test_only else mode,
+        "order_id": order_id,
+        "signal_id": sig_id,
+        "sig": actual_sig,
+        "msg": "Executed",
+    }
 
 
 def _classify_autopsy(row: dict) -> str:
@@ -138,6 +237,132 @@ def _classify_autopsy(row: dict) -> str:
     if "BE" in st:
         return "BREAKEVEN_EXIT"
     return "TIME_OR_MANUAL"
+
+
+def reconcile_exchange_trades(symbol: str, config: dict) -> list[dict]:
+    """
+    Syncs OPEN vst/live rows in trades.csv with BingX positions.
+    When an exchange position closes (SL, TP, or manual app close), pulls exact fill & PnL
+    from positionHistory / allOrders, cancels leftover orders, and closes the CSV row.
+    """
+    exec_cfg = config.get("execution", {})
+    risk_cfg = config.get("risk", {})
+    rows = _read_rows(TRADES_FILE)
+    ex_open = [
+        r for r in rows
+        if r.get("symbol") == symbol and r.get("status") == "OPEN" and r.get("exec_mode") in ("vst", "live")
+    ]
+    if not ex_open:
+        return []
+
+    pos_res = execution.get_open_positions(symbol, exec_cfg)
+    if not pos_res.get("ok"):
+        return []
+
+    active_sides: dict[str, dict] = {}
+    for p in (pos_res.get("data") or []):
+        if isinstance(p, dict) and p.get("symbol") == symbol:
+            amt = abs(float(p.get("positionAmt") or 0))
+            if amt > 0:
+                active_sides[str(p.get("positionSide", "")).upper()] = p
+
+    need_close = [r for r in ex_open if r.get("side", "").upper() not in active_sides]
+    if not need_close:
+        return []
+
+    hist_res = execution.get_position_history(symbol, limit=15, exec_cfg=exec_cfg)
+    hist_list = hist_res.get("data") if (hist_res.get("ok") and isinstance(hist_res.get("data"), list)) else []
+
+    ord_res = execution.get_all_orders(symbol, limit=25, exec_cfg=exec_cfg)
+    ord_raw = ord_res.get("data") if ord_res.get("ok") else {}
+    ord_list = ord_raw.get("orders", []) if isinstance(ord_raw, dict) else (ord_raw if isinstance(ord_raw, list) else [])
+
+    fee_pct = risk_cfg.get("fee_pct_side", 0.05) / 100.0
+    fee_usd = risk_cfg.get("fee_usd_side", 0.0)
+    closed_now: list[dict] = []
+    modified = False
+    now_ms = int(time.time() * 1000)
+
+    for row in need_close:
+        entry_ts_ms = _parse_ts_ms(row["timestamp_utc"])
+        if (now_ms - entry_ts_ms) < 5000:
+            continue
+
+        side_u = row["side"].upper()
+        close_order_side = "SELL" if side_u == "LONG" else "BUY"
+        entry = float(row["entry"])
+        qty = float(row["qty"])
+        risk_usd = float(row.get("risk_usd") or 0.0)
+        is_long = side_u == "LONG"
+
+        # Clean up any leftover SL/TP orders on this Hedge Mode side
+        execution.cancel_side_orders(symbol, side_u, exec_cfg)
+
+        # 1. Classify exit reason from filled closing order in allOrders
+        exit_status = "MANUAL_EXCHANGE"
+        order_exit_px = 0.0
+        exit_ts_ms = now_ms
+        for o in sorted(ord_list, key=lambda x: int(x.get("updateTime") or x.get("time") or 0), reverse=True):
+            if not isinstance(o, dict):
+                continue
+            if (
+                str(o.get("positionSide", "")).upper() == side_u
+                and str(o.get("side", "")).upper() == close_order_side
+                and str(o.get("status", "")).upper() == "FILLED"
+                and int(o.get("updateTime") or o.get("time") or 0) >= (entry_ts_ms - 5000)
+            ):
+                otype = str(o.get("type", "")).upper()
+                if "STOP" in otype and "TAKE_PROFIT" not in otype:
+                    exit_status = "SL_HIT"
+                elif "TAKE_PROFIT" in otype:
+                    exit_status = "TP_HIT"
+                order_exit_px = float(o.get("avgPrice") or o.get("price") or 0)
+                exit_ts_ms = int(o.get("updateTime") or o.get("time") or now_ms)
+                break
+
+        # 2. Pull exact close price & net realized PnL from positionHistory
+        hist_exit_px = 0.0
+        hist_pnl = None
+        for h in hist_list:
+            if not isinstance(h, dict):
+                continue
+            h_close_ms = int(h.get("closeTime") or h.get("updateTime") or 0)
+            if str(h.get("positionSide", "")).upper() == side_u and h_close_ms >= (entry_ts_ms - 5000):
+                hist_exit_px = float(h.get("avgClosePrice") or h.get("closePrice") or 0)
+                raw_pnl = h.get("realisedProfit") if h.get("realisedProfit") is not None else h.get("positionProfit")
+                if raw_pnl is not None:
+                    hist_pnl = float(raw_pnl)
+                if h_close_ms > 0:
+                    exit_ts_ms = h_close_ms
+                break
+
+        exit_price = hist_exit_px or order_exit_px
+        if exit_price <= 0:
+            tk_px = bingx_api.fetch_live_ticker(symbol).get("price")
+            exit_price = float(tk_px) if tk_px else (float(row["sl"]) if exit_status == "SL_HIT" else float(row["tp2"]))
+
+        if hist_pnl is not None:
+            net_pnl = hist_pnl
+        else:
+            sgn = 1 if is_long else -1
+            gross = sgn * (exit_price - entry) * qty
+            fees = 2 * (qty * entry * fee_pct + fee_usd)
+            net_pnl = gross - fees
+
+        r_mult = net_pnl / risk_usd if risk_usd > 0 else 0.0
+
+        row["status"] = exit_status
+        row["exit_price"] = f"{exit_price:.4f}"
+        row["exit_time_utc"] = datetime.fromtimestamp(exit_ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        row["pnl_usd"] = f"{net_pnl:.2f}"
+        row["r_multiple"] = f"{r_mult:.2f}"
+        row["autopsy_tag"] = _classify_autopsy(row)
+        closed_now.append(dict(row))
+        modified = True
+
+    if modified:
+        _write_rows(rows, TRADES_FILE)
+    return closed_now
 
 
 def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) -> tuple[list[dict], list[dict]]:
@@ -172,6 +397,7 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
         is_long = side == "LONG"
         risk_usd = float(row.get("risk_usd") or 0.0)
         risk_dist = abs(entry - init_sl)
+        is_exchange = row.get("exec_mode") in ("vst", "live")
         if risk_dist <= 0:
             continue
 
@@ -200,6 +426,18 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
                 row["mfe_r"], row["mae_r"] = f"{mfe_r:.2f}", f"{mae_r:.2f}"
                 row["last_graded_ts"] = str(bar_ts)
                 modified = True
+
+                # Exchange trades (vst/live) are closed by BingX reconciliation; only check time-stop here
+                if is_exchange:
+                    if max_bars > 0 and bars_held >= max_bars:
+                        events.append({
+                            "type": "TIME_STOP_REQ",
+                            "signal_id": row["signal_id"],
+                            "symbol": symbol,
+                            "side": side,
+                            "qty": qty,
+                        })
+                    continue
 
                 outcome, exit_price = None, None
                 if fixed_mode:
@@ -273,7 +511,7 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
                     closed_now.append(dict(row))
                     break
 
-        # 16-bar (4-hour) post-exit autopsy tracking
+        # 16-bar (4-hour) post-exit autopsy tracking (applies to both paper and exchange trades)
         if row.get("status") != "OPEN" and row.get("exit_time_utc"):
             tracked = int(row.get("post_bars_tracked") or 0)
             if tracked < 16:
@@ -284,7 +522,7 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
                     modified = True
                     continue
                 post_idx = df_15m.index[(df_15m["ts"] > exit_ts_ms) & (df_15m["ts"] <= window_end)]
-            
+
                 if len(post_idx) > tracked:
                     atr_e = max(float(row.get("atr_at_entry") or 0.5), 1e-6)
                     post_tp_max = float(row.get("post_tp_max_r") or 0.0)
@@ -321,7 +559,7 @@ def grade_open_trades(symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) -> tupl
 
 
 def force_close_all_open(symbol: str, live_price: float, risk_cfg: dict | None = None) -> tuple[int, float]:
-    """Closes all OPEN paper trades at live_price with fees deducted, returning (count, total_pnl)."""
+    """Closes all OPEN paper trades at live_price with fees deducted (never touches vst/live positions)."""
     risk_cfg = risk_cfg or {}
     fee_pct = risk_cfg.get("fee_pct_side", 0.05) / 100.0
     fee_usd = risk_cfg.get("fee_usd_side", 0.0)
@@ -331,7 +569,7 @@ def force_close_all_open(symbol: str, live_price: float, risk_cfg: dict | None =
     count, total_pnl = 0, 0.0
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     for row in rows:
-        if row.get("symbol") == symbol and row.get("status") == "OPEN":
+        if row.get("symbol") == symbol and row.get("status") == "OPEN" and row.get("exec_mode") in ("", "paper"):
             entry, qty = float(row["entry"]), float(row["qty"])
             risk_usd = float(row.get("risk_usd") or 0.0)
             sgn = 1 if row["side"] == "LONG" else -1
@@ -340,6 +578,36 @@ def force_close_all_open(symbol: str, live_price: float, risk_cfg: dict | None =
             net_pnl = gross - fees
             r_mult = net_pnl / risk_usd if risk_usd > 0 else 0.0
             row["status"] = "MANUAL_CLOSE"
+            row["exit_price"] = f"{live_price:.4f}"
+            row["exit_time_utc"] = now_str
+            row["pnl_usd"] = f"{net_pnl:.2f}"
+            row["r_multiple"] = f"{r_mult:.2f}"
+            row["autopsy_tag"] = "TIME_OR_MANUAL"
+            count += 1
+            total_pnl += net_pnl
+    if count:
+        _write_rows(rows, TRADES_FILE)
+    return count, round(total_pnl, 2)
+
+
+def mark_exchange_trades_panicked(symbol: str, live_price: float, risk_cfg: dict | None = None) -> tuple[int, float]:
+    """Marks OPEN vst/live trades as PANIC_CLOSE in trades.csv after panic_close_all() runs."""
+    risk_cfg = risk_cfg or {}
+    fee_pct = risk_cfg.get("fee_pct_side", 0.05) / 100.0
+    fee_usd = risk_cfg.get("fee_usd_side", 0.0)
+    rows = _read_rows(TRADES_FILE)
+    count, total_pnl = 0, 0.0
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for row in rows:
+        if row.get("symbol") == symbol and row.get("status") == "OPEN" and row.get("exec_mode") in ("vst", "live"):
+            entry, qty = float(row["entry"]), float(row["qty"])
+            risk_usd = float(row.get("risk_usd") or 0.0)
+            sgn = 1 if row["side"] == "LONG" else -1
+            gross = sgn * (live_price - entry) * qty
+            fees = 2 * (qty * entry * fee_pct + fee_usd)
+            net_pnl = gross - fees
+            r_mult = net_pnl / risk_usd if risk_usd > 0 else 0.0
+            row["status"] = "PANIC_CLOSE"
             row["exit_price"] = f"{live_price:.4f}"
             row["exit_time_utc"] = now_str
             row["pnl_usd"] = f"{net_pnl:.2f}"
@@ -434,7 +702,6 @@ def compute_autopsy_report() -> str:
             lines.append(f"• <b>{tr}</b> ({len(d['r'])}): {avg_r:+.2f}R | MFE {avg_mfe:.2f}R | {avg_b:.1f} bars")
 
     if shadows:
-        # Same-window Taken vs. Shadow comparison
         window_beats, window_matches = 0, []
         for tr in closed:
             t_start = _parse_ts_ms(tr.get("timestamp_utc", ""))
