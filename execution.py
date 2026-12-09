@@ -48,14 +48,15 @@ def _signed_request(
         return {"ok": False, "code": -1, "msg": "Missing BINGX_API_KEY / BINGX_SECRET_KEY in .env", "data": None}
 
     p = {k: v for k, v in (params or {}).items() if v is not None}
-    p["recvWindow"] = 10000
+    p["recvWindow"] = 5000
     p["timestamp"] = int(time.time() * 1000)
 
     sorted_items = sorted(p.items(), key=lambda x: x[0])
-    query_str = urlencode(sorted_items)
-    sig = hmac.new(secret.encode("utf-8"), query_str.encode("utf-8"), hashlib.sha256).hexdigest()
+    raw_query = "&".join(f"{k}={v}" for k, v in sorted_items)
+    encoded_query = urlencode(sorted_items)
+    sig = hmac.new(secret.encode("utf-8"), raw_query.encode("utf-8"), hashlib.sha256).hexdigest()
 
-    url = f"{_base_url(exec_cfg)}{path}?{query_str}&signature={sig}"
+    url = f"{_base_url(exec_cfg)}{path}?{encoded_query}&signature={sig}"
     headers = {"X-BX-APIKEY": api_key}
 
     try:
@@ -97,7 +98,7 @@ def _round_floor(val: float, prec: int) -> float:
 
 def get_balance(exec_cfg: dict | None = None) -> dict:
     """Returns USDT / VST perpetual swap balance."""
-    return _signed_request("GET", "/openApi/swap/v2/user/balance", {}, exec_cfg)
+    return _signed_request("GET", "/openApi/swap/v3/user/balance", {}, exec_cfg)
 
 
 def get_open_positions(symbol: str | None = None, exec_cfg: dict | None = None) -> dict:
@@ -184,7 +185,7 @@ def place_bracket_order(
 def panic_close_all(symbol: str = "SOL-USDT", exec_cfg: dict | None = None) -> dict:
     """Cancels all open orders and market-closes all open positions on symbol."""
     cancel_res = _signed_request("DELETE", "/openApi/swap/v2/trade/allOpenOrders", {"symbol": symbol}, exec_cfg)
-    close_res = _signed_request("POST", "/openApi/swap/v1/trade/closeAllPositions", {"symbol": symbol}, exec_cfg)
+    close_res = _signed_request("POST", "/openApi/swap/v2/trade/closeAllPositions", {"symbol": symbol}, exec_cfg)
     return {"cancel": cancel_res, "close": close_res}
 
 
