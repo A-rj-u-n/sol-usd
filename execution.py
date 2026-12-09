@@ -6,6 +6,8 @@ import os
 import time
 from urllib.parse import urlencode
 import requests
+import socket
+requests.packages.urllib3.util.connection.allowed_gai_family = lambda: socket.AF_INET
 
 import ai_analyst
 
