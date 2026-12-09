@@ -102,6 +102,13 @@
     "proximity_alert_pct": 0.2,
     "alert_fmt": "Text"
   },
+
+  "execution": {
+    "enabled": false,
+    "mode": "vst",
+    "test_only": false
+  },
+
   "api": {
     "bingx_base_url": "https://open-api.bingx.com",
     "max_retries": 4,

@@ -6,8 +6,6 @@ import os
 import time
 from urllib.parse import urlencode
 import requests
-import socket
-requests.packages.urllib3.util.connection.allowed_gai_family = lambda: socket.AF_INET
 
 import ai_analyst
 
@@ -73,7 +71,7 @@ def get_contract_precision(symbol: str = "SOL-USDT", exec_cfg: dict | None = Non
     if symbol in _PRECISION_CACHE:
         return _PRECISION_CACHE[symbol]
 
-    default = {"price_prec": 3, "qty_prec": 1, "min_qty": 0.1}
+    default = {"price_prec": 3, "qty_prec": 2, "min_qty": 0.04}
     try:
         r = requests.get(f"{_base_url(exec_cfg)}/openApi/swap/v2/quote/contracts", timeout=10)
         if r.ok and r.json().get("code") == 0:
@@ -81,8 +79,8 @@ def get_contract_precision(symbol: str = "SOL-USDT", exec_cfg: dict | None = Non
                 if c.get("symbol") == symbol:
                     info = {
                         "price_prec": int(c.get("pricePrecision", 3)),
-                        "qty_prec": int(c.get("quantityPrecision", 1)),
-                        "min_qty": float(c.get("tradeMinQuantity", 0.1)),
+                        "qty_prec": int(c.get("quantityPrecision", 2)),
+                        "min_qty": float(c.get("tradeMinQuantity", 0.04)),
                     }
                     _PRECISION_CACHE[symbol] = info
                     return info
@@ -97,14 +95,122 @@ def _round_floor(val: float, prec: int) -> float:
 
 
 def get_balance(exec_cfg: dict | None = None) -> dict:
-    """Returns USDT / VST perpetual swap balance."""
+    """Returns USDT / VST perpetual swap balance (v3 endpoint)."""
     return _signed_request("GET", "/openApi/swap/v3/user/balance", {}, exec_cfg)
+
+
+def get_balance_summary(exec_cfg: dict | None = None) -> dict:
+    """Normalizes BingX v2/v3 balance payloads into a single summary dict."""
+    res = get_balance(exec_cfg)
+    if not res.get("ok"):
+        return res
+    raw = res.get("data")
+    item = None
+    if isinstance(raw, list) and raw:
+        item = raw[0]
+    elif isinstance(raw, dict):
+        item = raw.get("balance", raw)
+    if not isinstance(item, dict):
+        return {"ok": False, "code": -4, "msg": "Unexpected balance payload", "data": raw}
+    return {
+        "ok": True,
+        "code": 0,
+        "msg": "",
+        "data": {
+            "asset": item.get("asset", "VST"),
+            "balance": float(item.get("balance", 0) or 0),
+            "equity": float(item.get("equity", 0) or 0),
+            "available": float(item.get("availableMargin", 0) or 0),
+            "used": float(item.get("usedMargin", 0) or 0),
+            "upnl": float(item.get("unrealizedProfit", 0) or 0),
+        },
+    }
 
 
 def get_open_positions(symbol: str | None = None, exec_cfg: dict | None = None) -> dict:
     """Returns currently open perpetual swap positions."""
     params = {"symbol": symbol} if symbol else {}
     return _signed_request("GET", "/openApi/swap/v2/user/positions", params, exec_cfg)
+
+
+def get_order(symbol: str, order_id: str | int, exec_cfg: dict | None = None) -> dict:
+    """Queries a single order by orderId to fetch exact avgPrice and executedQty."""
+    return _signed_request(
+        "GET",
+        "/openApi/swap/v2/trade/order",
+        {"symbol": symbol, "orderId": str(order_id)},
+        exec_cfg,
+    )
+
+
+def get_open_orders(symbol: str, exec_cfg: dict | None = None) -> dict:
+    """Returns currently open orders (including pending SL/TP) for a symbol."""
+    return _signed_request("GET", "/openApi/swap/v2/trade/openOrders", {"symbol": symbol}, exec_cfg)
+
+
+def get_all_orders(symbol: str, limit: int = 25, exec_cfg: dict | None = None) -> dict:
+    """Returns recent order history to classify SL vs TP vs manual closes."""
+    return _signed_request(
+        "GET",
+        "/openApi/swap/v2/trade/allOrders",
+        {"symbol": symbol, "limit": int(limit)},
+        exec_cfg,
+    )
+
+
+def get_position_history(symbol: str, limit: int = 15, exec_cfg: dict | None = None) -> dict:
+    """Returns recently closed Hedge Mode positions with realized PnL and close price."""
+    return _signed_request(
+        "GET",
+        "/openApi/swap/v2/trade/positionHistory",
+        {"symbol": symbol, "limit": int(limit)},
+        exec_cfg,
+    )
+
+
+def cancel_side_orders(symbol: str, pos_side: str, exec_cfg: dict | None = None) -> list[dict]:
+    """Cancels leftover open orders (e.g., orphan SL/TP) for one Hedge Mode side only."""
+    side_u = pos_side.upper()
+    open_res = get_open_orders(symbol, exec_cfg)
+    if not open_res.get("ok"):
+        return [open_res]
+    raw = open_res.get("data")
+    orders = raw.get("orders", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    results = []
+    for o in orders:
+        if isinstance(o, dict) and str(o.get("positionSide", "")).upper() == side_u and o.get("orderId"):
+            results.append(
+                _signed_request(
+                    "DELETE",
+                    "/openApi/swap/v2/trade/order",
+                    {"symbol": symbol, "orderId": str(o["orderId"])},
+                    exec_cfg,
+                )
+            )
+    return results
+
+
+def close_position_side(symbol: str, pos_side: str, qty: float, exec_cfg: dict | None = None) -> dict:
+    """Closes a single Hedge Mode side (LONG or SHORT) at market and clears its open orders."""
+    side_u = pos_side.upper()
+    close_side = "SELL" if side_u == "LONG" else "BUY"
+    prec = get_contract_precision(symbol, exec_cfg)
+    q = _round_floor(float(qty), prec["qty_prec"])
+    if q < prec["min_qty"]:
+        return {"ok": False, "code": -3, "msg": f"Close qty {q} below min {prec['min_qty']}", "data": None}
+    cancel_side_orders(symbol, side_u, exec_cfg)
+    return _signed_request(
+        "POST",
+        "/openApi/swap/v2/trade/order",
+        {
+            "symbol": symbol,
+            "side": close_side,
+            "positionSide": side_u,
+            "type": "MARKET",
+            "quantity": q,
+        },
+        exec_cfg,
+    )
 
 
 def ensure_margin_and_leverage(symbol: str, leverage: int, side: str, exec_cfg: dict | None = None) -> dict:
@@ -115,7 +221,6 @@ def ensure_margin_and_leverage(symbol: str, leverage: int, side: str, exec_cfg: 
         {"symbol": symbol, "marginType": "ISOLATED"},
         exec_cfg,
     )
-    # Code 80001 / "No need to change margin type" is harmless if already ISOLATED
     l_res = _signed_request(
         "POST",
         "/openApi/swap/v2/trade/leverage",
@@ -178,7 +283,14 @@ def place_bracket_order(
 
     endpoint = "/openApi/swap/v2/trade/order/test" if test_only else "/openApi/swap/v2/trade/order"
     res = _signed_request("POST", endpoint, params, exec_cfg)
-    res["submitted"] = {"symbol": symbol, "side": order_side, "positionSide": pos_side, "qty": qty, "sl": sl_px, "tp": tp_px}
+    res["submitted"] = {
+        "symbol": symbol,
+        "side": order_side,
+        "positionSide": pos_side,
+        "qty": qty,
+        "sl": sl_px,
+        "tp": tp_px,
+    }
     return res
 
 
@@ -196,13 +308,12 @@ if __name__ == "__main__":
     prec = get_contract_precision("SOL-USDT", cfg["execution"])
     print("1. Contract Precision:", prec)
 
-    bal = get_balance(cfg["execution"])
+    bal = get_balance_summary(cfg["execution"])
     print("2. VST Balance:", bal)
 
     pos = get_open_positions("SOL-USDT", cfg["execution"])
     print("3. Open Positions:", pos)
 
-    # Dry-run order validation against /order/test (no VST funds touched)
     sample_sig = {
         "side": "LONG",
         "qty": 1.0,

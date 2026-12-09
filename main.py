@@ -12,12 +12,14 @@ ai_analyst.load_dotenv()  # Ensure .env is populated before telegram_bot reads e
 
 import bingx_api
 import charting
+import execution
 import indicators
 import telegram_bot
 import tracker
 
-CONFIG_FILE = "config.json"
-STATE_FILE = "bot_state.json"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
 
 
 def load_json(path: str, default: dict) -> dict:
@@ -86,6 +88,55 @@ def in_session(session_str: str) -> bool:
         return int(start_s) <= now_hhmm <= int(end_s)
     except Exception:
         return True
+
+
+def _handle_closed_trades(
+    closed: list[dict],
+    config: dict,
+    state: dict,
+    exit_bar_ts: int,
+    df_15m=None,
+) -> None:
+    if not closed:
+        return
+    notif_cfg = config.get("notifications", {})
+    for tr in closed:
+        pnl = float(tr["pnl_usd"])
+        state["equity"] = round(state.get("equity", 50.0) + pnl, 2)
+        state["last_exit_ts"] = exit_bar_ts
+        state["last_exit_side"] = tr["side"]
+        state["last_was_loss"] = pnl < 0
+        if pnl < 0:
+            state["losses_today"] = state.get("losses_today", 0) + 1
+            state["consecutive_losses"] = state.get("consecutive_losses", 0) + 1
+        elif pnl > 0:
+            state["consecutive_losses"] = 0
+        save_json(STATE_FILE, state)
+
+        mode_tag = f" [{tr['exec_mode'].upper()}]" if tr.get("exec_mode") in ("vst", "live") else ""
+        print(f"[CLOSED] {tr['signal_id']}{mode_tag}: {tr['status']} (${pnl:.2f} / {tr['r_multiple']}R)")
+
+        if notif_cfg.get("notify_on_close", True):
+            icon = "✅" if pnl > 0 else ("🛑" if pnl < 0 else "⏱")
+            telegram_bot.send_telegram(
+                f"{icon} <b>TRADE CLOSED{mode_tag} — {tr['symbol']}</b>\n"
+                f"Side: <b>{tr['side']}</b> (<code>{tr['trigger']}</code>) • <b>{tr['status']}</b>\n"
+                f"Entry: <code>{tr['entry']}</code> → Exit: <code>{tr['exit_price']}</code> ({tr.get('bars_held', '?')} bars)\n"
+                f"Net: <b>${pnl:+.2f}</b> (<b>{tr['r_multiple']}R</b>) | MFE: {tr.get('mfe_r', '0')}R / MAE: {tr.get('mae_r', '0')}R\n"
+                f"Tag: <code>{tr.get('autopsy_tag', 'PENDING')}</code> <i>(4h post-exit tracking active)</i>",
+                state=state,
+            )
+            try:
+                if df_15m is None:
+                    df_15m = bingx_api.fetch_klines(tr["symbol"], "15m", 250, config.get("api", {}))
+                png = charting.render_chart_png(df_15m, tr["symbol"], config, closed_trade=tr)
+                telegram_bot.send_photo(
+                    png,
+                    caption=f"📸 <b>Post-Mortem Exit Chart — {tr['side']} {tr['trigger']}</b>",
+                    state=state,
+                )
+            except Exception as e:
+                print(f"[EXIT CHART ERR] {e}")
 
 
 def check_live_proximity(config: dict, state: dict) -> bool:
@@ -182,7 +233,13 @@ def _build_ai_event_signal(symbol: str, trig: str, ctx: dict, risk_cfg: dict, eq
     }
 
 
-def _can_stack_trade(sig: dict, open_trades: list[dict], live_px: float, risk_cfg: dict) -> tuple[bool, str]:
+def _can_stack_trade(
+    sig: dict,
+    open_trades: list[dict],
+    live_px: float,
+    risk_cfg: dict,
+    exec_enabled: bool = False,
+) -> tuple[bool, str]:
     max_open = int(risk_cfg.get("max_open_trades", 2))
     if not open_trades:
         return True, "OK"
@@ -194,6 +251,9 @@ def _can_stack_trade(sig: dict, open_trades: list[dict], live_px: float, risk_cf
     opp_side = [t for t in open_trades if t["side"] != sig["side"]]
 
     if same_side:
+        # Hedge Mode allows 1 LONG + 1 SHORT concurrently, never 2 on the same side
+        if exec_enabled:
+            return False, f"Hedge Mode: {sig['side']} already open on BingX"
         if not risk_cfg.get("allow_pyramid", True):
             return False, "Same-side pyramiding disabled"
         t0 = same_side[0]
@@ -221,6 +281,7 @@ def run_once() -> None:
     strat_cfg = config.get("strategy", {})
     shock_cfg = config.get("shock_and_ai", {})
     notif_cfg = config.get("notifications", {})
+    exec_cfg = config.get("execution", {})
     api_cfg = config.get("api", {})
 
     state = load_state(risk_cfg.get("initial_capital", 50.0), notif_cfg.get("daily_heartbeat", True))
@@ -263,43 +324,25 @@ def run_once() -> None:
         df_15m = bingx_api.fetch_klines(symbol, tf_cfg["entry"], limits.get("15m", 1000), api_cfg)
         bar_ts = int(df_15m["ts"].iloc[-1])
 
-        # 1. Grade OPEN trades, shadow signals & 4h post-exit autopsy
+        # 1a. Reconcile BingX VST/live positions first so exchange SL/TP hits sync immediately
+        ex_closed = tracker.reconcile_exchange_trades(symbol, config)
+        _handle_closed_trades(ex_closed, config, state, bar_ts, df_15m=df_15m)
+
+        # 1b. Grade OPEN paper trades, MFE/MAE on exchange trades, shadow signals & 4h post-exit autopsy
         closed, events = tracker.grade_open_trades(symbol, df_15m, risk_cfg)
         for ev in events:
-            if notif_cfg.get("notify_on_close", True):
+            if ev["type"] == "TIME_STOP_REQ":
+                c_res = execution.close_position_side(ev["symbol"], ev["side"], ev["qty"], exec_cfg)
+                if c_res.get("ok"):
+                    ts_closed = tracker.reconcile_exchange_trades(ev["symbol"], config)
+                    _handle_closed_trades(ts_closed, config, state, bar_ts, df_15m=df_15m)
+            elif notif_cfg.get("notify_on_close", True):
                 if ev["type"] == "TP1":
                     telegram_bot.send_telegram(f"🎯 <b>TP1 HIT — {ev['symbol']}</b>\nMove SL to <code>{ev['sl']:.3f}</code> (breakeven)", state=state)
                 elif ev["type"] == "BE":
                     telegram_bot.send_telegram(f"🛡️ <b>BREAKEVEN — {ev['symbol']}</b>\nReached {ev['be_at_r']}R → move SL to <code>{ev['sl']:.3f}</code>", state=state)
 
-        for tr in closed:
-            pnl = float(tr["pnl_usd"])
-            state["equity"] = round(state.get("equity", 50.0) + pnl, 2)
-            state["last_exit_ts"] = bar_ts
-            state["last_exit_side"] = tr["side"]
-            state["last_was_loss"] = pnl < 0
-            if pnl < 0:
-                state["losses_today"] = state.get("losses_today", 0) + 1
-                state["consecutive_losses"] = state.get("consecutive_losses", 0) + 1
-            elif pnl > 0:
-                state["consecutive_losses"] = 0
-            save_json(STATE_FILE, state)
-            print(f"[{now_str}] Closed {tr['signal_id']}: {tr['status']} (${pnl:.2f} / {tr['r_multiple']}R)")
-            if notif_cfg.get("notify_on_close", True):
-                icon = "✅" if pnl > 0 else ("🛑" if pnl < 0 else "⏱")
-                telegram_bot.send_telegram(
-                    f"{icon} <b>TRADE CLOSED — {tr['symbol']}</b>\n"
-                    f"Side: <b>{tr['side']}</b> (<code>{tr['trigger']}</code>) • <b>{tr['status']}</b>\n"
-                    f"Entry: <code>{tr['entry']}</code> → Exit: <code>{tr['exit_price']}</code> ({tr.get('bars_held', '?')} bars)\n"
-                    f"Net: <b>${pnl:+.2f}</b> (<b>{tr['r_multiple']}R</b>) | MFE: {tr.get('mfe_r', '0')}R / MAE: {tr.get('mae_r', '0')}R\n"
-                    f"Tag: <code>{tr.get('autopsy_tag', 'PENDING')}</code> <i>(4h post-exit tracking active)</i>",
-                    state=state,
-                )
-                try:
-                    png = charting.render_chart_png(df_15m, symbol, config, closed_trade=tr)
-                    telegram_bot.send_photo(png, caption=f"📸 <b>Post-Mortem Exit Chart — {tr['side']} {tr['trigger']}</b>", state=state)
-                except Exception as e:
-                    print(f"[EXIT CHART ERR] {e}")
+        _handle_closed_trades(closed, config, state, bar_ts, df_15m=df_15m)
 
         # 2. Fetch HTF context & evaluate closed bar
         time.sleep(spacing)
@@ -340,9 +383,18 @@ def run_once() -> None:
             if ai_sig:
                 ai_fired_bar = True
                 if shock_cfg.get("ai_auto_paper", False):
-                    tracker.log_signal(ai_sig, symbol, bar_ts)
-                    state["alerts_today"] += 1
-                    telegram_bot.send_telegram(brief + "\n\n✅ <b>Auto Paper-Trade Logged!</b>", reply_markup=telegram_bot.signal_keyboard(ai_sig), state=state)
+                    ex_out = tracker.open_trade_with_execution(ai_sig, symbol, bar_ts, config)
+                    if ex_out.get("ok"):
+                        ai_sig = ex_out["sig"]
+                        state["alerts_today"] += 1
+                        ex_note = (
+                            f"\n\n✅ <b>Auto Executed ({ex_out['mode'].upper()})!</b> Order <code>{ex_out['order_id']}</code>"
+                            if ex_out["mode"] != "paper"
+                            else "\n\n✅ <b>Auto Paper-Trade Logged!</b>"
+                        )
+                        telegram_bot.send_telegram(brief + ex_note, reply_markup=telegram_bot.signal_keyboard(ai_sig), state=state)
+                    else:
+                        telegram_bot.send_telegram(brief + f"\n\n⚠️ <b>Execution Rejected:</b> <code>{html.escape(str(ex_out.get('msg')))}</code>", state=state)
                 else:
                     pid = uuid.uuid4().hex[:6]
                     state.setdefault("pending_ai_signals", {})[pid] = {
@@ -372,7 +424,6 @@ def run_once() -> None:
             print(f"[{now_str}] {symbol} | Macro Shield active — logged as shadow.")
             continue
 
-        # Respect AI verdict during shock pause (only allow regular SW when AI confirmed LIQUIDATION_SWEEP)
         if bar_ts < state.get("shock_pause_until_ts", 0):
             if not (first_trig == "SW" and state.get("shock_allow_sw", False)):
                 tracker.log_shadow_signal(sig, symbol, bar_ts)
@@ -398,7 +449,9 @@ def run_once() -> None:
             continue
 
         open_trades = tracker.get_open_trades(symbol)
-        can_open, stack_reason = _can_stack_trade(sig, open_trades, ctx["price"], risk_cfg)
+        can_open, stack_reason = _can_stack_trade(
+            sig, open_trades, ctx["price"], risk_cfg, exec_enabled=bool(exec_cfg.get("enabled", False))
+        )
         if not can_open:
             tracker.log_shadow_signal(sig, symbol, bar_ts)
             print(f"[{now_str}] {symbol} | {stack_reason} — logged as shadow.")
@@ -413,9 +466,21 @@ def run_once() -> None:
             print(f"[{now_str}] {symbol} | Cooldown active ({bars_since}/{cd_req} bars) — logged as shadow.")
             continue
 
-        # 5. Log, alert & chart (showing all open trades)
+        # 5. Execute on BingX (if enabled) + log, alert & chart
+        ex_out = tracker.open_trade_with_execution(sig, symbol, bar_ts, config)
+        if not ex_out.get("ok"):
+            err_txt = html.escape(str(ex_out.get("msg", "Unknown error")))
+            print(f"[{now_str}] {symbol} | BingX execution rejected: {err_txt}")
+            telegram_bot.send_telegram(
+                f"⚠️ <b>BINGX ORDER REJECTED — {symbol}</b>\n"
+                f"Setup: <b>{sig['side']}</b> <code>{sig['triggers']}</code>\n"
+                f"Reason: <code>{err_txt}</code>",
+                state=state,
+            )
+            continue
+
+        sig = ex_out["sig"]
         state["alerts_today"] += 1
-        tracker.log_signal(sig, symbol, bar_ts)
 
         msg = telegram_bot.format_signal_alert(
             symbol=symbol, sig=sig, leverage=risk_cfg.get("leverage", 10),
@@ -424,6 +489,10 @@ def run_once() -> None:
         )
         if stack_reason in ("PYRAMID_OK", "OPP_REV_OK"):
             msg = f"⚡ <b>STACKED ENTRY ({stack_reason})</b>\n" + msg
+        if ex_out["mode"] != "paper":
+            badge = "🧪 VST DEMO" if "vst" in ex_out["mode"] else "💸 LIVE USDT"
+            msg += f"\n🔗 <b>{badge} Filled</b> • Order <code>{ex_out['order_id']}</code>"
+
         print(msg)
         telegram_bot.send_telegram(msg, reply_markup=telegram_bot.signal_keyboard(sig), state=state)
         if notif_cfg.get("send_chart_on_sig", True):
@@ -435,7 +504,7 @@ if __name__ == "__main__":
     if "--once" in sys.argv:
         run_once()
     else:
-        print("Started SOL-MTF v5.3 Scanner...")
+        print("Started SOL-MTF v5.3 Scanner + Execution...")
         telegram_bot.register_commands()
         next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
         next_prox = time.time() + 30
@@ -453,6 +522,12 @@ if __name__ == "__main__":
                     save_json(STATE_FILE, state)
 
                 if time.time() >= next_prox:
+                    # Reconcile exchange SL/TP closes every 30s
+                    now_bar_ts = (math.floor(time.time() / 900)) * 900_000
+                    for sym in config.get("symbols", ["SOL-USDT"]):
+                        ex_closed = tracker.reconcile_exchange_trades(sym, config)
+                        _handle_closed_trades(ex_closed, config, state, now_bar_ts)
+
                     if not state.get("paused", False) and check_live_proximity(config, state):
                         save_json(STATE_FILE, state)
                     next_prox = time.time() + 30

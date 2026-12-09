@@ -16,6 +16,7 @@ import ai_analyst
 import backtester
 import bingx_api
 import charting
+import execution
 import tracker
 
 ai_analyst.load_dotenv()
@@ -97,6 +98,9 @@ SETTINGS_SCHEMA = {
 
 BOT_COMMANDS = [
     {"command": "status", "description": "Live perp price, funding, positions & controls"},
+    {"command": "balance", "description": "BingX VST/USDT balance & live exchange positions"},
+    {"command": "live", "description": "Toggle BingX execution (on | off | vst | live)"},
+    {"command": "panic", "description": "Emergency cancel all orders & close BingX positions"},
     {"command": "config", "description": "Interactive settings & tap-to-toggle 9 strategies"},
     {"command": "chart", "description": "Live 15m chart with EMAs & all open positions"},
     {"command": "perf", "description": "Live P&L, win rate, PF & R-multiples"},
@@ -119,6 +123,13 @@ def _arrow(d: int) -> str:
     return "▲" if d == 1 else ("▼" if d == -1 else "■")
 
 
+def _exec_badge(config: dict) -> str:
+    ex = config.get("execution", {})
+    if not ex.get("enabled", False):
+        return "📝 PAPER"
+    return "🧪 VST DEMO" if ex.get("mode", "vst").lower() == "vst" else "💸 LIVE USDT"
+
+
 def _track_msg_id(state: dict | None, msg_id: int | None) -> None:
     if state is None or not msg_id:
         return
@@ -138,6 +149,7 @@ def register_commands() -> None:
     except Exception:
         pass
 
+
 def _split_html_chunks(text: str, limit: int = 3900) -> list[str]:
     if len(text) <= limit:
         return [text]
@@ -151,6 +163,7 @@ def _split_html_chunks(text: str, limit: int = 3900) -> list[str]:
     if cur:
         chunks.append(cur.rstrip("\n"))
     return chunks or [""]
+
 
 def send_telegram(message: str, reply_markup: dict | None = None, state: dict | None = None) -> int | None:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
@@ -172,6 +185,7 @@ def send_telegram(message: str, reply_markup: dict | None = None, state: dict | 
     except Exception as e:
         print(f"[SEND TELEGRAM EXC] {e}")
     return last_mid
+
 
 def send_photo(png_buf, caption: str = "", state: dict | None = None) -> int | None:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
@@ -243,6 +257,7 @@ def clear_chat_messages(state: dict, keep_ids: set[int] | None = None) -> int:
     state["tracked_msg_ids"] = list(keep)
     return deleted
 
+
 def prune_expired_ai_signals(state: dict, ttl_sec: int = 1800) -> bool:
     """Moves unclicked AI proposals older than 30 mins into shadow_signals.csv and cleans state."""
     pending = state.get("pending_ai_signals", {})
@@ -282,7 +297,10 @@ def _get_bt_data(config: dict, need_btc: bool = False):
 
 def _run_config_diff(old_cfg: dict, new_cfg: dict) -> str:
     try:
-        need_btc = old_cfg["strategy"].get("btc_mode") != "Off" or new_cfg["strategy"].get("btc_mode") != "Off"
+        need_btc = (
+            old_cfg.get("strategy", {}).get("btc_mode") != "Off"
+            or new_cfg.get("strategy", {}).get("btc_mode") != "Off"
+        )
         (df15, df1h, df4h), df_btc = _get_bt_data(new_cfg, need_btc=need_btc)
         b = backtester.run_backtest(df15, df1h, df4h, old_cfg, df_btc)
         a = backtester.run_backtest(df15, df1h, df4h, new_cfg, df_btc)
@@ -294,6 +312,7 @@ def _run_config_diff(old_cfg: dict, new_cfg: dict) -> str:
         )
     except Exception as e:
         return f"\n<i>(Backtest diff unavailable: {html.escape(str(e))})</i>"
+
 
 def signal_keyboard(sig: dict) -> dict:
     entry_s, sl_s = f"{sig['entry']:.3f}", f"{sig['sl']:.3f}"
@@ -311,7 +330,7 @@ def signal_keyboard(sig: dict) -> dict:
 def ai_signal_keyboard(pending_id: str, sig: dict) -> dict:
     base_rows = signal_keyboard(sig)["inline_keyboard"]
     base_rows.append([
-        {"text": "✅ Paper-Take", "callback_data": f"ai_take:{pending_id}"},
+        {"text": "✅ Take Trade", "callback_data": f"ai_take:{pending_id}"},
         {"text": "❌ Skip (Shadow)", "callback_data": f"ai_skip:{pending_id}"},
     ])
     return {"inline_keyboard": base_rows}
@@ -342,6 +361,78 @@ def format_signal_alert(symbol: str, sig: dict, leverage: int, alerts_today: int
     )
 
 
+def _balance_view(config: dict) -> tuple[str, dict]:
+    sym = config.get("symbols", ["SOL-USDT"])[0]
+    exec_cfg = config.get("execution", {})
+    mode_lbl = "VST DEMO" if exec_cfg.get("mode", "vst").lower() == "vst" else "LIVE USDT"
+
+    bal = execution.get_balance_summary(exec_cfg)
+    if not bal.get("ok"):
+        return (
+            f"⚠️ <b>BingX {mode_lbl} Balance Error:</b>\n<code>{html.escape(str(bal.get('msg')))}</code>",
+            {"inline_keyboard": [[{"text": "🤖 Back to Status", "callback_data": "view:status"}]]},
+        )
+
+    d = bal["data"]
+    pos_res = execution.get_open_positions(sym, exec_cfg)
+    pos_lines = ["📌 <b>Exchange Positions:</b> <code>FLAT</code>"]
+    if pos_res.get("ok"):
+        active = [
+            p for p in (pos_res.get("data") or [])
+            if isinstance(p, dict) and abs(float(p.get("positionAmt") or 0)) > 0
+        ]
+        if active:
+            pos_lines = [f"📌 <b>Exchange Positions ({len(active)}):</b>"]
+            for p in active:
+                amt = abs(float(p.get("positionAmt") or 0))
+                avg_px = float(p.get("avgPrice") or 0)
+                upnl = float(p.get("unrealizedProfit") or 0)
+                liq = float(p.get("liquidationPrice") or 0)
+                lev = p.get("leverage", "-")
+                pos_lines.append(
+                    f"• <b>{p.get('positionSide')}</b> {amt} {p.get('symbol')} ({lev}x) @ <code>{avg_px:.3f}</code> | uPnL: <b>${upnl:+.2f}</b> | Liq: <code>{liq:.3f}</code>"
+                )
+
+    text = (
+        f"💼 <b>BingX {mode_lbl} Account ({d['asset']})</b>\n"
+        f"• Exec Status: <b>{_exec_badge(config)}</b>\n"
+        f"• Wallet Balance: <b>{d['balance']:,.2f} {d['asset']}</b>\n"
+        f"• Total Equity: <b>{d['equity']:,.2f} {d['asset']}</b> (uPnL: <b>{d['upnl']:+.2f}</b>)\n"
+        f"• Available Margin: <b>{d['available']:,.2f}</b> | Used: <b>{d['used']:,.2f}</b>\n\n"
+        + "\n".join(pos_lines)
+    )
+    return text, {
+        "inline_keyboard": [
+            [{"text": "🔄 Refresh Balance", "callback_data": "view:balance"}, {"text": "🤖 Status", "callback_data": "view:status"}],
+        ]
+    }
+
+
+def _live_control_view(config: dict, notice: str = "") -> tuple[str, dict]:
+    ex = config.get("execution", {})
+    enabled = bool(ex.get("enabled", False))
+    mode = ex.get("mode", "vst").lower()
+    note_line = f"{notice}\n\n" if notice else ""
+    text = (
+        f"{note_line}🎛️ <b>Execution Control Panel</b>\n"
+        f"• Active Mode: <b>{_exec_badge(config)}</b>\n"
+        f"• Account Target: <code>{mode.upper()}</code> ({'open-api-vst.bingx.com' if mode == 'vst' else 'open-api.bingx.com'})\n"
+        f"• Test-Only Dry Run: <code>{ex.get('test_only', False)}</code>\n\n"
+        f"<i>Commands: /live on | /live off | /live vst | /live live | /balance | /panic</i>"
+    )
+    toggle_btn = (
+        {"text": "🔴 Disable Exec (Paper Only)", "callback_data": "exec:off"}
+        if enabled
+        else {"text": f"🟢 Enable {mode.upper()} Execution", "callback_data": "exec:on"}
+    )
+    return text, {
+        "inline_keyboard": [
+            [toggle_btn],
+            [{"text": "💼 Balance", "callback_data": "view:balance"}, {"text": "🤖 Status", "callback_data": "view:status"}],
+        ]
+    }
+
+
 def _status_view(config: dict, state: dict) -> tuple[str, dict]:
     ctx = state.get("last_context", {})
     sym = config.get("symbols", ["SOL-USDT"])[0]
@@ -365,6 +456,7 @@ def _status_view(config: dict, state: dict) -> tuple[str, dict]:
             entry, qty = float(t["entry"]), float(t["qty"])
             risk_u = max(float(t.get("risk_usd") or 1.0), 0.01)
             bars_h = t.get("bars_held") or "0"
+            m_tag = f"[{t['exec_mode'].upper()}] " if t.get("exec_mode") in ("vst", "live") else ""
             if live_px:
                 sgn = 1 if t["side"] == "LONG" else -1
                 upnl = sgn * (live_px - entry) * qty
@@ -372,7 +464,7 @@ def _status_view(config: dict, state: dict) -> tuple[str, dict]:
             else:
                 pnl_s = ""
             pos_lines.append(
-                f"• <b>{t['side']}</b> <code>{t['trigger']}</code> @ <code>{entry:.3f}</code> (SL {float(t['sl']):.3f} / TP {float(t['tp2']):.3f}){pnl_s} [{bars_h}/{max_bars}b]"
+                f"• {m_tag}<b>{t['side']}</b> <code>{t['trigger']}</code> @ <code>{entry:.3f}</code> (SL {float(t['sl']):.3f} / TP {float(t['tp2']):.3f}){pnl_s} [{bars_h}/{max_bars}b]"
             )
         pos_block = "\n".join(pos_lines)
 
@@ -389,7 +481,7 @@ def _status_view(config: dict, state: dict) -> tuple[str, dict]:
 
     refreshed_ist = datetime.now(_IST).strftime("%H:%M:%S IST")
     text = (
-        f"🤖 <b>SOL-MTF v5.3 Status:</b> {'⏸ PAUSED' if paused else '✅ ACTIVE'}\n"
+        f"🤖 <b>SOL-MTF v5.3:</b> {'⏸ PAUSED' if paused else '✅ ACTIVE'} • <b>{_exec_badge(config)}</b>\n"
         f"💰 <b>{sym} Perp:</b> {px_line}\n"
         f"📈 <b>Trend 15m/1h/4h:</b> {_arrow(ctx.get('trend15', 0))} {_arrow(ctx.get('dir1', 0))} {_arrow(ctx.get('dir2', 0))} ({config['strategy'].get('mtf_mode', 'Strict')})\n"
         f"📊 <b>RSI:</b> {ctx.get('rsi15', 0):.0f}/{ctx.get('rsi1', 0):.0f}/{ctx.get('rsi2', 0):.0f} | <b>ADX:</b> {ctx.get('adx15', 0):.0f}/{ctx.get('adx1', 0):.0f}/{ctx.get('adx2', 0):.0f}\n"
@@ -402,7 +494,7 @@ def _status_view(config: dict, state: dict) -> tuple[str, dict]:
     return text, {
         "inline_keyboard": [
             [{"text": "🔄 Refresh", "callback_data": "view:status"}, {"text": "📈 Chart", "callback_data": "act:chart"}, pause_btn],
-            [{"text": "📊 Perf", "callback_data": "view:perf"}, {"text": "🔬 Autopsy", "callback_data": "view:autopsy"}, {"text": "🕒 Hours", "callback_data": "view:hours"}],
+            [{"text": "💼 Balance", "callback_data": "view:balance"}, {"text": "📊 Perf", "callback_data": "view:perf"}, {"text": "🔬 Autopsy", "callback_data": "view:autopsy"}],
             [{"text": "📋 Strats", "callback_data": "view:strategies"}, {"text": "⚙️ Config", "callback_data": "cfg:triggers"}, {"text": "🧹 Clear", "callback_data": "act:clear"}],
         ]
     }
@@ -506,7 +598,7 @@ def _last_diagnostics_view(state: dict) -> str:
 
 
 def _blocked_view(config: dict) -> str:
-    need_btc = config["strategy"].get("btc_mode", "Off") != "Off"
+    need_btc = config.get("strategy", {}).get("btc_mode", "Off") != "Off"
     (df15, df1h, df4h), df_btc = _get_bt_data(config, need_btc=need_btc)
     res = backtester.run_backtest(df15, df1h, df4h, config, df_btc)
     blk = res["blocked"]
@@ -524,6 +616,7 @@ def _blocked_view(config: dict) -> str:
     lines.append(f"\n📈 <b>30d Summary:</b> {res['n']} tr | {res['wr']:.1f}% WR | PF {res['pf']:.2f} | MaxDD {res['max_dd_pct']:.1f}%")
     return "\n".join(lines)
 
+
 def _send_live_chart(config: dict, state: dict | None = None) -> None:
     try:
         sym = config.get("symbols", ["SOL-USDT"])[0]
@@ -532,6 +625,7 @@ def _send_live_chart(config: dict, state: dict | None = None) -> None:
         send_photo(png, caption=f"📈 <b>{sym} 15m Live Chart</b>", state=state)
     except Exception as e:
         send_telegram(f"⚠️ Chart error: <code>{html.escape(str(e))}</code>", state=state)
+
 
 def _run_on_demand_news(config: dict, state: dict) -> str:
     sym = config.get("symbols", ["SOL-USDT"])[0]
@@ -555,6 +649,7 @@ def _run_on_demand_news(config: dict, state: dict) -> str:
         f"<b>Latest Headlines:</b>\n{hl_txt}"
     )
 
+
 def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         return False, False
@@ -567,7 +662,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
         r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates", params={"offset": last_id + 1, "timeout": 5}, timeout=10)
         r.raise_for_status()
         updates = r.json().get("result", [])
-    except Exception:
+    except Exception as e:
         print(f"[GETUPDATES ERR] {e}")
         return False, state_changed
 
@@ -588,6 +683,10 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 txt, mk = _status_view(config, state)
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id, "Refreshed live price")
+            elif data == "view:balance":
+                txt, mk = _balance_view(config)
+                edit_telegram(msg_id, txt, mk)
+                answer_callback(cb_id, "Refreshed BingX balance")
             elif data == "view:perf":
                 txt, mk = _perf_view(config)
                 edit_telegram(msg_id, txt, mk)
@@ -622,6 +721,42 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 txt, mk = _status_view(config, state)
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id, "Paused" if state["paused"] else "Resumed")
+            elif data in ("exec:on", "exec:off"):
+                ex = config.setdefault("execution", {"enabled": False, "mode": "vst", "test_only": False})
+                ex["enabled"] = (data == "exec:on")
+                config_changed = True
+                txt, mk = _live_control_view(config, f"✅ Execution {'ENABLED' if ex['enabled'] else 'DISABLED'}.")
+                edit_telegram(msg_id, txt, mk)
+                answer_callback(cb_id, "Execution updated")
+            elif data == "exec:confirm_live":
+                ex = config.setdefault("execution", {"enabled": False, "mode": "vst", "test_only": False})
+                ex["mode"] = "live"
+                ex["enabled"] = True
+                config_changed = True
+                txt, mk = _live_control_view(config, "💸 <b>LIVE USDT EXECUTION ENABLED!</b>")
+                edit_telegram(msg_id, txt, mk)
+                answer_callback(cb_id, "LIVE USDT active")
+            elif data == "act:panic_confirm":
+                sym = config.get("symbols", ["SOL-USDT"])[0]
+                exec_cfg = config.get("execution", {})
+                p_res = execution.panic_close_all(sym, exec_cfg)
+                tk = bingx_api.fetch_live_ticker(sym)
+                px = tk.get("price") or state.get("last_context", {}).get("price", 0.0)
+                n_closed, est_pnl = tracker.mark_exchange_trades_panicked(sym, float(px), config.get("risk", {}))
+                if n_closed:
+                    state["equity"] = round(state.get("equity", 50.0) + est_pnl, 2)
+                    state_changed = True
+                c_ok = p_res.get("cancel", {}).get("ok")
+                x_ok = p_res.get("close", {}).get("ok")
+                edit_telegram(
+                    msg_id,
+                    f"🚨 <b>PANIC FLATTEN EXECUTED ({sym})</b>\n"
+                    f"• Cancel All Orders: <b>{'OK' if c_ok else p_res.get('cancel', {}).get('msg')}</b>\n"
+                    f"• Close All Positions: <b>{'OK' if x_ok else p_res.get('close', {}).get('msg')}</b>\n"
+                    f"• Synced {n_closed} CSV row(s) @ <code>{px:.3f}</code>",
+                    reply_markup={"inline_keyboard": [[{"text": "💼 Check Balance", "callback_data": "view:balance"}, {"text": "🤖 Status", "callback_data": "view:status"}]]},
+                )
+                answer_callback(cb_id, "Panic flatten sent!")
             elif data.startswith("ai_take:") or data.startswith("ai_skip:"):
                 action, pid = data.split(":", 1)
                 pending = state.setdefault("pending_ai_signals", {})
@@ -635,10 +770,20 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     edit_telegram(msg_id, orig_txt + "\n\n⏱ <b>Expired (>30m) — Shadow Tracked</b>", reply_markup={"inline_keyboard": []})
                     answer_callback(cb_id, "Expired (>30m old)")
                 elif action == "ai_take":
-                    tracker.log_signal(item["sig"], item["symbol"], item["bar_ts"])
-                    state["alerts_today"] = state.get("alerts_today", 0) + 1
-                    edit_telegram(msg_id, orig_txt + "\n\n✅ <b>Paper-Trade Taken</b>", reply_markup=signal_keyboard(item["sig"]))
-                    answer_callback(cb_id, "Paper-trade logged!")
+                    ex_out = tracker.open_trade_with_execution(item["sig"], item["symbol"], item["bar_ts"], config)
+                    if ex_out.get("ok"):
+                        taken_sig = ex_out["sig"]
+                        state["alerts_today"] = state.get("alerts_today", 0) + 1
+                        tag_lbl = (
+                            f"✅ <b>Executed ({ex_out['mode'].upper()}) — Order {ex_out['order_id']}</b>"
+                            if ex_out["mode"] != "paper"
+                            else "✅ <b>Paper-Trade Taken</b>"
+                        )
+                        edit_telegram(msg_id, orig_txt + f"\n\n{tag_lbl}", reply_markup=signal_keyboard(taken_sig))
+                        answer_callback(cb_id, "Trade logged & submitted!")
+                    else:
+                        edit_telegram(msg_id, orig_txt + f"\n\n⚠️ <b>Rejected:</b> <code>{html.escape(str(ex_out.get('msg')))}</code>", reply_markup={"inline_keyboard": []})
+                        answer_callback(cb_id, "BingX rejected order")
                 else:
                     tracker.log_shadow_signal(item["sig"], item["symbol"], item["bar_ts"])
                     edit_telegram(msg_id, orig_txt + "\n\n❌ <b>Skipped (Shadow Tracked)</b>", reply_markup={"inline_keyboard": []})
@@ -686,6 +831,58 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
         if cmd == "/status":
             txt, mk = _status_view(config, state)
             send_telegram(txt, mk, state=state)
+        elif cmd == "/balance":
+            txt, mk = _balance_view(config)
+            send_telegram(txt, mk, state=state)
+        elif cmd == "/live":
+            ex = config.setdefault("execution", {"enabled": False, "mode": "vst", "test_only": False})
+            arg = parts[1].lower() if len(parts) >= 2 else ""
+            if arg == "on":
+                ex["enabled"] = True
+                config_changed = True
+                txt, mk = _live_control_view(config, f"✅ Execution <b>ENABLED</b> ({ex.get('mode', 'vst').upper()}).")
+                send_telegram(txt, mk, state=state)
+            elif arg == "off":
+                ex["enabled"] = False
+                config_changed = True
+                txt, mk = _live_control_view(config, "🛑 Execution <b>DISABLED</b> (Paper-only mode).")
+                send_telegram(txt, mk, state=state)
+            elif arg == "vst":
+                ex["mode"] = "vst"
+                config_changed = True
+                txt, mk = _live_control_view(config, "🧪 Switched target account to <b>VST DEMO</b>.")
+                send_telegram(txt, mk, state=state)
+            elif arg == "live":
+                send_telegram(
+                    "⚠️ <b>Confirm Real USDT Live Trading</b>\n"
+                    "This switches execution to <code>open-api.bingx.com</code> using real USDT funds.\n"
+                    "Tap below to confirm:",
+                    reply_markup={
+                        "inline_keyboard": [[
+                            {"text": "💸 CONFIRM LIVE USDT", "callback_data": "exec:confirm_live"},
+                            {"text": "🧪 Stay on VST", "callback_data": "view:status"},
+                        ]]
+                    },
+                    state=state,
+                )
+            else:
+                txt, mk = _live_control_view(config)
+                send_telegram(txt, mk, state=state)
+        elif cmd == "/panic":
+            sym = config.get("symbols", ["SOL-USDT"])[0]
+            mode_lbl = config.get("execution", {}).get("mode", "vst").upper()
+            send_telegram(
+                f"🚨 <b>EMERGENCY FLATTEN ({sym} — {mode_lbl})</b>\n"
+                f"This will cancel all open orders and market-close all open positions on BingX.\n"
+                f"Tap below to confirm:",
+                reply_markup={
+                    "inline_keyboard": [[
+                        {"text": f"🚨 CONFIRM PANIC CLOSE ({sym})", "callback_data": "act:panic_confirm"},
+                        {"text": "Cancel", "callback_data": "view:status"},
+                    ]]
+                },
+                state=state,
+            )
         elif cmd == "/config":
             txt, mk = _config_view(config, "triggers")
             send_telegram(txt, mk, state=state)
