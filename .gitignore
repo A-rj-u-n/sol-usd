@@ -3,3 +3,5 @@ __pycache__/
 .env
 .ssh/
 #trades.csv
+bt_cache/
+sweep_results.csv
