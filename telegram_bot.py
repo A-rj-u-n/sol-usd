@@ -24,6 +24,7 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", ""))
 
 ALL_TRIGGERS = ["PB", "BO", "ST", "MC", "RV", "SQ", "AV", "RB", "SW"]
+MODE_FILTERS = {"all", "vst", "paper", "live"}
 
 
 def _parse_bool(v: str) -> bool:
@@ -34,7 +35,6 @@ def _parse_bool(v: str) -> bool:
     raise ValueError("bool")
 
 
-# (section, config_key, cast, validator, description, run_backtest_diff)
 SETTINGS_SCHEMA = {
     "margin_usd":               ("risk", "margin_usd", float, lambda x: 1 <= x <= 10000, "Margin per trade ($)", True),
     "risk_usd":                 ("risk", "risk_usd", float, lambda x: 0.5 <= x <= 5000, "Max loss per trade ($)", True),
@@ -76,13 +76,14 @@ SETTINGS_SCHEMA = {
     "adx_min":                  ("strategy", "adx_min", float, lambda x: 5 <= x <= 60, "ADX minimum", True),
     "htf_rsi_max":              ("strategy", "htf_rsi_max", float, lambda x: 55 <= x <= 95, "1h RSI ceiling", True),
     "bo_vol_mult":              ("strategy", "bo_vol_mult", float, lambda x: 1.0 <= x <= 5.0, "Breakout vol mult", True),
+    "rev_lookback":             ("strategy", "rev_lookback", int, lambda x: 5 <= x <= 80, "RB swing lookback bars", True),
     "room_atr":                 ("strategy", "room_atr", float, lambda x: 0.0 <= x <= 5.0, "Min room x ATR", True),
     "stop_mode":                ("strategy", "stop_mode", str, lambda x: x in ("Swing", "ATR"), "Swing | ATR", True),
     "sl_mult":                  ("strategy", "sl_mult", float, lambda x: 0.5 <= x <= 5.0, "ATR SL mult", True),
     "trade_session":            ("strategy", "trade_session", str, lambda x: len(x) == 9 and "-" in x, "UTC window e.g. 0000-2359", False),
     "shock_enabled":            ("shock_and_ai", "enabled", _parse_bool, lambda x: True, "Enable shock tripwire & AI", True),
     "gemini_model":             ("shock_and_ai", "gemini_model", str, lambda x: len(x) >= 6, "Gemini model ID (e.g. gemini-3.5-flash-lite)", False),
-    "ai_auto_paper":            ("shock_and_ai", "ai_auto_paper", _parse_bool, lambda x: True, "Auto paper-take AI shock triggers", False),
+    "ai_auto_paper":            ("shock_and_ai", "ai_auto_paper", _parse_bool, lambda x: True, "Auto take AI shock triggers", False),
     "auto_macro_calendar":      ("shock_and_ai", "auto_macro_calendar", _parse_bool, lambda x: True, "Auto-sync USD High-Impact macro calendar", False),
     "macro_defense_min_before": ("shock_and_ai", "macro_defense_min_before", int, lambda x: 0 <= x <= 120, "Minutes before macro event to lock", False),
     "macro_defense_min_after":  ("shock_and_ai", "macro_defense_min_after", int, lambda x: 0 <= x <= 120, "Minutes after macro event to lock", False),
@@ -103,10 +104,10 @@ BOT_COMMANDS = [
     {"command": "panic", "description": "Emergency cancel all orders & close BingX positions"},
     {"command": "config", "description": "Interactive settings & tap-to-toggle 9 strategies"},
     {"command": "chart", "description": "Live 15m chart with EMAs & all open positions"},
-    {"command": "perf", "description": "Live P&L, win rate, PF & R-multiples"},
-    {"command": "strategies", "description": "Per-strategy performance breakdown"},
-    {"command": "autopsy", "description": "MFE/MAE, post-exit autopsy & taken vs shadow"},
-    {"command": "hours", "description": "Session win-rate heatmap (Asia/London/NY)"},
+    {"command": "perf", "description": "Live P&L, WR & PF (/perf vst | paper | all)"},
+    {"command": "strategies", "description": "Per-strategy performance (/strategies vst | paper)"},
+    {"command": "autopsy", "description": "2-axis autopsy (/autopsy | vst | manual | PB | RB)"},
+    {"command": "hours", "description": "Session win-rate heatmap (/hours vst | paper)"},
     {"command": "news", "description": "On-demand Gemini AI market & headlines brief"},
     {"command": "last", "description": "TradingView parity diagnostics for last bar"},
     {"command": "blocked", "description": "30d backtest blockers & autopsy summary"},
@@ -210,9 +211,10 @@ def send_photo(png_buf, caption: str = "", state: dict | None = None) -> int | N
 def edit_telegram(message_id: int, message: str, reply_markup: dict | None = None) -> None:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         return
+    safe_msg = _split_html_chunks(message, 3950)[0]
     payload = {
         "chat_id": TELEGRAM_CHAT_ID, "message_id": message_id,
-        "text": message, "parse_mode": "HTML", "disable_web_page_preview": True,
+        "text": safe_msg, "parse_mode": "HTML", "disable_web_page_preview": True,
     }
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
@@ -267,7 +269,7 @@ def prune_expired_ai_signals(state: dict, ttl_sec: int = 1800) -> bool:
     expired_keys = [k for k, v in pending.items() if (now - float(v.get("ts", 0))) > ttl_sec]
     for k in expired_keys:
         item = pending.pop(k)
-        tracker.log_shadow_signal(item["sig"], item["symbol"], item["bar_ts"])
+        tracker.log_shadow_signal(item["sig"], item["symbol"], item["bar_ts"], ctx=item.get("ctx"))
     return bool(expired_keys)
 
 
@@ -494,8 +496,8 @@ def _status_view(config: dict, state: dict) -> tuple[str, dict]:
     return text, {
         "inline_keyboard": [
             [{"text": "🔄 Refresh", "callback_data": "view:status"}, {"text": "📈 Chart", "callback_data": "act:chart"}, pause_btn],
-            [{"text": "💼 Balance", "callback_data": "view:balance"}, {"text": "📊 Perf", "callback_data": "view:perf"}, {"text": "🔬 Autopsy", "callback_data": "view:autopsy"}],
-            [{"text": "📋 Strats", "callback_data": "view:strategies"}, {"text": "⚙️ Config", "callback_data": "cfg:triggers"}, {"text": "🧹 Clear", "callback_data": "act:clear"}],
+            [{"text": "💼 Balance", "callback_data": "view:balance"}, {"text": "📊 Perf", "callback_data": "view:perf:all"}, {"text": "🔬 Autopsy", "callback_data": "view:autopsy:all:all"}],
+            [{"text": "📋 Strats", "callback_data": "view:strategies:all"}, {"text": "⚙️ Config", "callback_data": "cfg:triggers"}, {"text": "🧹 Clear", "callback_data": "act:clear"}],
         ]
     }
 
@@ -525,7 +527,7 @@ def _config_view(config: dict, tab: str = "triggers", diff_txt: str = "") -> tup
         body = (
             f"⚙️ <b>Filters, MTF, Shock & AI</b>\n"
             f"• <code>min_score</code>: {s['min_score']}/9 | <code>mtf_mode</code>: <b>{s['mtf_mode']}</b> | <code>btc_mode</code>: <b>{s['btc_mode']}</b>\n"
-            f"• <code>mem_bars</code>: {s.get('mem_bars', 2)} | <code>max_chase_atr</code>: {s.get('max_chase_atr', 1.0)}\n"
+            f"• <code>mem_bars</code>: {s.get('mem_bars', 2)} | <code>max_chase_atr</code>: {s.get('max_chase_atr', 1.0)} | <code>rev_lookback</code>: {s.get('rev_lookback', 20)}\n"
             f"• <code>atr_rank_lo / hi</code>: {s['atr_rank_lo']} / {s['atr_rank_hi']} | <code>chop_max</code>: {s.get('chop_max', 0)}\n"
             f"• <code>shock_enabled</code>: {ai.get('enabled', True)} | <code>shock_atr_mult</code>: {ai.get('shock_atr_mult', 3.0)} | <code>shock_pause_bars</code>: {ai.get('shock_pause_bars', 2)}\n"
             f"• <code>gemini_model</code>: <code>{ai.get('gemini_model', 'gemini-3.5-flash-lite')}</code> | <code>ai_auto_paper</code>: {ai.get('ai_auto_paper', False)}\n"
@@ -556,27 +558,78 @@ def _config_view(config: dict, tab: str = "triggers", diff_txt: str = "") -> tup
     return body + diff_txt, {"inline_keyboard": rows}
 
 
-def _perf_view(config: dict) -> tuple[str, dict]:
-    ov, _ = tracker.compute_stats(config["risk"].get("initial_capital", 50.0))
+def _perf_view(config: dict, mode_filter: str = "all") -> tuple[str, dict]:
+    mf = (mode_filter or "all").lower()
+    ov, _ = tracker.compute_stats(config["risk"].get("initial_capital", 50.0), mode_filter=mf)
     text = (
-        f"📊 <b>LIVE PERFORMANCE (trades.csv)</b>\n"
+        f"📊 <b>PERFORMANCE — {mf.upper()} (trades.csv)</b>\n"
         f"• Trades: <b>{ov['n']}</b> ({ov['wins']}W / {ov['losses']}L / {ov['be']}BE)\n"
         f"• Win Rate: <b>{ov['wr']:.1f}%</b> | PF: <b>{ov['pf']:.2f}</b> | Exp: <b>{ov['exp_r']:+.2f}R</b>\n"
         f"• Net P&L: <b>${ov['net']:+.2f}</b> ({ov['net_pct']:+.1f}%) | Total: <b>{ov['total_r']:+.2f}R</b>\n"
         f"• Exits (TP/SL/Other): <b>{ov['tp']}/{ov['sl']}/{ov['other']}</b> | Max Loss Streak: <b>{ov['max_streak']}</b>"
     )
-    return text, {"inline_keyboard": [[{"text": "🔄 Refresh", "callback_data": "view:perf"}, {"text": "🔬 Autopsy", "callback_data": "view:autopsy"}, {"text": "🤖 Status", "callback_data": "view:status"}]]}
+    return text, {
+        "inline_keyboard": [
+            [
+                {"text": "• All •" if mf == "all" else "All", "callback_data": "view:perf:all"},
+                {"text": "• VST •" if mf == "vst" else "VST", "callback_data": "view:perf:vst"},
+                {"text": "• Paper •" if mf == "paper" else "Paper", "callback_data": "view:perf:paper"},
+            ],
+            [{"text": "🔬 Autopsy", "callback_data": f"view:autopsy:all:{mf}"}, {"text": "🤖 Status", "callback_data": "view:status"}],
+        ]
+    }
 
 
-def _strategies_view(config: dict) -> tuple[str, dict]:
-    _, by_t = tracker.compute_stats(config["risk"].get("initial_capital", 50.0))
-    lines = ["📋 <b>BY STRATEGY (trades.csv)</b>"]
+def _strategies_view(config: dict, mode_filter: str = "all") -> tuple[str, dict]:
+    mf = (mode_filter or "all").lower()
+    _, by_t = tracker.compute_stats(config["risk"].get("initial_capital", 50.0), mode_filter=mf)
+    lines = [f"📋 <b>BY STRATEGY — {mf.upper()} (trades.csv)</b>"]
     for k, v in by_t.items():
         if v["n"] == 0 and k in ("NC_LONG", "NC_SHORT", "SW_LONG", "SW_SHORT"):
             continue
         wr = v["wins"] / v["n"] * 100 if v["n"] > 0 else 0.0
         lines.append(f"• <code>{k}</code>: {v['n']} tr | {wr:.0f}% WR | ${v['gw'] - v['gl']:+.2f}")
-    return "\n".join(lines), {"inline_keyboard": [[{"text": "🔄 Refresh", "callback_data": "view:strategies"}, {"text": "📊 Perf", "callback_data": "view:perf"}, {"text": "🤖 Status", "callback_data": "view:status"}]]}
+    return "\n".join(lines), {
+        "inline_keyboard": [
+            [
+                {"text": "• All •" if mf == "all" else "All", "callback_data": "view:strategies:all"},
+                {"text": "• VST •" if mf == "vst" else "VST", "callback_data": "view:strategies:vst"},
+                {"text": "• Paper •" if mf == "paper" else "Paper", "callback_data": "view:strategies:paper"},
+            ],
+            [{"text": "📊 Perf", "callback_data": f"view:perf:{mf}"}, {"text": "🤖 Status", "callback_data": "view:status"}],
+        ]
+    }
+
+
+def _autopsy_view(scope: str = "all", mode_filter: str = "all") -> tuple[str, dict]:
+    sc = (scope or "all").strip()
+    mf = (mode_filter or "all").lower()
+    if sc.lower() in MODE_FILTERS and mf == "all":
+        mf = sc.lower()
+        sc = "all"
+    txt = tracker.compute_autopsy_report(sc, mode_filter=mf)
+    return txt, {
+        "inline_keyboard": [
+            [
+                {"text": "• All •" if mf == "all" else "All", "callback_data": f"view:autopsy:{sc}:all"},
+                {"text": "• VST •" if mf == "vst" else "VST", "callback_data": f"view:autopsy:{sc}:vst"},
+                {"text": "• Paper •" if mf == "paper" else "Paper", "callback_data": f"view:autopsy:{sc}:paper"},
+                {"text": "✋ Manual", "callback_data": f"view:autopsy:manual:{mf}"},
+            ],
+            [
+                {"text": "Summary", "callback_data": f"view:autopsy:all:{mf}"},
+                {"text": "PB", "callback_data": f"view:autopsy:PB:{mf}"},
+                {"text": "BO", "callback_data": f"view:autopsy:BO:{mf}"},
+                {"text": "ST", "callback_data": f"view:autopsy:ST:{mf}"},
+            ],
+            [
+                {"text": "MC", "callback_data": f"view:autopsy:MC:{mf}"},
+                {"text": "RB", "callback_data": f"view:autopsy:RB:{mf}"},
+                {"text": "SW", "callback_data": f"view:autopsy:SW:{mf}"},
+                {"text": "🤖 Status", "callback_data": "view:status"},
+            ],
+        ]
+    }
 
 
 def _last_diagnostics_view(state: dict) -> str:
@@ -650,6 +703,17 @@ def _run_on_demand_news(config: dict, state: dict) -> str:
     )
 
 
+def _parse_autopsy_args(args: list[str]) -> tuple[str, str]:
+    scope, mode_filter = "all", "all"
+    for a in args[:2]:
+        al = a.lower()
+        if al in MODE_FILTERS:
+            mode_filter = al
+        else:
+            scope = a
+    return scope, mode_filter
+
+
 def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         return False, False
@@ -687,19 +751,26 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 txt, mk = _balance_view(config)
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id, "Refreshed BingX balance")
-            elif data == "view:perf":
-                txt, mk = _perf_view(config)
+            elif data == "view:perf" or data.startswith("view:perf:"):
+                mf = data.split(":", 2)[2] if data.count(":") >= 2 else "all"
+                txt, mk = _perf_view(config, mf)
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id)
-            elif data == "view:strategies":
-                txt, mk = _strategies_view(config)
+            elif data == "view:strategies" or data.startswith("view:strategies:"):
+                mf = data.split(":", 2)[2] if data.count(":") >= 2 else "all"
+                txt, mk = _strategies_view(config, mf)
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id)
-            elif data == "view:autopsy":
-                edit_telegram(msg_id, tracker.compute_autopsy_report(), {"inline_keyboard": [[{"text": "🕒 Hours", "callback_data": "view:hours"}, {"text": "🤖 Status", "callback_data": "view:status"}]]})
+            elif data == "view:autopsy" or data.startswith("view:autopsy:"):
+                segs = data.split(":")
+                sc = segs[2] if len(segs) >= 3 else "all"
+                mf = segs[3] if len(segs) >= 4 else "all"
+                txt, mk = _autopsy_view(sc, mf)
+                edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id)
-            elif data == "view:hours":
-                edit_telegram(msg_id, tracker.compute_session_heatmap(), {"inline_keyboard": [[{"text": "🔬 Autopsy", "callback_data": "view:autopsy"}, {"text": "🤖 Status", "callback_data": "view:status"}]]})
+            elif data == "view:hours" or data.startswith("view:hours:"):
+                mf = data.split(":", 2)[2] if data.count(":") >= 2 else "all"
+                edit_telegram(msg_id, tracker.compute_session_heatmap(mf), {"inline_keyboard": [[{"text": "🔬 Autopsy", "callback_data": f"view:autopsy:all:{mf}"}, {"text": "🤖 Status", "callback_data": "view:status"}]]})
                 answer_callback(cb_id)
             elif data.startswith("cfg:"):
                 txt, mk = _config_view(config, data.split(":", 1)[1])
@@ -766,11 +837,11 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 if not item:
                     answer_callback(cb_id, "Expired or already handled.")
                 elif time.time() - float(item.get("ts", 0)) > 1800:
-                    tracker.log_shadow_signal(item["sig"], item["symbol"], item["bar_ts"])
+                    tracker.log_shadow_signal(item["sig"], item["symbol"], item["bar_ts"], ctx=item.get("ctx"))
                     edit_telegram(msg_id, orig_txt + "\n\n⏱ <b>Expired (>30m) — Shadow Tracked</b>", reply_markup={"inline_keyboard": []})
                     answer_callback(cb_id, "Expired (>30m old)")
                 elif action == "ai_take":
-                    ex_out = tracker.open_trade_with_execution(item["sig"], item["symbol"], item["bar_ts"], config)
+                    ex_out = tracker.open_trade_with_execution(item["sig"], item["symbol"], item["bar_ts"], config, ctx=item.get("ctx"))
                     if ex_out.get("ok"):
                         taken_sig = ex_out["sig"]
                         state["alerts_today"] = state.get("alerts_today", 0) + 1
@@ -785,7 +856,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                         edit_telegram(msg_id, orig_txt + f"\n\n⚠️ <b>Rejected:</b> <code>{html.escape(str(ex_out.get('msg')))}</code>", reply_markup={"inline_keyboard": []})
                         answer_callback(cb_id, "BingX rejected order")
                 else:
-                    tracker.log_shadow_signal(item["sig"], item["symbol"], item["bar_ts"])
+                    tracker.log_shadow_signal(item["sig"], item["symbol"], item["bar_ts"], ctx=item.get("ctx"))
                     edit_telegram(msg_id, orig_txt + "\n\n❌ <b>Skipped (Shadow Tracked)</b>", reply_markup={"inline_keyboard": []})
                     answer_callback(cb_id, "Skipped (tracked in shadow CSV)")
             elif data.startswith("tog:"):
@@ -889,15 +960,20 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
         elif cmd == "/chart":
             _send_live_chart(config, state)
         elif cmd == "/perf":
-            txt, mk = _perf_view(config)
+            mf = parts[1].lower() if len(parts) >= 2 and parts[1].lower() in MODE_FILTERS else "all"
+            txt, mk = _perf_view(config, mf)
             send_telegram(txt, mk, state=state)
         elif cmd == "/strategies":
-            txt, mk = _strategies_view(config)
+            mf = parts[1].lower() if len(parts) >= 2 and parts[1].lower() in MODE_FILTERS else "all"
+            txt, mk = _strategies_view(config, mf)
             send_telegram(txt, mk, state=state)
         elif cmd == "/autopsy":
-            send_telegram(tracker.compute_autopsy_report(), state=state)
+            sc, mf = _parse_autopsy_args(parts[1:])
+            txt, mk = _autopsy_view(sc, mf)
+            send_telegram(txt, mk, state=state)
         elif cmd == "/hours":
-            send_telegram(tracker.compute_session_heatmap(), state=state)
+            mf = parts[1].lower() if len(parts) >= 2 and parts[1].lower() in MODE_FILTERS else "all"
+            send_telegram(tracker.compute_session_heatmap(mf), state=state)
         elif cmd == "/last":
             send_telegram(_last_diagnostics_view(state), state=state)
         elif cmd == "/news":

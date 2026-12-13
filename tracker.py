@@ -1,4 +1,5 @@
 import csv
+import html
 import os
 import time
 from datetime import datetime, timezone
@@ -20,6 +21,13 @@ COLUMNS = [
     "bars_held", "mfe_r", "mae_r", "post_bars_tracked", "post_tp_max_r",
     "wick_out_to_tp", "sl_overshoot_atr", "autopsy_tag", "atr_at_entry",
     "exec_mode", "order_id",
+    # Entry market context snapshot
+    "entry_adx15", "entry_rsi15", "entry_chop15", "entry_atr_rank", "entry_htf",
+    # Post-exit & efficiency telemetry
+    "exit_eff_pct", "giveback_r", "post_mfe_r", "post_mae_r",
+    "post_first_hit", "hold_delta_r",
+    # Mutually exclusive 2-axis verdicts
+    "setup_verdict", "exit_verdict",
 ]
 
 
@@ -62,6 +70,13 @@ def _parse_ts_ms(ts_str: str) -> int:
     return 0
 
 
+def _f(val, default: float = 0.0) -> float:
+    try:
+        return float(val) if val not in (None, "") else default
+    except Exception:
+        return default
+
+
 def get_open_trades(symbol: str | None = None) -> list[dict]:
     return [
         r for r in _read_rows(TRADES_FILE)
@@ -80,9 +95,12 @@ def _build_signal_row(
     bar_ts_ms: int,
     exec_mode: str = "paper",
     order_id: str = "",
+    ctx: dict | None = None,
 ) -> dict:
+    ctx = ctx or {}
     dt = datetime.fromtimestamp(bar_ts_ms / 1000, tz=timezone.utc)
     signal_id = f"{symbol}_{bar_ts_ms}_{sig.get('triggers', 'SIG').replace(' ', '_')}"
+    htf_str = f"{ctx.get('trend15', 0)}/{ctx.get('dir1', 0)}/{ctx.get('dir2', 0)}" if ctx else ""
     return {
         "signal_id": signal_id,
         "timestamp_utc": dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -111,6 +129,14 @@ def _build_signal_row(
         "autopsy_tag": "", "atr_at_entry": f"{sig.get('atr', 0.5):.4f}",
         "exec_mode": exec_mode,
         "order_id": str(order_id or ""),
+        "entry_adx15": f"{ctx['adx15']:.1f}" if "adx15" in ctx else "",
+        "entry_rsi15": f"{ctx['rsi15']:.1f}" if "rsi15" in ctx else "",
+        "entry_chop15": f"{ctx['chop']:.1f}" if "chop" in ctx else "",
+        "entry_atr_rank": f"{ctx['atr_rank']:.1f}" if "atr_rank" in ctx else "",
+        "entry_htf": htf_str,
+        "exit_eff_pct": "", "giveback_r": "", "post_mfe_r": "0.00", "post_mae_r": "0.00",
+        "post_first_hit": "", "hold_delta_r": "",
+        "setup_verdict": "", "exit_verdict": "",
     }
 
 
@@ -120,9 +146,10 @@ def log_signal(
     bar_ts_ms: int,
     exec_mode: str = "paper",
     order_id: str = "",
+    ctx: dict | None = None,
 ) -> str:
     _ensure_file(TRADES_FILE)
-    row = _build_signal_row(sig, symbol, bar_ts_ms, exec_mode=exec_mode, order_id=order_id)
+    row = _build_signal_row(sig, symbol, bar_ts_ms, exec_mode=exec_mode, order_id=order_id, ctx=ctx)
     rows = _read_rows(TRADES_FILE)
     if any(r.get("signal_id") == row["signal_id"] for r in rows):
         return row["signal_id"]
@@ -131,9 +158,9 @@ def log_signal(
     return row["signal_id"]
 
 
-def log_shadow_signal(sig: dict, symbol: str, bar_ts_ms: int) -> str:
+def log_shadow_signal(sig: dict, symbol: str, bar_ts_ms: int, ctx: dict | None = None) -> str:
     _ensure_file(SHADOW_FILE)
-    row = _build_signal_row(sig, symbol, bar_ts_ms, exec_mode="shadow", order_id="")
+    row = _build_signal_row(sig, symbol, bar_ts_ms, exec_mode="shadow", order_id="", ctx=ctx)
     rows = _read_rows(SHADOW_FILE)
     if any(r.get("signal_id") == row["signal_id"] for r in rows):
         return row["signal_id"]
@@ -142,20 +169,151 @@ def log_shadow_signal(sig: dict, symbol: str, bar_ts_ms: int) -> str:
     return row["signal_id"]
 
 
-def open_trade_with_execution(sig: dict, symbol: str, bar_ts_ms: int, config: dict) -> dict:
+def _compute_exit_efficiency(row: dict) -> None:
+    """Computes exit efficiency % and giveback R, keeping MFE/MAE consistent with mid-bar fills."""
+    actual_r = _f(row.get("r_multiple"))
+    mfe_r = _f(row.get("mfe_r"))
+    mae_r = _f(row.get("mae_r"))
+
+    if actual_r > mfe_r:
+        mfe_r = actual_r
+        row["mfe_r"] = f"{mfe_r:.2f}"
+    if actual_r < 0 and abs(actual_r) > mae_r:
+        mae_r = abs(actual_r)
+        row["mae_r"] = f"{mae_r:.2f}"
+
+    giveback = max(0.0, mfe_r - actual_r) if mfe_r > 0 else 0.0
+    eff_pct = (actual_r / mfe_r * 100.0) if mfe_r > 0.05 else 0.0
+    row["giveback_r"] = f"{giveback:.2f}"
+    row["exit_eff_pct"] = f"{eff_pct:.0f}"
+
+
+def _classify_setup_verdict(row: dict, orig_first_hit: str | None = None) -> str:
+    """
+    Mutually exclusive judgment of the STRATEGY SETUP ONLY (entry, init_sl, tp2),
+    strictly independent of manual or breakeven exit intervention.
+    """
+    st = row.get("status", "")
+    mfe = _f(row.get("mfe_r"))
+    mae = _f(row.get("mae_r"))
+    wick_tp = row.get("wick_out_to_tp") == "True"
+    post_bars = int(row.get("post_bars_tracked") or 0)
+    first_hit = orig_first_hit if orig_first_hit is not None else row.get("post_first_hit", "")
+
+    if "TP" in st:
+        return "SETUP_CLEAN_WIN" if mae < 0.5 else "SETUP_SWEATY_WIN"
+
+    if "SL" in st:
+        if wick_tp or first_hit == "HIT_TP":
+            return "SETUP_EARLY_ENTRY"
+        if mfe >= 1.0:
+            return "SETUP_LATE_ENTRY"
+        return "SETUP_WRONG_CALL"
+
+    if first_hit == "HIT_TP":
+        return "SETUP_CLEAN_WIN" if mae < 0.5 else "SETUP_SWEATY_WIN"
+    if first_hit == "HIT_SL":
+        if wick_tp:
+            return "SETUP_EARLY_ENTRY"
+        if mfe >= 1.0:
+            return "SETUP_LATE_ENTRY"
+        return "SETUP_WRONG_CALL"
+    if first_hit in ("NEITHER", "EXPIRED") or post_bars >= 16:
+        return "SETUP_STALLED"
+    return "PENDING_4H"
+
+
+def _classify_exit_verdict(row: dict) -> str:
+    """
+    Mutually exclusive judgment of HOW THE TRADE WAS CLOSED (Bot vs. Manual),
+    using 4h post-exit counterfactuals, exit efficiency, and giveback.
+    """
+    st = row.get("status", "")
+    actual_r = _f(row.get("r_multiple"))
+    mfe = _f(row.get("mfe_r"))
+    giveback = _f(row.get("giveback_r"))
+    eff = _f(row.get("exit_eff_pct"))
+    post_tp_max = _f(row.get("post_tp_max_r"))
+    wick_tp = row.get("wick_out_to_tp") == "True"
+    first_hit = row.get("post_first_hit", "")
+    delta_r = _f(row.get("hold_delta_r"))
+    post_bars = int(row.get("post_bars_tracked") or 0)
+    resolved = first_hit in ("HIT_SL", "HIT_TP", "NEITHER", "EXPIRED") or post_bars >= 16
+
+    if "MANUAL" in st or "PANIC" in st:
+        if not resolved:
+            return "PENDING_4H"
+        if first_hit == "EXPIRED":
+            return "MANUAL_NEUTRAL"
+        if actual_r < 0 and (first_hit == "HIT_TP" or delta_r <= -0.35):
+            return "MANUAL_WRONG"
+        if delta_r <= -0.35:
+            return "MANUAL_EARLY"
+        if mfe >= 1.0 and (giveback >= 0.70 or eff < 40.0) and first_hit != "HIT_TP":
+            return "MANUAL_LATE"
+        if delta_r >= 0.25:
+            return "MANUAL_RIGHT"
+        return "MANUAL_NEUTRAL"
+
+    if "TP" in st:
+        return "BOT_TP_EARLY" if post_tp_max >= 1.0 else "BOT_TP_CLEAN"
+
+    if "SL" in st:
+        if wick_tp:
+            return "BOT_SL_TIGHT"
+        if mfe >= 1.2:
+            return "BOT_SL_NO_TRAIL"
+        return "BOT_SL_GOOD"
+
+    if "BE" in st:
+        if not resolved:
+            return "PENDING_4H"
+        if first_hit == "HIT_SL":
+            return "BOT_BE_GOOD"
+        if first_hit == "HIT_TP":
+            return "BOT_BE_EARLY"
+        return "BOT_BE_NEUTRAL"
+
+    if "TIME" in st:
+        if not resolved:
+            return "PENDING_4H"
+        if first_hit == "HIT_TP" or delta_r <= -0.35:
+            return "BOT_TIME_EARLY"
+        if first_hit == "HIT_SL" or delta_r >= 0.25:
+            return "BOT_TIME_GOOD"
+        return "BOT_TIME_NEUTRAL"
+
+    return "BOT_OTHER"
+
+
+def _apply_verdicts(row: dict, orig_first_hit: str | None = None) -> None:
+    _compute_exit_efficiency(row)
+    sv = _classify_setup_verdict(row, orig_first_hit=orig_first_hit)
+    ev = _classify_exit_verdict(row)
+    row["setup_verdict"] = sv
+    row["exit_verdict"] = ev
+    row["autopsy_tag"] = sv
+
+
+def open_trade_with_execution(
+    sig: dict,
+    symbol: str,
+    bar_ts_ms: int,
+    config: dict,
+    ctx: dict | None = None,
+) -> dict:
     """
     Executes on BingX (VST or Live) when execution.enabled is True, fetches the actual fill,
-    and logs to trades.csv with exec_mode + order_id. Falls back to paper when disabled.
+    and logs to trades.csv with exec_mode + order_id + entry context.
     """
     exec_cfg = config.get("execution", {})
     if not exec_cfg.get("enabled", False):
-        sig_id = log_signal(sig, symbol, bar_ts_ms, exec_mode="paper", order_id="")
+        sig_id = log_signal(sig, symbol, bar_ts_ms, exec_mode="paper", order_id="", ctx=ctx)
         return {"ok": True, "mode": "paper", "order_id": "", "signal_id": sig_id, "sig": sig, "msg": "Paper logged"}
 
     mode = exec_cfg.get("mode", "vst").lower()
     test_only = bool(exec_cfg.get("test_only", False))
 
-    # Prevent same-side Hedge Mode merging while an exchange trade on that side is already open
     open_ex = [
         t for t in get_open_trades(symbol)
         if t.get("exec_mode") in ("vst", "live") and t.get("side", "").upper() == sig["side"].upper()
@@ -208,9 +366,8 @@ def open_trade_with_execution(sig: dict, symbol: str, bar_ts_ms: int, config: di
             actual_sig["tp1"] = float(sub["tp"])
     actual_sig["risk_usd"] = round(filled_qty * abs(actual_sig["entry"] - actual_sig["sl"]), 2)
 
-    # Dry-run /order/test does not open a real exchange position, so grade it as paper
     logged_mode = "paper" if test_only else mode
-    sig_id = log_signal(actual_sig, symbol, bar_ts_ms, exec_mode=logged_mode, order_id=order_id)
+    sig_id = log_signal(actual_sig, symbol, bar_ts_ms, exec_mode=logged_mode, order_id=order_id, ctx=ctx)
     return {
         "ok": True,
         "mode": f"{mode}_test" if test_only else mode,
@@ -221,32 +378,19 @@ def open_trade_with_execution(sig: dict, symbol: str, bar_ts_ms: int, config: di
     }
 
 
-def _classify_autopsy(row: dict) -> str:
-    st = row.get("status", "")
-    mfe = float(row.get("mfe_r") or 0.0)
-    post_r = float(row.get("post_tp_max_r") or 0.0)
-    wick_tp = row.get("wick_out_to_tp") == "True"
-    if "TP" in st:
-        return "LEFT_MONEY" if post_r >= 1.0 else "CLEAN_TP"
-    if "SL" in st:
-        if wick_tp:
-            return "WICK_OUT_STOP_HUNT"
-        if mfe >= 1.2:
-            return "NEAR_MISS_TP"
-        return "WRONG_DIRECTION"
-    if "BE" in st:
-        return "BREAKEVEN_EXIT"
-    return "TIME_OR_MANUAL"
-
-
-def reconcile_exchange_trades(symbol: str, config: dict) -> list[dict]:
+def reconcile_exchange_trades(
+    symbol: str,
+    config: dict,
+    status_override: dict[str, str] | None = None,
+) -> list[dict]:
     """
     Syncs OPEN vst/live rows in trades.csv with BingX positions.
-    When an exchange position closes (SL, TP, or manual app close), pulls exact fill & PnL
+    When an exchange position closes (SL, TP, TIME_STOP, or manual close), pulls exact fill & PnL
     from positionHistory / allOrders, cancels leftover orders, and closes the CSV row.
     """
     exec_cfg = config.get("execution", {})
     risk_cfg = config.get("risk", {})
+    overrides = status_override or {}
     rows = _read_rows(TRADES_FILE)
     ex_open = [
         r for r in rows
@@ -271,7 +415,12 @@ def reconcile_exchange_trades(symbol: str, config: dict) -> list[dict]:
         return []
 
     hist_res = execution.get_position_history(symbol, limit=15, exec_cfg=exec_cfg)
-    hist_list = hist_res.get("data") if (hist_res.get("ok") and isinstance(hist_res.get("data"), list)) else []
+    hist_raw = hist_res.get("data") if (hist_res.get("ok") and isinstance(hist_res.get("data"), list)) else []
+    hist_list = sorted(
+        [h for h in hist_raw if isinstance(h, dict)],
+        key=lambda x: int(x.get("closeTime") or x.get("updateTime") or 0),
+        reverse=True,
+    )
 
     ord_res = execution.get_all_orders(symbol, limit=25, exec_cfg=exec_cfg)
     ord_raw = ord_res.get("data") if ord_res.get("ok") else {}
@@ -292,14 +441,12 @@ def reconcile_exchange_trades(symbol: str, config: dict) -> list[dict]:
         close_order_side = "SELL" if side_u == "LONG" else "BUY"
         entry = float(row["entry"])
         qty = float(row["qty"])
-        risk_usd = float(row.get("risk_usd") or 0.0)
+        risk_usd = _f(row.get("risk_usd"))
         is_long = side_u == "LONG"
 
-        # Clean up any leftover SL/TP orders on this Hedge Mode side
         execution.cancel_side_orders(symbol, side_u, exec_cfg)
 
-        # 1. Classify exit reason from filled closing order in allOrders
-        exit_status = "MANUAL_EXCHANGE"
+        exit_status = overrides.get(row["signal_id"], "MANUAL_EXCHANGE")
         order_exit_px = 0.0
         exit_ts_ms = now_ms
         for o in sorted(ord_list, key=lambda x: int(x.get("updateTime") or x.get("time") or 0), reverse=True):
@@ -311,21 +458,19 @@ def reconcile_exchange_trades(symbol: str, config: dict) -> list[dict]:
                 and str(o.get("status", "")).upper() == "FILLED"
                 and int(o.get("updateTime") or o.get("time") or 0) >= (entry_ts_ms - 5000)
             ):
-                otype = str(o.get("type", "")).upper()
-                if "STOP" in otype and "TAKE_PROFIT" not in otype:
-                    exit_status = "SL_HIT"
-                elif "TAKE_PROFIT" in otype:
-                    exit_status = "TP_HIT"
+                if row["signal_id"] not in overrides:
+                    otype = str(o.get("type", "")).upper()
+                    if "STOP" in otype and "TAKE_PROFIT" not in otype:
+                        exit_status = "SL_HIT"
+                    elif "TAKE_PROFIT" in otype:
+                        exit_status = "TP_HIT"
                 order_exit_px = float(o.get("avgPrice") or o.get("price") or 0)
                 exit_ts_ms = int(o.get("updateTime") or o.get("time") or now_ms)
                 break
 
-        # 2. Pull exact close price & net realized PnL from positionHistory
         hist_exit_px = 0.0
         hist_pnl = None
         for h in hist_list:
-            if not isinstance(h, dict):
-                continue
             h_close_ms = int(h.get("closeTime") or h.get("updateTime") or 0)
             if str(h.get("positionSide", "")).upper() == side_u and h_close_ms >= (entry_ts_ms - 5000):
                 hist_exit_px = float(h.get("avgClosePrice") or h.get("closePrice") or 0)
@@ -356,7 +501,7 @@ def reconcile_exchange_trades(symbol: str, config: dict) -> list[dict]:
         row["exit_time_utc"] = datetime.fromtimestamp(exit_ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         row["pnl_usd"] = f"{net_pnl:.2f}"
         row["r_multiple"] = f"{r_mult:.2f}"
-        row["autopsy_tag"] = _classify_autopsy(row)
+        _apply_verdicts(row)
         closed_now.append(dict(row))
         modified = True
 
@@ -387,15 +532,16 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
         if row.get("symbol") != symbol:
             continue
 
-        entry = float(row["entry"])
-        init_sl = float(row.get("init_sl") or row["sl"])
-        sl = float(row["sl"])
-        tp1 = float(row.get("tp1") or row.get("tp2", entry))
-        tp2 = float(row.get("tp2") or entry)
-        qty = float(row["qty"])
+        entry = _f(row.get("entry"))
+        init_sl = _f(row.get("init_sl") or row.get("sl"))
+        sl = _f(row.get("sl"))
+        tp1 = _f(row.get("tp1") or row.get("tp2"), entry)
+        tp2 = _f(row.get("tp2"), entry)
+        qty = _f(row.get("qty"))
         side = row["side"]
         is_long = side == "LONG"
-        risk_usd = float(row.get("risk_usd") or 0.0)
+        sgn = 1 if is_long else -1
+        risk_usd = _f(row.get("risk_usd"))
         risk_dist = abs(entry - init_sl)
         is_exchange = row.get("exec_mode") in ("vst", "live")
         if risk_dist <= 0:
@@ -407,8 +553,8 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
             fixed_mode = row.get("exit_mode", "Fixed R:R") == "Fixed R:R"
             tp1_done = row.get("tp1_hit", "0") == "1"
             be_done = row.get("be_done", "0") == "1"
-            mfe_r = float(row.get("mfe_r") or 0.0)
-            mae_r = float(row.get("mae_r") or 0.0)
+            mfe_r = _f(row.get("mfe_r"))
+            mae_r = _f(row.get("mae_r"))
             bars_held = int(row.get("bars_held") or 0)
 
             new_idx = df_15m.index[df_15m["ts"] > last_graded]
@@ -427,7 +573,6 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
                 row["last_graded_ts"] = str(bar_ts)
                 modified = True
 
-                # Exchange trades (vst/live) are closed by BingX reconciliation; only check time-stop here
                 if is_exchange:
                     if max_bars > 0 and bars_held >= max_bars:
                         events.append({
@@ -493,7 +638,6 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
                     outcome, exit_price = "TIME_STOP", close
 
                 if outcome is not None:
-                    sgn = 1 if is_long else -1
                     if not fixed_mode and tp1_done:
                         gross = sgn * ((tp1 - entry) * qty * tp1_pct + (exit_price - entry) * qty * (1 - tp1_pct))
                     else:
@@ -507,45 +651,117 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
                     row["exit_time_utc"] = datetime.fromtimestamp(bar_ts / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                     row["pnl_usd"] = f"{net_pnl:.2f}"
                     row["r_multiple"] = f"{r_mult:.2f}"
-                    row["autopsy_tag"] = _classify_autopsy(row)
+                    _apply_verdicts(row)
                     closed_now.append(dict(row))
                     break
 
-        # 16-bar (4-hour) post-exit autopsy tracking (applies to both paper and exchange trades)
-        if row.get("status") != "OPEN" and row.get("exit_time_utc"):
+        # 16-bar (4-hour) post-exit autopsy for ALL closed trade types (TP, SL, BE, TIME, MANUAL, PANIC)
+        st_row = row.get("status", "")
+        if st_row != "OPEN" and row.get("exit_time_utc"):
             tracked = int(row.get("post_bars_tracked") or 0)
-            if tracked < 16:
+            needs_backfill = (not row.get("setup_verdict")) or (not row.get("exit_verdict"))
+            if tracked < 16 or needs_backfill:
                 exit_ts_ms = _parse_ts_ms(row["exit_time_utc"])
                 window_end = exit_ts_ms + 16 * 900_000
                 if int(df_15m["ts"].iloc[0]) > window_end:
                     row["post_bars_tracked"] = "16"
+                    if not row.get("post_first_hit"):
+                        row["post_first_hit"] = "EXPIRED"
+                    _apply_verdicts(row)
                     modified = True
                     continue
-                post_idx = df_15m.index[(df_15m["ts"] > exit_ts_ms) & (df_15m["ts"] <= window_end)]
 
-                if len(post_idx) > tracked:
-                    atr_e = max(float(row.get("atr_at_entry") or 0.5), 1e-6)
-                    post_tp_max = float(row.get("post_tp_max_r") or 0.0)
-                    wick_tp = row.get("wick_out_to_tp") == "True"
-                    overshoot_max = float(row.get("sl_overshoot_atr") or 0.0)
+                post_idx = df_15m.index[(df_15m["ts"] > exit_ts_ms) & (df_15m["ts"] <= window_end)]
+                if len(post_idx) > tracked or (needs_backfill and len(post_idx) > 0):
+                    atr_e = max(_f(row.get("atr_at_entry"), 0.5), 1e-6)
+                    exit_px = _f(row.get("exit_price"), entry)
+                    actual_r = _f(row.get("r_multiple"))
+                    check_sl = init_sl if "BE" in st_row else sl
+
+                    post_tp_max = 0.0
+                    overshoot_max = 0.0
+                    post_mfe_r = 0.0
+                    post_mae_r = 0.0
+                    orig_first_hit = ""
+                    cur_first_hit = ""
+                    wick_tp = False
+                    last_post_close = float(df_15m.loc[post_idx[-1], "close"])
 
                     for idx in post_idx:
                         b = df_15m.loc[idx]
                         hi, lo = float(b["high"]), float(b["low"])
-                        if "TP" in row["status"]:
+
+                        pf = ((hi - exit_px) / risk_dist) if is_long else ((exit_px - lo) / risk_dist)
+                        pa = ((exit_px - lo) / risk_dist) if is_long else ((hi - exit_px) / risk_dist)
+                        post_mfe_r = max(post_mfe_r, pf)
+                        post_mae_r = max(post_mae_r, pa)
+
+                        # Original setup counterfactual (init_sl vs tp2)
+                        if not orig_first_hit:
+                            if is_long:
+                                if lo <= init_sl:
+                                    orig_first_hit = "HIT_SL"
+                                elif hi >= tp2:
+                                    orig_first_hit = "HIT_TP"
+                            else:
+                                if hi >= init_sl:
+                                    orig_first_hit = "HIT_SL"
+                                elif lo <= tp2:
+                                    orig_first_hit = "HIT_TP"
+                        elif orig_first_hit == "HIT_SL":
+                            if (is_long and hi >= tp2) or (not is_long and lo <= tp2):
+                                wick_tp = True
+
+                        # Active bracket counterfactual (check_sl vs tp2)
+                        if not cur_first_hit:
+                            if is_long:
+                                if lo <= check_sl:
+                                    cur_first_hit = "HIT_SL"
+                                elif hi >= tp2:
+                                    cur_first_hit = "HIT_TP"
+                            else:
+                                if hi >= check_sl:
+                                    cur_first_hit = "HIT_SL"
+                                elif lo <= tp2:
+                                    cur_first_hit = "HIT_TP"
+
+                        if "TP" in st_row:
                             extra_r = ((hi - tp2) / risk_dist) if is_long else ((tp2 - lo) / risk_dist)
                             post_tp_max = max(post_tp_max, extra_r)
-                        elif "SL" in row["status"]:
+                        elif "SL" in st_row:
                             if (is_long and hi >= tp2) or (not is_long and lo <= tp2):
                                 wick_tp = True
                             ov = ((init_sl - lo) / atr_e) if is_long else ((hi - init_sl) / atr_e)
                             overshoot_max = max(overshoot_max, ov)
 
+                    if "TP" in st_row:
+                        hold_delta_r = -post_tp_max
+                    elif "SL" in st_row:
+                        hold_delta_r = 0.0
+                    else:
+                        if cur_first_hit == "HIT_SL":
+                            hold_r = sgn * (check_sl - entry) / risk_dist
+                        elif cur_first_hit == "HIT_TP":
+                            hold_r = sgn * (tp2 - entry) / risk_dist
+                        else:
+                            hold_r = sgn * (last_post_close - entry) / risk_dist
+                        hold_delta_r = actual_r - hold_r
+
+                    final_cur_hit = cur_first_hit or ("NEITHER" if len(post_idx) >= 16 else "")
+                    final_orig_hit = orig_first_hit or ("NEITHER" if len(post_idx) >= 16 else "")
+
                     row["post_bars_tracked"] = str(len(post_idx))
                     row["post_tp_max_r"] = f"{post_tp_max:.2f}"
                     row["wick_out_to_tp"] = "True" if wick_tp else "False"
                     row["sl_overshoot_atr"] = f"{overshoot_max:.2f}"
-                    row["autopsy_tag"] = _classify_autopsy(row)
+                    row["post_mfe_r"] = f"{post_mfe_r:.2f}"
+                    row["post_mae_r"] = f"{post_mae_r:.2f}"
+                    row["post_first_hit"] = final_cur_hit
+                    row["hold_delta_r"] = f"{hold_delta_r:+.2f}"
+                    _apply_verdicts(row, orig_first_hit=final_orig_hit)
+                    modified = True
+                elif needs_backfill:
+                    _apply_verdicts(row)
                     modified = True
 
     if modified:
@@ -571,7 +787,7 @@ def force_close_all_open(symbol: str, live_price: float, risk_cfg: dict | None =
     for row in rows:
         if row.get("symbol") == symbol and row.get("status") == "OPEN" and row.get("exec_mode") in ("", "paper"):
             entry, qty = float(row["entry"]), float(row["qty"])
-            risk_usd = float(row.get("risk_usd") or 0.0)
+            risk_usd = _f(row.get("risk_usd"))
             sgn = 1 if row["side"] == "LONG" else -1
             gross = sgn * (live_price - entry) * qty
             fees = 2 * (qty * entry * fee_pct + fee_usd + slip_px * qty)
@@ -582,7 +798,7 @@ def force_close_all_open(symbol: str, live_price: float, risk_cfg: dict | None =
             row["exit_time_utc"] = now_str
             row["pnl_usd"] = f"{net_pnl:.2f}"
             row["r_multiple"] = f"{r_mult:.2f}"
-            row["autopsy_tag"] = "TIME_OR_MANUAL"
+            _apply_verdicts(row)
             count += 1
             total_pnl += net_pnl
     if count:
@@ -601,7 +817,7 @@ def mark_exchange_trades_panicked(symbol: str, live_price: float, risk_cfg: dict
     for row in rows:
         if row.get("symbol") == symbol and row.get("status") == "OPEN" and row.get("exec_mode") in ("vst", "live"):
             entry, qty = float(row["entry"]), float(row["qty"])
-            risk_usd = float(row.get("risk_usd") or 0.0)
+            risk_usd = _f(row.get("risk_usd"))
             sgn = 1 if row["side"] == "LONG" else -1
             gross = sgn * (live_price - entry) * qty
             fees = 2 * (qty * entry * fee_pct + fee_usd)
@@ -612,7 +828,7 @@ def mark_exchange_trades_panicked(symbol: str, live_price: float, risk_cfg: dict
             row["exit_time_utc"] = now_str
             row["pnl_usd"] = f"{net_pnl:.2f}"
             row["r_multiple"] = f"{r_mult:.2f}"
-            row["autopsy_tag"] = "TIME_OR_MANUAL"
+            _apply_verdicts(row)
             count += 1
             total_pnl += net_pnl
     if count:
@@ -620,8 +836,21 @@ def mark_exchange_trades_panicked(symbol: str, live_price: float, risk_cfg: dict
     return count, round(total_pnl, 2)
 
 
-def compute_stats(initial_capital: float = 50.0) -> tuple[dict, dict]:
-    rows = [r for r in _read_rows(TRADES_FILE) if r.get("status") != "OPEN"]
+def _match_mode(row: dict, mode_filter: str | None) -> bool:
+    if not mode_filter or mode_filter.lower() == "all":
+        return True
+    mf = mode_filter.lower()
+    em = (row.get("exec_mode") or "").lower()
+    if mf == "paper":
+        return em in ("", "paper")
+    return em == mf
+
+
+def compute_stats(initial_capital: float = 50.0, mode_filter: str | None = None) -> tuple[dict, dict]:
+    rows = [
+        r for r in _read_rows(TRADES_FILE)
+        if r.get("status") != "OPEN" and _match_mode(r, mode_filter)
+    ]
     overall = {
         "n": 0, "wins": 0, "losses": 0, "be": 0, "gw": 0.0, "gl": 0.0,
         "max_streak": 0, "tp": 0, "sl": 0, "other": 0, "total_r": 0.0, "net": 0.0,
@@ -631,8 +860,8 @@ def compute_stats(initial_capital: float = 50.0) -> tuple[dict, dict]:
     cur_streak = 0
 
     for r in rows:
-        pnl = float(r.get("pnl_usd") or 0.0)
-        rm = float(r.get("r_multiple") or 0.0)
+        pnl = _f(r.get("pnl_usd"))
+        rm = _f(r.get("r_multiple"))
         st = r.get("status", "")
         overall["n"] += 1
         overall["total_r"] += rm
@@ -672,62 +901,229 @@ def compute_stats(initial_capital: float = 50.0) -> tuple[dict, dict]:
     return overall, by_trig
 
 
-def compute_autopsy_report() -> str:
-    closed = [r for r in _read_rows(TRADES_FILE) if r.get("status") != "OPEN"]
+def _avg(vals: list[float]) -> float:
+    return sum(vals) / len(vals) if vals else 0.0
+
+
+def _manual_autopsy_report(closed: list[dict], mode_lbl: str = "ALL") -> str:
+    manual = [r for r in closed if "MANUAL" in r.get("status", "") or "PANIC" in r.get("status", "")]
+    if not manual:
+        return f"✋ <b>Manual Close Audit ({mode_lbl}):</b> No manual or panic closes logged yet."
+
+    ex_counts: dict[str, int] = {}
+    setup_counts: dict[str, int] = {}
+    effs, givebacks, deltas, actual_rs = [], [], [], []
+    for r in manual:
+        ev = r.get("exit_verdict") or "PENDING_4H"
+        sv = r.get("setup_verdict") or "PENDING_4H"
+        ex_counts[ev] = ex_counts.get(ev, 0) + 1
+        setup_counts[sv] = setup_counts.get(sv, 0) + 1
+        actual_rs.append(_f(r.get("r_multiple")))
+        if r.get("exit_eff_pct") != "":
+            effs.append(_f(r.get("exit_eff_pct")))
+        if r.get("giveback_r") != "":
+            givebacks.append(_f(r.get("giveback_r")))
+        if r.get("hold_delta_r") != "" and ev != "PENDING_4H" and r.get("post_first_hit") != "EXPIRED":
+            deltas.append(_f(r.get("hold_delta_r")))
+
+    lines = [
+        f"✋ <b>Manual Close Audit — {mode_lbl} ({len(manual)} trades)</b>",
+        f"• Realized: <b>{sum(actual_rs):+.2f}R</b> | Net Edge vs. Holding: <b>{sum(deltas):+.2f}R</b> ({len(deltas)} graded)",
+        f"• Avg Exit Eff: <b>{_avg(effs):.0f}%</b> | Avg Giveback: <b>{_avg(givebacks):.2f}R</b>",
+        "\n<b>Manual Exit Verdicts (Mutually Exclusive):</b>",
+    ]
+    for k, v in sorted(ex_counts.items(), key=lambda x: -x[1]):
+        lines.append(f"• <code>{k}</code>: <b>{v}</b> ({v / len(manual) * 100:.0f}%)")
+
+    lines.append("\n<b>Underlying Strategy Setup Verdicts:</b>")
+    for k, v in sorted(setup_counts.items(), key=lambda x: -x[1]):
+        lines.append(f"• <code>{k}</code>: <b>{v}</b>")
+
+    lines.append("\n<b>Recent Manual Closes:</b>")
+    for r in manual[-6:]:
+        tr = html.escape(str(r.get("trigger", "")))
+        ev = r.get("exit_verdict") or "PENDING_4H"
+        sv = r.get("setup_verdict") or "PENDING_4H"
+        dr = r.get("hold_delta_r") or "pending"
+        lines.append(
+            f"• <b>{r['side']}</b> <code>{tr}</code>: {_f(r.get('r_multiple')):+.2f}R (MFE {_f(r.get('mfe_r')):.2f}R) → <code>{ev}</code> | Setup: <code>{sv}</code> (Δ {dr}R)"
+        )
+    return "\n".join(lines)
+
+
+def _strategy_autopsy_report(closed: list[dict], strat_key: str, mode_lbl: str = "ALL") -> str:
+    key = strat_key.upper()
+    rows = [r for r in closed if (r.get("trigger") or "").split()[0].upper() == key]
+    if not rows:
+        return f"🔬 <b>Strategy Autopsy ({html.escape(key)} — {mode_lbl}):</b> No closed trades yet."
+
+    n = len(rows)
+    wins = [r for r in rows if _f(r.get("pnl_usd")) > 0]
+    losses = [r for r in rows if _f(r.get("pnl_usd")) < 0]
+    wr = len(wins) / n * 100.0
+    net_usd = sum(_f(r.get("pnl_usd")) for r in rows)
+    tot_r = sum(_f(r.get("r_multiple")) for r in rows)
+
+    sv_counts: dict[str, int] = {}
+    ev_counts: dict[str, int] = {}
+    for r in rows:
+        sv = r.get("setup_verdict") or r.get("autopsy_tag") or "PENDING_4H"
+        ev = r.get("exit_verdict") or "PENDING_4H"
+        sv_counts[sv] = sv_counts.get(sv, 0) + 1
+        ev_counts[ev] = ev_counts.get(ev, 0) + 1
+
+    lines = [
+        f"🔬 <b>Strategy Deep-Dive: <code>{html.escape(key)}</code> — {mode_lbl} ({n} trades)</b>",
+        f"• WR: <b>{wr:.1f}%</b> ({len(wins)}W/{len(losses)}L) | Net: <b>${net_usd:+.2f}</b> | Total: <b>{tot_r:+.2f}R</b> (Avg {tot_r / n:+.2f}R)",
+        f"• Avg Bars: <b>{_avg([_f(r.get('bars_held')) for r in rows]):.1f}</b> | Exit Eff: <b>{_avg([_f(r.get('exit_eff_pct')) for r in rows if r.get('exit_eff_pct') != '']):.0f}%</b> | Giveback: <b>{_avg([_f(r.get('giveback_r')) for r in rows if r.get('giveback_r') != '']):.2f}R</b>",
+        "\n<b>1. Setup Verdicts (Strategy Quality Only):</b>",
+    ]
+    for k, v in sorted(sv_counts.items(), key=lambda x: -x[1]):
+        lines.append(f"• <code>{k}</code>: <b>{v}</b> ({v / n * 100:.0f}%)")
+
+    lines.append("\n<b>2. Exit Verdicts (Bot vs. Manual):</b>")
+    for k, v in sorted(ev_counts.items(), key=lambda x: -x[1]):
+        lines.append(f"• <code>{k}</code>: <b>{v}</b>")
+
+    win_mae = _avg([_f(r.get("mae_r")) for r in wins])
+    win_mfe = _avg([_f(r.get("mfe_r")) for r in wins])
+    los_mfe = _avg([_f(r.get("mfe_r")) for r in losses])
+    los_mae = _avg([_f(r.get("mae_r")) for r in losses])
+    lines.append(
+        f"\n<b>3. Excursion Profile:</b>\n"
+        f"• Wins: Avg MFE <b>{win_mfe:.2f}R</b> / MAE <b>{win_mae:.2f}R</b>\n"
+        f"• Losses: Avg MFE <b>{los_mfe:.2f}R</b> / MAE <b>{los_mae:.2f}R</b>"
+    )
+
+    wrong = [r for r in rows if r.get("setup_verdict") == "SETUP_WRONG_CALL"]
+    ctx_wins = [r for r in wins if r.get("entry_chop15")]
+    ctx_wrong = [r for r in wrong if r.get("entry_chop15")]
+    if ctx_wins or ctx_wrong:
+        lines.append("\n<b>4. Entry Regime (Chop / ADX / Score):</b>")
+        if ctx_wins:
+            lines.append(
+                f"• Wins ({len(ctx_wins)}): Chop <b>{_avg([_f(r['entry_chop15']) for r in ctx_wins]):.1f}</b> | "
+                f"ADX <b>{_avg([_f(r['entry_adx15']) for r in ctx_wins]):.1f}</b> | "
+                f"Score <b>{_avg([_f(r['score']) for r in ctx_wins]):.1f}/9</b>"
+            )
+        if ctx_wrong:
+            lines.append(
+                f"• Wrong Calls ({len(ctx_wrong)}): Chop <b>{_avg([_f(r['entry_chop15']) for r in ctx_wrong]):.1f}</b> | "
+                f"ADX <b>{_avg([_f(r['entry_adx15']) for r in ctx_wrong]):.1f}</b> | "
+                f"Score <b>{_avg([_f(r['score']) for r in ctx_wrong]):.1f}/9</b>"
+            )
+
+    lines.append("\n<b>Recent Trades:</b>")
+    for r in rows[-5:]:
+        sv = r.get("setup_verdict") or "PENDING"
+        ev = r.get("exit_verdict") or "PENDING"
+        lines.append(f"• {r['side']} ({r.get('score', '?')}/9): <b>{_f(r.get('r_multiple')):+.2f}R</b> | <code>{sv}</code> / <code>{ev}</code>")
+
+    return "\n".join(lines)
+
+
+def compute_autopsy_report(scope: str | None = None, mode_filter: str | None = None) -> str:
+    mf = (mode_filter or "all").lower()
+    sc = (scope or "all").strip()
+    if sc.lower() in ("vst", "paper", "live") and mf == "all":
+        mf = sc.lower()
+        sc = "all"
+
+    mode_lbl = mf.upper()
+    closed = [
+        r for r in _read_rows(TRADES_FILE)
+        if r.get("status") != "OPEN" and _match_mode(r, mf)
+    ]
     shadows = [r for r in _read_rows(SHADOW_FILE) if r.get("status") != "OPEN"]
+
+    if sc.lower() not in ("all", ""):
+        if sc.lower() == "manual":
+            return _manual_autopsy_report(closed, mode_lbl)
+        return _strategy_autopsy_report(closed, sc, mode_lbl)
+
     if not closed and not shadows:
-        return "🔬 <b>Autopsy:</b> No closed trades or shadow signals yet."
+        return f"🔬 <b>Autopsy ({mode_lbl}):</b> No closed trades or shadow signals yet."
 
-    lines = ["🔬 <b>Trade Autopsy Report</b>"]
+    lines = [f"🔬 <b>2-Axis Trade Autopsy — {mode_lbl}</b>"]
     if closed:
-        tags, by_trig = {}, {}
+        sv_tags: dict[str, int] = {}
+        ev_tags: dict[str, int] = {}
+        by_trig: dict[str, dict] = {}
+        bot_rows, man_rows = [], []
+
         for r in closed:
-            tag = r.get("autopsy_tag") or "PENDING"
-            tags[tag] = tags.get(tag, 0) + 1
+            sv = r.get("setup_verdict") or r.get("autopsy_tag") or "PENDING_4H"
+            ev = r.get("exit_verdict") or "PENDING_4H"
+            sv_tags[sv] = sv_tags.get(sv, 0) + 1
+            ev_tags[ev] = ev_tags.get(ev, 0) + 1
+
+            if "MANUAL" in r.get("status", "") or "PANIC" in r.get("status", ""):
+                man_rows.append(r)
+            else:
+                bot_rows.append(r)
+
             tr = (r.get("trigger") or "UNK").split()[0]
-            by_trig.setdefault(tr, {"r": [], "mfe": [], "bars": []})
-            by_trig[tr]["r"].append(float(r.get("r_multiple") or 0.0))
-            by_trig[tr]["mfe"].append(float(r.get("mfe_r") or 0.0))
-            by_trig[tr]["bars"].append(int(r.get("bars_held") or 0))
+            d = by_trig.setdefault(tr, {"r": [], "mfe": [], "mae": [], "sv": {}})
+            d["r"].append(_f(r.get("r_multiple")))
+            d["mfe"].append(_f(r.get("mfe_r")))
+            d["mae"].append(_f(r.get("mae_r")))
+            d["sv"][sv] = d["sv"].get(sv, 0) + 1
 
-        lines.append("<b>Diagnosis Breakdown:</b>")
-        for k, v in sorted(tags.items(), key=lambda x: -x[1]):
-            lines.append(f"• {k}: <b>{v}</b>")
+        lines.append("<b>1. Setup Verdicts (Strategy Quality Only):</b>")
+        for k, v in sorted(sv_tags.items(), key=lambda x: -x[1]):
+            lines.append(f"• <code>{k}</code>: <b>{v}</b>")
 
-        lines.append("\n<b>Trigger Efficiency (Avg R | MFE | Bars):</b>")
+        lines.append("\n<b>2. Exit Verdicts (Bot vs. Manual):</b>")
+        for k, v in sorted(ev_tags.items(), key=lambda x: -x[1]):
+            lines.append(f"• <code>{k}</code>: <b>{v}</b>")
+
+        bot_r = sum(_f(r.get("r_multiple")) for r in bot_rows)
+        man_r = sum(_f(r.get("r_multiple")) for r in man_rows)
+        man_deltas = [
+            _f(r.get("hold_delta_r")) for r in man_rows
+            if r.get("hold_delta_r") != "" and r.get("exit_verdict") != "PENDING_4H" and r.get("post_first_hit") != "EXPIRED"
+        ]
+        lines.append(
+            f"\n<b>3. Bot vs. Manual Split:</b>\n"
+            f"• Bot Exits ({len(bot_rows)}): <b>{bot_r:+.2f}R</b>\n"
+            f"• Manual Exits ({len(man_rows)}): <b>{man_r:+.2f}R</b> | Edge vs. Holding: <b>{sum(man_deltas):+.2f}R</b>"
+        )
+
+        lines.append("\n<b>4. By Strategy (Avg R | MFE/MAE | Top Verdict):</b>")
         for tr, d in by_trig.items():
-            avg_r = sum(d["r"]) / len(d["r"])
-            avg_mfe = sum(d["mfe"]) / len(d["mfe"])
-            avg_b = sum(d["bars"]) / len(d["bars"])
-            lines.append(f"• <b>{tr}</b> ({len(d['r'])}): {avg_r:+.2f}R | MFE {avg_mfe:.2f}R | {avg_b:.1f} bars")
+            top_sv = max(d["sv"].items(), key=lambda x: x[1])[0]
+            lines.append(
+                f"• <b>{html.escape(tr)}</b> ({len(d['r'])}): {_avg(d['r']):+.2f}R | "
+                f"{_avg(d['mfe']):.2f}/{_avg(d['mae']):.2f}R | <code>{top_sv}</code>"
+            )
+        lines.append("<i>Filter: /autopsy vst | /autopsy manual | /autopsy PB | /autopsy vst RB</i>")
 
     if shadows:
         window_beats, window_matches = 0, []
         for tr in closed:
             t_start = _parse_ts_ms(tr.get("timestamp_utc", ""))
             t_end = _parse_ts_ms(tr.get("exit_time_utc", "")) or (t_start + 900_000)
-            tr_r = float(tr.get("r_multiple") or 0.0)
+            tr_r = _f(tr.get("r_multiple"))
             peers = [
                 s for s in shadows
                 if (t_start - 900_000) <= _parse_ts_ms(s.get("timestamp_utc", "")) <= t_end
             ]
             if peers:
-                best_p = max(peers, key=lambda x: float(x.get("r_multiple") or 0.0))
-                worst_p = min(peers, key=lambda x: float(x.get("r_multiple") or 0.0))
-                bp_r = float(best_p.get("r_multiple") or 0.0)
-                wp_r = float(worst_p.get("r_multiple") or 0.0)
+                best_p = max(peers, key=lambda x: _f(x.get("r_multiple")))
+                worst_p = min(peers, key=lambda x: _f(x.get("r_multiple")))
+                bp_r, wp_r = _f(best_p.get("r_multiple")), _f(worst_p.get("r_multiple"))
                 if bp_r > tr_r:
                     window_beats += 1
                 window_matches.append(
-                    f"• Taken {tr['trigger']} ({tr_r:+.2f}R) vs. Best {best_p['trigger']} ({bp_r:+.2f}R) / Worst {worst_p['trigger']} ({wp_r:+.2f}R)"
+                    f"• Taken {html.escape(str(tr['trigger']))} ({tr_r:+.2f}R) vs. Best {html.escape(str(best_p['trigger']))} ({bp_r:+.2f}R) / Worst {html.escape(str(worst_p['trigger']))} ({wp_r:+.2f}R)"
                 )
 
-        best_sh = max(shadows, key=lambda x: float(x.get("r_multiple") or 0.0))
-        worst_sh = min(shadows, key=lambda x: float(x.get("r_multiple") or 0.0))
+        best_sh = max(shadows, key=lambda x: _f(x.get("r_multiple")))
+        worst_sh = min(shadows, key=lambda x: _f(x.get("r_multiple")))
         lines.append(
             f"\n👻 <b>Shadow Signals ({len(shadows)} closed):</b>\n"
-            f"• Overall Best: <b>{best_sh['trigger']}</b> ({float(best_sh.get('r_multiple') or 0.0):+.2f}R)\n"
-            f"• Overall Worst: <b>{worst_sh['trigger']}</b> ({float(worst_sh.get('r_multiple') or 0.0):+.2f}R)"
+            f"• Overall Best: <b>{html.escape(str(best_sh['trigger']))}</b> ({_f(best_sh.get('r_multiple')):+.2f}R)\n"
+            f"• Overall Worst: <b>{html.escape(str(worst_sh['trigger']))}</b> ({_f(worst_sh.get('r_multiple')):+.2f}R)"
         )
         if window_matches:
             lines.append(f"\n⚖️ <b>Same-Window Taken vs. Shadow</b> (outperformed {window_beats}/{len(window_matches)}x):")
@@ -736,20 +1132,24 @@ def compute_autopsy_report() -> str:
     return "\n".join(lines)
 
 
-def compute_session_heatmap() -> str:
-    closed = [r for r in _read_rows(TRADES_FILE) if r.get("status") != "OPEN"]
+def compute_session_heatmap(mode_filter: str | None = None) -> str:
+    mf = (mode_filter or "all").lower()
+    closed = [
+        r for r in _read_rows(TRADES_FILE)
+        if r.get("status") != "OPEN" and _match_mode(r, mf)
+    ]
     if not closed:
-        return "🕒 <b>Session Heatmap:</b> No closed trades yet."
+        return f"🕒 <b>Session Heatmap ({mf.upper()}):</b> No closed trades yet."
     sessions = {"Asia (00-08 UTC)": [], "London (08-16 UTC)": [], "NY (16-24 UTC)": []}
     for r in closed:
         try:
             ts = r["timestamp_utc"]
             hr = int(ts.split("T")[1].split(":")[0]) if "T" in ts else int(ts.split(" ")[1].split(":")[0])
             key = "Asia (00-08 UTC)" if hr < 8 else ("London (08-16 UTC)" if hr < 16 else "NY (16-24 UTC)")
-            sessions[key].append(float(r.get("r_multiple") or 0.0))
+            sessions[key].append(_f(r.get("r_multiple")))
         except Exception:
             continue
-    lines = ["🕒 <b>Session Win-Rate Heatmap</b>"]
+    lines = [f"🕒 <b>Session Win-Rate Heatmap — {mf.upper()}</b>"]
     for name, rs in sessions.items():
         if not rs:
             lines.append(f"• {name}: 0 trades")
