@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import time
+from datetime import datetime, timezone
 import pandas as pd
 
 import backtester
@@ -77,7 +78,6 @@ PRESETS: list[tuple[str, dict]] = [
     ("Shock ATR 2.5x", {"shock_atr_mult": 2.5}),
 ]
 
-# 3 * 3 * 3 * 2 * 2 = 108 configs
 DEFAULT_GRID: dict[str, list] = {
     "mtf_mode": ["Strict", "Dynamic", "Moderate"],
     "chop_max": [0.0, 58.0, 61.8],
@@ -154,6 +154,209 @@ def _slice_walk_forward(df15, df1h, df4h, df_btc, split_ratio: float):
     return (df15_is, df1h_is, df4h_is, df_btc_is), (df15_oos, df1h, df4h, df_btc)
 
 
+def _extract_gross(res: dict) -> tuple[float, float]:
+    """Recovers (gross_win, gross_loss) from backtest result for exact stitched OOS PF."""
+    if "gw" in res and "gl" in res:
+        return float(res["gw"]), float(res["gl"])
+    n = int(res.get("n", 0))
+    net = float(res.get("net", 0.0))
+    pf = float(res.get("pf", 0.0))
+    if n == 0:
+        return 0.0, 0.0
+    if pf >= 90.0:
+        return max(net, 0.0), 0.0
+    if pf <= 0.0:
+        return 0.0, abs(min(net, 0.0))
+    if abs(pf - 1.0) > 1e-6:
+        gl = net / (pf - 1.0)
+        gw = pf * gl
+        if gw >= 0.0 and gl >= 0.0:
+            return gw, gl
+    return max(net, 0.0), abs(min(net, 0.0))
+
+
+def _ts_md(ts_ms: int) -> str:
+    return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%m-%d")
+
+
+def _build_wf_windows(df15, df1h, df4h, df_btc, n_windows: int, is_oos_ratio: float, wf_type: str, warmup: int = 200):
+    usable = len(df15) - warmup
+    oos_len = int(usable / (is_oos_ratio + n_windows))
+    is_len = int(round(is_oos_ratio * oos_len))
+    if oos_len < 120 or is_len < 240:
+        raise SystemExit(
+            f"Not enough bars ({len(df15)}) for {n_windows} windows at {is_oos_ratio}:1 ratio. "
+            f"Use larger --days (e.g., --days 120 or --days 180) or fewer --wf-windows."
+        )
+
+    def _slice(eval_start: int, eval_end: int):
+        raw_start = max(0, eval_start - warmup)
+        d15 = df15.iloc[raw_start:eval_end].reset_index(drop=True)
+        s_ts = int(df15["ts"].iloc[eval_start])
+        e_ts = int(df15["ts"].iloc[eval_end - 1])
+        d1h = df1h[df1h["ts"] <= e_ts].reset_index(drop=True)
+        d4h = df4h[df4h["ts"] <= e_ts].reset_index(drop=True)
+        dbtc = df_btc[df_btc["ts"] <= e_ts].reset_index(drop=True) if df_btc is not None else None
+        span_days = max((e_ts - s_ts) / 86_400_000.0, 1.0)
+        return (d15, d1h, d4h, dbtc), s_ts, e_ts, span_days
+
+    windows = []
+    for w in range(n_windows):
+        is_eval_start = warmup if wf_type == "anchored" else (warmup + w * oos_len)
+        is_end = warmup + is_len + w * oos_len
+        oos_eval_start = is_end
+        oos_end = min(len(df15), oos_eval_start + oos_len)
+        if oos_end - oos_eval_start < 60:
+            break
+        windows.append({
+            "idx": w + 1,
+            "is": _slice(is_eval_start, is_end),
+            "oos": _slice(oos_eval_start, oos_end),
+        })
+    return windows
+
+
+def _wf_fitness(res: dict, metric: str) -> float:
+    n = int(res.get("n", 0))
+    if n <= 0:
+        return -999.0
+    pf = min(float(res.get("pf", 0.0)), 4.0)
+    exp_r = float(res.get("exp_r", 0.0))
+    net = float(res.get("net", 0.0))
+    dd = float(res.get("max_dd_pct", 0.0))
+    if metric == "pf":
+        return pf
+    if metric == "exp_r":
+        return exp_r
+    if metric == "net":
+        return net
+    # Default composite fitness: reward capped PF + expectancy, penalize DD
+    return pf * (1.0 + exp_r) - (dd / 40.0)
+
+
+def run_walkforward(
+    jobs: list[tuple[str, dict]],
+    full_data,
+    n_windows: int,
+    is_oos_ratio: float,
+    wf_type: str,
+    wf_metric: str,
+    min_is_trades: int,
+    out_path: str,
+) -> None:
+    windows = _build_wf_windows(*full_data, n_windows=n_windows, is_oos_ratio=is_oos_ratio, wf_type=wf_type)
+    is_optimizing = len(jobs) > 1
+    mode_desc = f"Rolling Optimization ({len(jobs)} candidates)" if is_optimizing else f"Frozen Regime Audit ({jobs[0][0]})"
+    print(f"[WF] {mode_desc} | {len(windows)} cycles | {wf_type} | IS:OOS = {is_oos_ratio}:1")
+
+    rows = []
+    tot_is_net = tot_is_days = tot_oos_net = tot_oos_days = 0.0
+    tot_oos_gw = tot_oos_gl = 0.0
+    tot_is_n = tot_oos_n = 0
+    tot_is_r_sum = tot_oos_r_sum = 0.0
+    worst_oos_dd = 0.0
+    prof_windows = 0
+
+    header = (
+        f"{'Win':>3}  {'OOS Dates':>11}  {'IS n/PF/Net$':>18}  {'OOS n/PF/Net$':>19}  "
+        f"{'OOS DD':>6}  {'WFE%':>7}  Selected Config"
+    )
+    print("\n" + header)
+    print("-" * len(header))
+
+    for win in windows:
+        is_data, is_s, is_e, is_days = win["is"]
+        oos_data, oos_s, oos_e, oos_days = win["oos"]
+
+        best_label, best_cfg, best_is = None, None, None
+        best_fit = -1e9
+        for label, cfg in jobs:
+            use_btc = cfg.get("strategy", {}).get("btc_mode", "Off") != "Off"
+            r_is = backtester.run_backtest(is_data[0], is_data[1], is_data[2], cfg, is_data[3] if use_btc else None)
+            fit = _wf_fitness(r_is, wf_metric) if int(r_is.get("n", 0)) >= min_is_trades else (-100.0 + float(r_is.get("net", 0.0)))
+            if best_is is None or fit > best_fit:
+                best_fit = fit
+                best_label, best_cfg, best_is = label, cfg, r_is
+
+        use_btc = best_cfg.get("strategy", {}).get("btc_mode", "Off") != "Off"
+        r_oos = backtester.run_backtest(oos_data[0], oos_data[1], oos_data[2], best_cfg, oos_data[3] if use_btc else None)
+
+        is_n = int(best_is.get("n", 0))
+        is_pf = float(best_is.get("pf", 0.0))
+        is_net = float(best_is.get("net", 0.0))
+        is_exp = float(best_is.get("exp_r", 0.0))
+        is_rate = is_net / is_days
+
+        oos_n = int(r_oos.get("n", 0))
+        oos_pf = float(r_oos.get("pf", 0.0))
+        oos_net = float(r_oos.get("net", 0.0))
+        oos_exp = float(r_oos.get("exp_r", 0.0))
+        oos_dd = float(r_oos.get("max_dd_pct", 0.0))
+        oos_rate = oos_net / oos_days
+        oos_gw, oos_gl = _extract_gross(r_oos)
+
+        # Guard against negative/zero IS denominator producing fake positive WFE
+        wfe_pct = (oos_rate / is_rate * 100.0) if is_rate > 0 else (0.0 if oos_rate <= 0 else 999.0)
+        wfe_str = f"{wfe_pct:>6.1f}%" if is_rate > 0 else "   N/A "
+
+        tot_is_net += is_net
+        tot_is_days += is_days
+        tot_oos_net += oos_net
+        tot_oos_days += oos_days
+        tot_oos_gw += oos_gw
+        tot_oos_gl += oos_gl
+        tot_is_n += is_n
+        tot_oos_n += oos_n
+        tot_is_r_sum += is_n * is_exp
+        tot_oos_r_sum += oos_n * oos_exp
+        worst_oos_dd = max(worst_oos_dd, oos_dd)
+        if oos_net > 0:
+            prof_windows += 1
+
+        dates_lbl = f"{_ts_md(oos_s)}..{_ts_md(oos_e)}"
+        is_col = f"{is_n:>3}/{min(is_pf, 99.0):>4.2f}/{is_net:>+7.2f}"
+        oos_col = f"{oos_n:>3}/{min(oos_pf, 99.0):>4.2f}/{oos_net:>+8.2f}"
+        print(f"{win['idx']:>3}  {dates_lbl:>11}  {is_col:>18}  {oos_col:>19}  {oos_dd:>5.1f}%  {wfe_str:>7}  {best_label}")
+
+        rows.append({
+            "window": win["idx"],
+            "is_start": _ts_md(is_s), "is_end": _ts_md(is_e), "is_days": round(is_days, 1),
+            "oos_start": _ts_md(oos_s), "oos_end": _ts_md(oos_e), "oos_days": round(oos_days, 1),
+            "is_n": is_n, "is_pf": round(is_pf, 2), "is_net": round(is_net, 2), "is_exp_r": round(is_exp, 3),
+            "oos_n": oos_n, "oos_pf": round(oos_pf, 2), "oos_net": round(oos_net, 2), "oos_exp_r": round(oos_exp, 3),
+            "oos_dd_pct": round(oos_dd, 1),
+            "wfe_pct": round(wfe_pct, 1) if is_rate > 0 else "",
+            "selected_config": best_label,
+        })
+
+    stitched_oos_pf = (tot_oos_gw / tot_oos_gl) if tot_oos_gl > 0 else (99.0 if tot_oos_gw > 0 else 0.0)
+    comp_is_rate = tot_is_net / max(tot_is_days, 1.0)
+    comp_oos_rate = tot_oos_net / max(tot_oos_days, 1.0)
+    comp_wfe = (comp_oos_rate / comp_is_rate * 100.0) if comp_is_rate > 0 else 0.0
+    avg_is_exp = tot_is_r_sum / max(tot_is_n, 1)
+    avg_oos_exp = tot_oos_r_sum / max(tot_oos_n, 1)
+    exp_wfe = (avg_oos_exp / avg_is_exp * 100.0) if avg_is_exp > 0 else 0.0
+    win_pct = prof_windows / max(len(windows), 1) * 100.0
+
+    print("-" * len(header))
+    print(f"STITCHED OOS COMPOSITE ({len(windows)} windows | {tot_oos_days:.0f} unseen days | {tot_oos_n} OOS trades):")
+    print(f"  Stitched OOS PF   : {stitched_oos_pf:.2f}  (target >= 1.20, ideal >= 1.50)")
+    print(f"  Total OOS Net     : ${tot_oos_net:+.2f}  (${comp_oos_rate:+.2f}/day vs IS ${comp_is_rate:+.2f}/day)")
+    print(f"  Weighted OOS ExpR : {avg_oos_exp:+.3f}R (vs IS {avg_is_exp:+.3f}R | ExpR WFE: {exp_wfe:.1f}%)")
+    print(f"  Composite WFE     : {comp_wfe:.1f}%  (pass >= 50%, strong >= 70%)")
+    print(f"  Profitable Windows: {prof_windows}/{len(windows)} ({win_pct:.0f}% | target >= 60%)")
+    print(f"  Worst Window DD   : {worst_oos_dd:.1f}%")
+
+    passed = (stitched_oos_pf >= 1.20) and (comp_wfe >= 50.0) and (win_pct >= 60.0)
+    print(f"  VERDICT           : {'PASS — Robust across rolling regimes' if passed else 'MIXED/FAIL — Review weak OOS windows before scaling'}")
+
+    with open(out_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+    print(f"\nWalk-Forward CSV exported to: {out_path}")
+
+
 def _format_label(overrides: dict) -> str:
     if not overrides:
         return "BASELINE"
@@ -218,25 +421,47 @@ def _print_row(prefix: str, r: dict) -> None:
         f"{r['net']:>+7.2f} {r['max_dd_pct']:>5.1f} {r['is_n']:>3}/{r['is_pf']:>4.2f} "
         f"{r['oos_n']:>3}/{min(r['oos_pf'], 99.0):>5.2f} {r['wrong_dir']:>4} {r['wick_out']:>4}  {r['name']}"
     )
-
+def _parse_override_val(raw: str):
+    low = raw.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    try:
+        return int(raw)
+    except ValueError:
+        pass
+    try:
+        return float(raw)
+    except ValueError:
+        return raw
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SOL-MTF Extensive Multi-Config Backtester & Walk-Forward Sweeper")
-    parser.add_argument("--mode", choices=["presets", "grid", "compare"], default="presets")
-    parser.add_argument("--days", type=int, default=60, help="Historical days to fetch/cache (e.g., 30, 60, 90)")
-    parser.add_argument("--split", type=float, default=0.7, help="In-Sample split ratio (0 to disable walk-forward)")
+    parser = argparse.ArgumentParser(description="SOL-MTF Multi-Config Backtester & Rolling Walk-Forward Engine")
+    parser.add_argument("--mode", choices=["presets", "grid", "compare", "wf"], default="presets")
+    parser.add_argument("--days", type=int, default=90, help="Historical days to fetch/cache (e.g., 60, 90, 150)")
+    parser.add_argument("--split", type=float, default=0.7, help="Single IS split ratio for presets/grid/compare")
+    parser.add_argument("--wf-windows", type=int, default=5, help="Sequential OOS windows for --mode wf")
+    parser.add_argument("--wf-ratio", type=float, default=3.0, help="IS:OOS length ratio for --mode wf (default 3.0)")
+    parser.add_argument("--wf-type", choices=["rolling", "anchored"], default="rolling")
+    parser.add_argument("--wf-metric", choices=["score", "pf", "exp_r", "net"], default="score")
+    parser.add_argument("--min-is-trades", type=int, default=15, help="Min IS trades when optimizing inside --mode wf")
     parser.add_argument("--min-trades", type=int, default=8, help="Minimum total trades required for ranking")
-    parser.add_argument("--min-oos-trades", type=int, default=3, help="Minimum OOS trades required when walk-forward is enabled")
+    parser.add_argument("--min-oos-trades", type=int, default=3, help="Minimum OOS trades required when split is enabled")
     parser.add_argument("--sort", choices=["score", "oos_pf", "oos_exp_r", "pf", "exp_r", "net"], default="score")
     parser.add_argument("--top", type=int, default=20, help="Rows to print in console")
     parser.add_argument("--grid", type=str, default="", help="Optional path to custom JSON parameter grid")
-    parser.add_argument("--configs", nargs="*", default=[], help="Config JSON paths for --mode compare")
+    parser.add_argument("--configs", nargs="*", default=[], help="Config JSON paths for --mode compare or wf")
+    parser.add_argument("--symbol", type=str, default="", help="Override trading symbol (e.g., ETH-USDT, BTC-USDT)")
+    parser.add_argument("--override", nargs="*", default=[], help="Inline key=val overrides for frozen wf (e.g. max_bars=48)")
     parser.add_argument("--refresh", action="store_true", help="Ignore disk cache and re-download BingX candles")
     parser.add_argument("--out", type=str, default="sweep_results.csv", help="CSV output path")
     args = parser.parse_args()
 
     with open(CONFIG_FILE, "r", encoding="utf-8") as f:
         base_cfg = json.load(f)
+    if args.symbol:
+        base_cfg["symbols"] = [args.symbol.upper()]
 
     jobs: list[tuple[str, dict]] = []
     if args.mode == "presets":
@@ -259,11 +484,47 @@ def main() -> None:
         for path in args.configs:
             with open(path, "r", encoding="utf-8") as f:
                 jobs.append((os.path.basename(path), json.load(f)))
+    elif args.mode == "wf":
+        if args.grid:
+            with open(args.grid, "r", encoding="utf-8") as f:
+                grid_spec = json.load(f)
+            keys = list(grid_spec.keys())
+            jobs.append(("BASELINE", copy.deepcopy(base_cfg)))
+            for vals in itertools.product(*(grid_spec[k] for k in keys)):
+                ov = dict(zip(keys, vals))
+                jobs.append((_format_label(ov), apply_overrides(base_cfg, ov)))
+        elif args.configs:
+            for path in args.configs:
+                with open(path, "r", encoding="utf-8") as f:
+                    jobs.append((os.path.basename(path), json.load(f)))
+        elif args.override:
+            ov = {}
+            for item in args.override:
+                k, v = item.split("=", 1)
+                ov[k.strip()] = _parse_override_val(v.strip())
+            jobs.append((_format_label(ov), apply_overrides(base_cfg, ov)))
+        else:
+            sym_lbl = base_cfg.get("symbols", ["SOL-USDT"])[0]
+            jobs.append((f"BASELINE ({sym_lbl})", copy.deepcopy(base_cfg)))
 
     need_btc = any(c.get("strategy", {}).get("btc_mode", "Off") != "Off" for _, c in jobs)
     t0 = time.time()
     full_data = load_dataset(base_cfg, args.days, need_btc=need_btc, refresh=args.refresh)
     print(f"[DATA] Loaded {len(full_data[0])} 15m bars ({args.days}d) in {time.time() - t0:.1f}s")
+
+    out_path = os.path.join(BASE_DIR, args.out)
+    if args.mode == "wf":
+        run_walkforward(
+            jobs=jobs,
+            full_data=full_data,
+            n_windows=args.wf_windows,
+            is_oos_ratio=args.wf_ratio,
+            wf_type=args.wf_type,
+            wf_metric=args.wf_metric,
+            min_is_trades=args.min_is_trades,
+            out_path=out_path,
+        )
+        return
 
     is_data = oos_data = None
     if 0.3 <= args.split <= 0.85:
@@ -282,7 +543,6 @@ def main() -> None:
     if not results:
         raise SystemExit("No configurations evaluated.")
 
-    out_path = os.path.join(BASE_DIR, args.out)
     with open(out_path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(results[0].keys()))
         w.writeheader()
