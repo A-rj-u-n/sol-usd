@@ -188,9 +188,8 @@ def send_telegram(message: str, reply_markup: dict | None = None, state: dict | 
             last_mid = r.json().get("result", {}).get("message_id")
             _track_msg_id(state, last_mid)
     except Exception as e:
-        print(f"[SEND TELEGRAM EXC] {e}")
+        print(f"[SEND TELEGRAM EXC] {type(e).__name__}")
     return last_mid
-
 
 def send_photo(png_buf, caption: str = "", state: dict | None = None) -> int | None:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
@@ -734,7 +733,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
         r.raise_for_status()
         updates = r.json().get("result", [])
     except Exception as e:
-        print(f"[GETUPDATES ERR] {e}")
+        print(f"[GETUPDATES ERR] {type(e).__name__}")
         return False, state_changed
 
     for upd in updates:
