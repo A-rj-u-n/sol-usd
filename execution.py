@@ -244,6 +244,7 @@ def place_bracket_order(
     risk_cfg = config.get("risk", {})
     leverage = int(risk_cfg.get("leverage", 10))
 
+    maker_tp = bool(risk_cfg.get("maker_tp", False))
     pos_side = sig["side"].upper()  # "LONG" or "SHORT"
     order_side = "BUY" if pos_side == "LONG" else "SELL"
 
@@ -265,7 +266,7 @@ def place_bracket_order(
         "workingType": "MARK_PRICE",
     }
     tp_obj = {
-        "type": "TAKE_PROFIT_MARKET",
+        "type": "TAKE_PROFIT" if maker_tp else "TAKE_PROFIT_MARKET",
         "stopPrice": tp_px,
         "price": tp_px,
         "workingType": "MARK_PRICE",

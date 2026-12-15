@@ -49,7 +49,13 @@
     "tp1_pct": 60,
     "tp2_r": 2.5,
     "be_buf": 0.1,
-    "trail_mult": 2.0
+    "trail_mult": 2.0,
+    "sizing_mode": "percent",
+    "risk_pct": 5.0,
+    "margin_pct": 60.0,
+    "maker_tp": true,
+    "maker_fee_pct": 0.02,
+    "use_live_commission_rate": true
   },
   "strategy": {
     "enabled_triggers": ["PB", "BO", "ST", "MC", "RB", "SW"],
@@ -108,6 +114,23 @@
     "mode": "vst",
     "test_only": false
   },
+  
+ "regime": {
+    "chop_mode": "half_size",
+    "adx_len": 14,
+    "er_len": 12,
+    "adx_trend": 25.0,
+    "er_trend": 0.35,
+    "adx_chop": 15.0,
+    "er_chop": 0.18,
+    "min_dwell_bars": 2,
+    "chop_risk_mult": 0.75,
+    "chop_overrides": {
+      "rr_fixed": 1.25,
+      "atr_rank_hi": 75.0,
+      "enabled_triggers": ["PB", "BO", "MC", "SW"]
+    }
+  }, 
 
   "api": {
     "bingx_base_url": "https://open-api.bingx.com",

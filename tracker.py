@@ -8,6 +8,7 @@ import pandas as pd
 import bingx_api
 import execution
 import indicators
+import market_specs
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TRADES_FILE = os.path.join(BASE_DIR, "trades.csv")
@@ -486,8 +487,17 @@ def reconcile_exchange_trades(
             tk_px = bingx_api.fetch_live_ticker(symbol).get("price")
             exit_price = float(tk_px) if tk_px else (float(row["sl"]) if exit_status == "SL_HIT" else float(row["tp2"]))
 
-        if hist_pnl is not None:
-            net_pnl = hist_pnl
+        inc = market_specs.fetch_trade_realized_fees(
+            symbol,
+            max(0, entry_ts_ms - 5000),
+            exit_ts_ms + 5000,
+            mode=row.get("exec_mode", "live"),
+        )
+        if inc.get("ok") and abs(float(inc.get("realized_pnl_usd", 0.0))) > 0:
+            net_pnl = float(inc["net_usd"])
+        elif hist_pnl is not None:
+            inc_adj = (float(inc["fee_usd"]) + float(inc["funding_usd"])) if inc.get("ok") else 0.0
+            net_pnl = hist_pnl + inc_adj
         else:
             sgn = 1 if is_long else -1
             gross = sgn * (exit_price - entry) * qty
@@ -859,6 +869,15 @@ def compute_stats(initial_capital: float = 50.0, mode_filter: str | None = None)
     by_trig = {k: {"n": 0, "wins": 0, "gw": 0.0, "gl": 0.0} for k in trig_keys}
     cur_streak = 0
 
+    overall = {
+        "n": 0, "wins": 0, "losses": 0, "be": 0, "gw": 0.0, "gl": 0.0,
+        "max_streak": 0, "max_win_streak": 0, "tp": 0, "sl": 0, "other": 0, "total_r": 0.0, "net": 0.0,
+    }
+    trig_keys = ["PB", "BO", "ST", "MC", "RV", "SQ", "AV", "RB", "SW", "NC_LONG", "NC_SHORT", "SW_LONG", "SW_SHORT"]
+    by_trig = {k: {"n": 0, "wins": 0, "gw": 0.0, "gl": 0.0} for k in trig_keys}
+    cur_streak = 0
+    cur_win_streak = 0
+
     for r in rows:
         pnl = _f(r.get("pnl_usd"))
         rm = _f(r.get("r_multiple"))
@@ -869,9 +888,12 @@ def compute_stats(initial_capital: float = 50.0, mode_filter: str | None = None)
             overall["wins"] += 1
             overall["gw"] += pnl
             cur_streak = 0
+            cur_win_streak += 1
+            overall["max_win_streak"] = max(overall["max_win_streak"], cur_win_streak)
         elif pnl < 0:
             overall["losses"] += 1
             overall["gl"] += -pnl
+            cur_win_streak = 0
             cur_streak += 1
             overall["max_streak"] = max(overall["max_streak"], cur_streak)
         else:

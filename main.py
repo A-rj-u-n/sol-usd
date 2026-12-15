@@ -14,6 +14,8 @@ import bingx_api
 import charting
 import execution
 import indicators
+import market_specs
+import regime
 import telegram_bot
 import tracker
 
@@ -49,12 +51,13 @@ def load_state(initial_capital: float = 50.0, notify_heartbeat: bool = True) -> 
             "shock_pause_until_ts": 0, "shock_allow_sw": False, "last_shock_bar_ts": 0,
             "macro_warned_event": None, "tracked_msg_ids": [],
             "pending_ai_signals": {}, "proximity_alerted": [],
+            "regime_state": "TREND", "regime_risk_mult": 1.0,
         },
     )
     for k, dv in [
         ("consecutive_losses", 0), ("shock_pause_until_ts", 0), ("shock_allow_sw", False),
         ("last_shock_bar_ts", 0), ("tracked_msg_ids", []), ("pending_ai_signals", {}),
-        ("proximity_alerted", []),
+        ("proximity_alerted", []), ("regime_state", "TREND"), ("regime_risk_mult", 1.0),
     ]:
         st.setdefault(k, dv)
 
@@ -324,6 +327,18 @@ def run_once() -> None:
         btc_dir = indicators.compute_htf_context(df_btc, strat_cfg.get("htf_fast", 20), strat_cfg.get("htf_slow", 50))["dir"]
         time.sleep(spacing)
 
+    if risk_cfg.get("use_live_commission_rate", True):
+        live_comm = market_specs.get_live_commission_rates(exec_cfg.get("mode", "live"))
+        risk_cfg["fee_pct_side"] = float(live_comm["taker_pct"])
+        risk_cfg["maker_fee_pct"] = float(live_comm["maker_pct"])
+
+    if exec_cfg.get("enabled", False) and risk_cfg.get("sizing_mode") == "percent":
+        bal_res = execution.get_balance_summary(exec_cfg)
+        if bal_res.get("ok"):
+            live_eq = float((bal_res.get("data") or {}).get("equity") or 0.0)
+            if live_eq > 0:
+                state["equity"] = round(live_eq, 2)
+
     for symbol in config.get("symbols", ["SOL-USDT"]):
         df_15m = bingx_api.fetch_klines(symbol, tf_cfg["entry"], limits.get("15m", 1000), api_cfg)
         bar_ts = int(df_15m["ts"].iloc[-1])
@@ -360,8 +375,39 @@ def run_once() -> None:
         df_4h = bingx_api.fetch_klines(symbol, tf_cfg["htf_2"], limits.get("4h", 300), api_cfg)
         ctx2 = indicators.compute_htf_context(df_4h, strat_cfg.get("htf_fast", 20), strat_cfg.get("htf_slow", 50))
 
+        reg_cfg = config.get("regime", {})
+        chop_mode = reg_cfg.get("chop_mode", "off")
+        prev_regime = state.get("regime_state", "TREND")
+        reg_series = regime.compute_4h_regime_series(df_4h, reg_cfg)
+        cur_regime = str(reg_series["state"][-1]) if len(reg_series["state"]) else "TREND"
+        cur_adx4 = float(reg_series["adx"][-1]) if len(reg_series["adx"]) else 0.0
+        cur_er4 = float(reg_series["er"][-1]) if len(reg_series["er"]) else 0.0
+
+        state["regime_state"] = cur_regime
+        state["regime_risk_mult"] = (
+            float(reg_cfg.get("chop_risk_mult", 0.75))
+            if (chop_mode in ("half_size", "profile") and cur_regime == "CHOP")
+            else 1.0
+        )
+
+        if chop_mode != "off" and cur_regime != prev_regime:
+            telegram_bot.send_telegram(
+                f"🧭 <b>4H REGIME SHIFT — {symbol}</b>\n"
+                f"State: <b>{prev_regime} → {cur_regime}</b> (Mode: <code>{chop_mode}</code>)\n"
+                f"4h ADX: <b>{cur_adx4:.1f}</b> | 4h ER: <b>{cur_er4:.2f}</b> | Size Mult: <b>{state['regime_risk_mult']:.2f}x</b>",
+                state=state,
+            )
+
+        if chop_mode == "pause" and cur_regime == "CHOP":
+            print(f"[{now_str}] {symbol} | 4h Regime CHOP pause active (ADX4={cur_adx4:.1f}, ER4={cur_er4:.2f}).")
+            save_json(STATE_FILE, state)
+            continue
+
         res = indicators.evaluate_bar(df_15m, ctx1, ctx2, btc_dir, config, state["equity"], state)
         ctx = res["context"]
+        ctx["regime_state"] = cur_regime
+        ctx["adx4"] = round(cur_adx4, 1)
+        ctx["er4"] = round(cur_er4, 2)
         state["last_context"] = ctx
         save_json(STATE_FILE, state)
 

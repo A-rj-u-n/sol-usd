@@ -38,6 +38,10 @@ def _parse_bool(v: str) -> bool:
 SETTINGS_SCHEMA = {
     "margin_usd":               ("risk", "margin_usd", float, lambda x: 1 <= x <= 10000, "Margin per trade ($)", True),
     "risk_usd":                 ("risk", "risk_usd", float, lambda x: 0.5 <= x <= 5000, "Max loss per trade ($)", True),
+    "sizing_mode":              ("risk", "sizing_mode", str, lambda x: x in ("fixed", "percent"), "fixed | percent", True),
+    "risk_pct":                 ("risk", "risk_pct", float, lambda x: 0.25 <= x <= 25.0, "Equity risk % per trade", True),
+    "maker_tp":                 ("risk", "maker_tp", _parse_bool, lambda x: True, "Maker TP limit order (true|false)", True),
+    "chop_mode":                ("regime", "chop_mode", str, lambda x: x in ("off", "pause", "half_size", "profile"), "off|pause|half_size|profile", True),
     "leverage":                 ("risk", "leverage", int, lambda x: 1 <= x <= 50, "Leverage (1-50x)", True),
     "exit_mode":                ("risk", "exit_mode", str, lambda x: x in ("Fixed R:R", "Scaled"), "Fixed R:R | Scaled", True),
     "rr_fixed":                 ("risk", "rr_fixed", float, lambda x: 0.5 <= x <= 10.0, "Fixed R:R target", True),
@@ -481,13 +485,16 @@ def _status_view(config: dict, state: dict) -> tuple[str, dict]:
         shields.append("🛡️ Anti-Tilt 50%")
     shield_line = f"\n⚠️ <b>Guardrails:</b> {' | '.join(shields)}" if shields else ""
 
+    reg_st = state.get("regime_state", "TREND")
+    reg_mult = float(state.get("regime_risk_mult", 1.0))
+    sz_mode = config.get("risk", {}).get("sizing_mode", "fixed")
     refreshed_ist = datetime.now(_IST).strftime("%H:%M:%S IST")
     text = (
-        f"🤖 <b>SOL-MTF v5.3:</b> {'⏸ PAUSED' if paused else '✅ ACTIVE'} • <b>{_exec_badge(config)}</b>\n"
+        f"🤖 <b>SOL-MTF v6.0:</b> {'⏸ PAUSED' if paused else '✅ ACTIVE'} • <b>{_exec_badge(config)}</b>\n"
         f"💰 <b>{sym} Perp:</b> {px_line}\n"
         f"📈 <b>Trend 15m/1h/4h:</b> {_arrow(ctx.get('trend15', 0))} {_arrow(ctx.get('dir1', 0))} {_arrow(ctx.get('dir2', 0))} ({config['strategy'].get('mtf_mode', 'Strict')})\n"
         f"📊 <b>RSI:</b> {ctx.get('rsi15', 0):.0f}/{ctx.get('rsi1', 0):.0f}/{ctx.get('rsi2', 0):.0f} | <b>ADX:</b> {ctx.get('adx15', 0):.0f}/{ctx.get('adx1', 0):.0f}/{ctx.get('adx2', 0):.0f}\n"
-        f"🎯 <b>Scores:</b> L {ctx.get('scoreL', 0)}/9 • S {ctx.get('scoreS', 0)}/9 | <b>Regime:</b> {ctx.get('regime', '-')}\n"
+        f"🎯 <b>Scores:</b> L {ctx.get('scoreL', 0)}/9 • S {ctx.get('scoreS', 0)}/9 | <b>Regime:</b> {ctx.get('regime', '-')} (4h: <b>{reg_st}</b> {reg_mult:.2f}x | <code>{sz_mode}</code>)\n"
         f"{pos_block}{shield_line}\n"
         f"📅 <b>Today:</b> {state.get('alerts_today', 0)}/{config['risk']['max_trades_day']} tr • {state.get('losses_today', 0)}/{config['risk']['max_losses_day']} L • Eq: ${state.get('equity', 50.0):.2f}\n"
         f"🕒 <b>Updated:</b> <code>{refreshed_ist}</code>"
@@ -566,7 +573,7 @@ def _perf_view(config: dict, mode_filter: str = "all") -> tuple[str, dict]:
         f"• Trades: <b>{ov['n']}</b> ({ov['wins']}W / {ov['losses']}L / {ov['be']}BE)\n"
         f"• Win Rate: <b>{ov['wr']:.1f}%</b> | PF: <b>{ov['pf']:.2f}</b> | Exp: <b>{ov['exp_r']:+.2f}R</b>\n"
         f"• Net P&L: <b>${ov['net']:+.2f}</b> ({ov['net_pct']:+.1f}%) | Total: <b>{ov['total_r']:+.2f}R</b>\n"
-        f"• Exits (TP/SL/Other): <b>{ov['tp']}/{ov['sl']}/{ov['other']}</b> | Max Loss Streak: <b>{ov['max_streak']}</b>"
+        f"• Exits (TP/SL/Other): <b>{ov['tp']}/{ov['sl']}/{ov['other']}</b> | Best Win: <b>+{ov.get('max_win_streak', 0)}W</b> | Max Loss: <b>-{ov['max_streak']}L</b>"
     )
     return text, {
         "inline_keyboard": [

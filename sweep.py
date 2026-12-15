@@ -10,10 +10,12 @@ import pandas as pd
 
 import backtester
 import bingx_api
+import market_specs
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 CACHE_DIR = os.path.join(BASE_DIR, "bt_cache")
+WARMUP_BARS = 210  # Matches backtester.py start_i = max(210, lb100 + 2)
 
 KEY_SECTION = {
     # strategy
@@ -51,30 +53,39 @@ KEY_SECTION = {
     "cd_loss_opp": "risk",
     "max_bars": "risk",
     "max_cost_pct": "risk",
+    "sizing_mode": "risk",
+    "risk_pct": "risk",
+    "margin_pct": "risk",
+    "maker_tp": "risk",
+    "maker_fee_pct": "risk",
+    "use_live_commission_rate": "risk",
     # shock_and_ai
     "shock_atr_mult": "shock_and_ai",
     "shock_vol_mult": "shock_and_ai",
     "shock_pause_bars": "shock_and_ai",
+    # regime
+    "chop_mode": "regime",
+    "chop_risk_mult": "regime",
 }
 
 PRESETS: list[tuple[str, dict]] = [
     ("BASELINE (config.json)", {}),
+    ("4h Regime: pause in CHOP", {"regime.chop_mode": "pause"}),
+    ("4h Regime: half_size in CHOP", {"regime.chop_mode": "half_size"}),
+    ("4h Regime: profile switch in CHOP", {"regime.chop_mode": "profile"}),
+    ("Maker TP (0.02%)", {"risk.maker_tp": True}),
+    ("Compound 3% + Maker TP", {"risk.sizing_mode": "percent", "risk.risk_pct": 3.0, "risk.maker_tp": True}),
+    ("Pause + 3% Compound + Maker TP", {"regime.chop_mode": "pause", "risk.sizing_mode": "percent", "risk.risk_pct": 3.0, "risk.maker_tp": True}),
     ("Disable RB only", {"enabled_triggers": ["PB", "BO", "ST", "MC", "SW"]}),
     ("Disable SW only", {"enabled_triggers": ["PB", "BO", "ST", "MC", "RB"]}),
     ("Trend Only (no RB/SW)", {"enabled_triggers": ["PB", "BO", "ST", "MC"]}),
-    ("Add SQ + AV", {"enabled_triggers": ["PB", "BO", "ST", "MC", "RB", "SW", "SQ", "AV"]}),
     ("Chop filter 61.8", {"chop_max": 61.8}),
-    ("Chop filter 55.0", {"chop_max": 55.0}),
     ("MTF Dynamic", {"mtf_mode": "Dynamic"}),
-    ("MTF Dynamic + Chop 61.8", {"mtf_mode": "Dynamic", "chop_max": 61.8}),
-    ("MTF Moderate", {"mtf_mode": "Moderate"}),
-    ("RB lookback 35", {"rev_lookback": 35}),
     ("Min score 7", {"min_score": 7}),
     ("BTC not against", {"btc_mode": "BTC not against"}),
     ("Fixed RR 1.5", {"rr_fixed": 1.5}),
     ("Fixed RR 2.5", {"rr_fixed": 2.5}),
     ("BE at 1.0R", {"be_at_r": 1.0}),
-    ("Stop mode ATR 1.8x", {"stop_mode": "ATR", "sl_mult": 1.8}),
     ("Shock ATR 2.5x", {"shock_atr_mult": 2.5}),
 ]
 
@@ -95,8 +106,11 @@ def apply_overrides(base_cfg: dict, overrides: dict) -> dict:
     cfg = copy.deepcopy(base_cfg)
     for k, v in overrides.items():
         if "." in k:
-            sec, sub = k.split(".", 1)
-            cfg.setdefault(sec, {})[sub] = v
+            parts = k.split(".")
+            cur = cfg
+            for p in parts[:-1]:
+                cur = cur.setdefault(p, {})
+            cur[parts[-1]] = v
         elif k in KEY_SECTION:
             cfg.setdefault(KEY_SECTION[k], {})[k] = v
         else:
@@ -139,7 +153,7 @@ def load_dataset(config: dict, days: int, need_btc: bool, refresh: bool):
 
 
 def _slice_walk_forward(df15, df1h, df4h, df_btc, split_ratio: float):
-    if len(df15) < 400:
+    if len(df15) < WARMUP_BARS * 2:
         return None, None
     split_idx = int(len(df15) * split_ratio)
     split_ts = int(df15["ts"].iloc[split_idx])
@@ -149,7 +163,7 @@ def _slice_walk_forward(df15, df1h, df4h, df_btc, split_ratio: float):
     df4h_is = df4h[df4h["ts"] <= split_ts].reset_index(drop=True)
     df_btc_is = df_btc[df_btc["ts"] <= split_ts].reset_index(drop=True) if df_btc is not None else None
 
-    oos_start = max(0, split_idx - 200)
+    oos_start = max(0, split_idx - WARMUP_BARS)
     df15_oos = df15.iloc[oos_start:].reset_index(drop=True)
     return (df15_is, df1h_is, df4h_is, df_btc_is), (df15_oos, df1h, df4h, df_btc)
 
@@ -179,7 +193,7 @@ def _ts_md(ts_ms: int) -> str:
     return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%m-%d")
 
 
-def _build_wf_windows(df15, df1h, df4h, df_btc, n_windows: int, is_oos_ratio: float, wf_type: str, warmup: int = 200):
+def _build_wf_windows(df15, df1h, df4h, df_btc, n_windows: int, is_oos_ratio: float, wf_type: str, warmup: int = WARMUP_BARS):
     usable = len(df15) - warmup
     oos_len = int(usable / (is_oos_ratio + n_windows))
     is_len = int(round(is_oos_ratio * oos_len))
@@ -230,7 +244,6 @@ def _wf_fitness(res: dict, metric: str) -> float:
         return exp_r
     if metric == "net":
         return net
-    # Default composite fitness: reward capped PF + expectancy, penalize DD
     return pf * (1.0 + exp_r) - (dd / 40.0)
 
 
@@ -245,6 +258,9 @@ def run_walkforward(
     out_path: str,
 ) -> None:
     windows = _build_wf_windows(*full_data, n_windows=n_windows, is_oos_ratio=is_oos_ratio, wf_type=wf_type)
+    if not windows:
+        raise SystemExit("No valid walk-forward windows could be built from the dataset.")
+
     is_optimizing = len(jobs) > 1
     mode_desc = f"Rolling Optimization ({len(jobs)} candidates)" if is_optimizing else f"Frozen Regime Audit ({jobs[0][0]})"
     print(f"[WF] {mode_desc} | {len(windows)} cycles | {wf_type} | IS:OOS = {is_oos_ratio}:1")
@@ -255,6 +271,7 @@ def run_walkforward(
     tot_is_n = tot_oos_n = 0
     tot_is_r_sum = tot_oos_r_sum = 0.0
     worst_oos_dd = 0.0
+    best_win_streak = worst_loss_streak = 0
     prof_windows = 0
 
     header = (
@@ -294,8 +311,9 @@ def run_walkforward(
         oos_dd = float(r_oos.get("max_dd_pct", 0.0))
         oos_rate = oos_net / oos_days
         oos_gw, oos_gl = _extract_gross(r_oos)
+        best_win_streak = max(best_win_streak, int(r_oos.get("max_win_streak", 0)))
+        worst_loss_streak = max(worst_loss_streak, int(r_oos.get("max_loss_streak", 0)))
 
-        # Guard against negative/zero IS denominator producing fake positive WFE
         wfe_pct = (oos_rate / is_rate * 100.0) if is_rate > 0 else (0.0 if oos_rate <= 0 else 999.0)
         wfe_str = f"{wfe_pct:>6.1f}%" if is_rate > 0 else "   N/A "
 
@@ -325,6 +343,9 @@ def run_walkforward(
             "is_n": is_n, "is_pf": round(is_pf, 2), "is_net": round(is_net, 2), "is_exp_r": round(is_exp, 3),
             "oos_n": oos_n, "oos_pf": round(oos_pf, 2), "oos_net": round(oos_net, 2), "oos_exp_r": round(oos_exp, 3),
             "oos_dd_pct": round(oos_dd, 1),
+            "oos_win_strk": int(r_oos.get("max_win_streak", 0)),
+            "oos_loss_strk": int(r_oos.get("max_loss_streak", 0)),
+            "chop_bars_pct": float(r_oos.get("chop_bars_pct", 0.0)),
             "wfe_pct": round(wfe_pct, 1) if is_rate > 0 else "",
             "selected_config": best_label,
         })
@@ -345,16 +366,17 @@ def run_walkforward(
     print(f"  Weighted OOS ExpR : {avg_oos_exp:+.3f}R (vs IS {avg_is_exp:+.3f}R | ExpR WFE: {exp_wfe:.1f}%)")
     print(f"  Composite WFE     : {comp_wfe:.1f}%  (pass >= 50%, strong >= 70%)")
     print(f"  Profitable Windows: {prof_windows}/{len(windows)} ({win_pct:.0f}% | target >= 60%)")
-    print(f"  Worst Window DD   : {worst_oos_dd:.1f}%")
+    print(f"  Worst Window DD   : {worst_oos_dd:.1f}% | Window Streaks: +{best_win_streak}W / -{worst_loss_streak}L")
 
     passed = (stitched_oos_pf >= 1.20) and (comp_wfe >= 50.0) and (win_pct >= 60.0)
     print(f"  VERDICT           : {'PASS — Robust across rolling regimes' if passed else 'MIXED/FAIL — Review weak OOS windows before scaling'}")
 
-    with open(out_path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-        w.writeheader()
-        w.writerows(rows)
-    print(f"\nWalk-Forward CSV exported to: {out_path}")
+    if rows:
+        with open(out_path, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            w.writeheader()
+            w.writerows(rows)
+        print(f"\nWalk-Forward CSV exported to: {out_path}")
 
 
 def _format_label(overrides: dict) -> str:
@@ -362,7 +384,7 @@ def _format_label(overrides: dict) -> str:
         return "BASELINE"
     parts = []
     for k, v in overrides.items():
-        if k == "enabled_triggers":
+        if k.endswith("enabled_triggers") and isinstance(v, list):
             parts.append(f"trigs={'+'.join(v)}")
         else:
             parts.append(f"{k}={v}")
@@ -403,6 +425,8 @@ def evaluate_config(name: str, cfg: dict, full_data, is_data, oos_data) -> dict:
         "exp_r": round(exp_r, 3),
         "net": round(float(full.get("net", 0.0)), 2),
         "max_dd_pct": round(dd, 1),
+        "max_win_strk": int(full.get("max_win_streak", 0)),
+        "max_loss_strk": int(full.get("max_loss_streak", 0)),
         "is_n": is_n,
         "is_pf": round(is_pf, 2),
         "oos_n": oos_n,
@@ -421,12 +445,16 @@ def _print_row(prefix: str, r: dict) -> None:
         f"{r['net']:>+7.2f} {r['max_dd_pct']:>5.1f} {r['is_n']:>3}/{r['is_pf']:>4.2f} "
         f"{r['oos_n']:>3}/{min(r['oos_pf'], 99.0):>5.2f} {r['wrong_dir']:>4} {r['wick_out']:>4}  {r['name']}"
     )
+
+
 def _parse_override_val(raw: str):
     low = raw.lower()
     if low == "true":
         return True
     if low == "false":
         return False
+    if "," in raw:
+        return [x.strip() for x in raw.split(",") if x.strip()]
     try:
         return int(raw)
     except ValueError:
@@ -435,6 +463,15 @@ def _parse_override_val(raw: str):
         return float(raw)
     except ValueError:
         return raw
+
+
+def _parse_inline_overrides(items: list[str]) -> dict:
+    ov = {}
+    for item in items:
+        k, v = item.split("=", 1)
+        ov[k.strip()] = _parse_override_val(v.strip())
+    return ov
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="SOL-MTF Multi-Config Backtester & Rolling Walk-Forward Engine")
@@ -453,7 +490,7 @@ def main() -> None:
     parser.add_argument("--grid", type=str, default="", help="Optional path to custom JSON parameter grid")
     parser.add_argument("--configs", nargs="*", default=[], help="Config JSON paths for --mode compare or wf")
     parser.add_argument("--symbol", type=str, default="", help="Override trading symbol (e.g., ETH-USDT, BTC-USDT)")
-    parser.add_argument("--override", nargs="*", default=[], help="Inline key=val overrides for frozen wf (e.g. max_bars=48)")
+    parser.add_argument("--override", nargs="*", default=[], help="Inline key=val overrides (e.g. regime.chop_mode=pause)")
     parser.add_argument("--refresh", action="store_true", help="Ignore disk cache and re-download BingX candles")
     parser.add_argument("--out", type=str, default="sweep_results.csv", help="CSV output path")
     args = parser.parse_args()
@@ -463,49 +500,61 @@ def main() -> None:
     if args.symbol:
         base_cfg["symbols"] = [args.symbol.upper()]
 
+    inline_ov = _parse_inline_overrides(args.override) if args.override else {}
+
+    def _load_cfg_file(path: str) -> dict:
+        with open(path, "r", encoding="utf-8") as f:
+            c = json.load(f)
+        if args.symbol:
+            c["symbols"] = [args.symbol.upper()]
+        return apply_overrides(c, inline_ov) if inline_ov else c
+
     jobs: list[tuple[str, dict]] = []
     if args.mode == "presets":
+        run_base = apply_overrides(base_cfg, inline_ov) if inline_ov else base_cfg
         for label, ov in PRESETS:
-            jobs.append((label, apply_overrides(base_cfg, ov)))
+            jobs.append((label, apply_overrides(run_base, ov)))
     elif args.mode == "grid":
+        run_base = apply_overrides(base_cfg, inline_ov) if inline_ov else base_cfg
         grid_spec = DEFAULT_GRID
         if args.grid:
             with open(args.grid, "r", encoding="utf-8") as f:
                 grid_spec = json.load(f)
         keys = list(grid_spec.keys())
         combos = list(itertools.product(*(grid_spec[k] for k in keys)))
-        jobs.append(("BASELINE (config.json)", copy.deepcopy(base_cfg)))
+        jobs.append(("BASELINE (config.json)", copy.deepcopy(run_base)))
         for vals in combos:
             ov = dict(zip(keys, vals))
-            jobs.append((_format_label(ov), apply_overrides(base_cfg, ov)))
+            jobs.append((_format_label(ov), apply_overrides(run_base, ov)))
     elif args.mode == "compare":
         if not args.configs:
             raise SystemExit("Pass --configs config_a.json config_b.json for compare mode.")
         for path in args.configs:
-            with open(path, "r", encoding="utf-8") as f:
-                jobs.append((os.path.basename(path), json.load(f)))
+            jobs.append((os.path.basename(path), _load_cfg_file(path)))
     elif args.mode == "wf":
         if args.grid:
+            run_base = apply_overrides(base_cfg, inline_ov) if inline_ov else base_cfg
             with open(args.grid, "r", encoding="utf-8") as f:
                 grid_spec = json.load(f)
             keys = list(grid_spec.keys())
-            jobs.append(("BASELINE", copy.deepcopy(base_cfg)))
+            jobs.append(("BASELINE", copy.deepcopy(run_base)))
             for vals in itertools.product(*(grid_spec[k] for k in keys)):
                 ov = dict(zip(keys, vals))
-                jobs.append((_format_label(ov), apply_overrides(base_cfg, ov)))
+                jobs.append((_format_label(ov), apply_overrides(run_base, ov)))
         elif args.configs:
             for path in args.configs:
-                with open(path, "r", encoding="utf-8") as f:
-                    jobs.append((os.path.basename(path), json.load(f)))
-        elif args.override:
-            ov = {}
-            for item in args.override:
-                k, v = item.split("=", 1)
-                ov[k.strip()] = _parse_override_val(v.strip())
-            jobs.append((_format_label(ov), apply_overrides(base_cfg, ov)))
+                lbl = os.path.basename(path) + (f" + {_format_label(inline_ov)}" if inline_ov else "")
+                jobs.append((lbl, _load_cfg_file(path)))
+        elif inline_ov:
+            jobs.append((_format_label(inline_ov), apply_overrides(base_cfg, inline_ov)))
         else:
             sym_lbl = base_cfg.get("symbols", ["SOL-USDT"])[0]
             jobs.append((f"BASELINE ({sym_lbl})", copy.deepcopy(base_cfg)))
+
+    sym = base_cfg.get("symbols", ["SOL-USDT"])[0]
+    spec = market_specs.get_contract_spec(sym, refresh=args.refresh)
+    comm = market_specs.get_live_commission_rates(base_cfg.get("execution", {}).get("mode", "live"), refresh=args.refresh)
+    print(f"[SPEC] {sym} | mintick={spec['mintick']} | min_qty={spec['min_qty']} | fees ({comm['source']}): taker {comm['taker_pct']:.4f}% / maker {comm['maker_pct']:.4f}%")
 
     need_btc = any(c.get("strategy", {}).get("btc_mode", "Off") != "Off" for _, c in jobs)
     t0 = time.time()
@@ -530,7 +579,7 @@ def main() -> None:
     if 0.3 <= args.split <= 0.85:
         is_data, oos_data = _slice_walk_forward(*full_data, args.split)
         if is_data and oos_data:
-            print(f"[SPLIT] Walk-Forward: IS {int(args.split * 100)}% ({len(is_data[0])} bars) | OOS {int((1 - args.split) * 100)}% ({len(oos_data[0]) - 200} eval bars)")
+            print(f"[SPLIT] Walk-Forward: IS {int(args.split * 100)}% ({len(is_data[0])} bars) | OOS {int((1 - args.split) * 100)}% ({len(oos_data[0]) - WARMUP_BARS} eval bars)")
 
     results = []
     t_run = time.time()
