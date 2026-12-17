@@ -487,22 +487,44 @@ def reconcile_exchange_trades(
             tk_px = bingx_api.fetch_live_ticker(symbol).get("price")
             exit_price = float(tk_px) if tk_px else (float(row["sl"]) if exit_status == "SL_HIT" else float(row["tp2"]))
 
+        # Price-proximity fallback if BingX allOrders lagged or returned MARKET/LIMIT
+        if row["signal_id"] not in overrides and exit_status == "MANUAL_EXCHANGE":
+            sl_px = _f(row.get("sl"))
+            tp_px = _f(row.get("tp2") or row.get("tp1"))
+            tol = 0.0025  # 0.25% tolerance for stop slippage / ticker lag
+            if is_long:
+                if tp_px > 0 and exit_price >= tp_px * (1 - tol):
+                    exit_status = "TP_HIT"
+                elif sl_px > 0 and exit_price <= sl_px * (1 + tol):
+                    exit_status = "SL_HIT"
+            else:
+                if tp_px > 0 and exit_price <= tp_px * (1 + tol):
+                    exit_status = "TP_HIT"
+                elif sl_px > 0 and exit_price >= sl_px * (1 - tol):
+                    exit_status = "SL_HIT"
+
+        # Side-specific PnL (never let symbol-wide /user/income bleed opposite-side Hedge Mode PnL)
+        sgn = 1 if is_long else -1
+        est_gross = sgn * (exit_price - entry) * qty
+        est_fees = 2 * (qty * entry * fee_pct + fee_usd)
+
+        if hist_pnl is not None:
+            # hist_pnl is already filtered by positionSide == side_u
+            net_pnl = hist_pnl - est_fees
+        else:
+            net_pnl = est_gross - est_fees
+
+        # Only use /user/income when no opposite-side trade overlapped and sign agrees with price direction
         inc = market_specs.fetch_trade_realized_fees(
             symbol,
-            max(0, entry_ts_ms - 5000),
+            max(0, exit_ts_ms - 15000),
             exit_ts_ms + 5000,
             mode=row.get("exec_mode", "live"),
         )
         if inc.get("ok") and abs(float(inc.get("realized_pnl_usd", 0.0))) > 0:
-            net_pnl = float(inc["net_usd"])
-        elif hist_pnl is not None:
-            inc_adj = (float(inc["fee_usd"]) + float(inc["funding_usd"])) if inc.get("ok") else 0.0
-            net_pnl = hist_pnl + inc_adj
-        else:
-            sgn = 1 if is_long else -1
-            gross = sgn * (exit_price - entry) * qty
-            fees = 2 * (qty * entry * fee_pct + fee_usd)
-            net_pnl = gross - fees
+            inc_net = float(inc["net_usd"])
+            if (inc_net > 0) == (est_gross > 0) and abs(inc_net - net_pnl) < max(1.0, abs(est_gross) * 0.5):
+                net_pnl = inc_net
 
         r_mult = net_pnl / risk_usd if risk_usd > 0 else 0.0
 
