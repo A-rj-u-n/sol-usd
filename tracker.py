@@ -41,6 +41,8 @@ COLUMNS = [
     "planned_exit", "slip_r",
     # Shadow AI Risk Governor & BingX microstructure telemetry
     "ai_mult", "ai_reason", "spread_bps", "funding_rate", "mins_to_funding",
+    # Early Catcher runtime order & time-stop metadata
+    "entry_mode", "retest_ttl_bars", "time_stop_bars",
 ]
 
 
@@ -85,10 +87,19 @@ def _f(val, default: float = 0.0) -> float:
         return default
 
 
-def get_open_trades(symbol: str | None = None) -> list[dict]:
+def get_open_trades(symbol: str | None = None, include_pending: bool = False) -> list[dict]:
+    statuses = ("OPEN", "PENDING_LIMIT") if include_pending else ("OPEN",)
     return [
         r for r in _read_rows(TRADES_FILE)
-        if r.get("status") == "OPEN" and (symbol is None or r.get("symbol") == symbol)
+        if r.get("status") in statuses and (symbol is None or r.get("symbol") == symbol)
+    ]
+
+
+def get_open_shadow_trades(symbol: str, include_pending: bool = True) -> list[dict]:
+    statuses = ("OPEN", "PENDING_LIMIT") if include_pending else ("OPEN",)
+    return [
+        r for r in _read_rows(SHADOW_FILE)
+        if r.get("status") in statuses and r.get("symbol") == symbol
     ]
 
 
@@ -173,6 +184,14 @@ _PAIR_KEY_SECTION = {
     "chop_mode": "regime", "chop_risk_mult": "regime",
 }
 
+_EARLY_CATCHER_KEYS = {
+    "entry_mode", "retest_ttl_bars", "maker_fill_penetration_pct", "max_fee_to_r_pct",
+    "time_stop_bars", "sweep_lookback", "min_fvg_atr", "invert_window", "min_body_ratio",
+    "sl_buffer_atr", "squeeze_min_bars", "squeeze_atr_hi", "vol_mult", "sqz_min_body_ratio",
+    "sl_mode", "sqz_sl_buffer_atr", "speed_filter_on", "speed_atr_mult", "rs_btc_mode",
+    "rs_lookback", "regime_filter", "early_brain",
+}
+
 
 def get_configured_pairs(config: dict) -> dict[str, dict]:
     """
@@ -226,22 +245,37 @@ def get_pair_config(config: dict, symbol: str) -> dict:
     else:
         ex["enabled"] = False
 
-    # Apply nested or flat per-pair overrides (e.g., risk_pct, rr_fixed, min_score)
+    # Forward configured strategy into both strategy.name and early_catcher.strategy
+    strat_name = str(p_cfg.get("strategy") or cfg.get("strategy", {}).get("name") or "v6.1").strip().lower()
+    cfg.setdefault("strategy", {})["name"] = strat_name
+    cfg.setdefault("early_catcher", {})["strategy"] = strat_name
+
+    # Apply nested params/overrides and flat per-pair overrides (e.g., risk_pct, rr_fixed, time_stop_bars)
     ov_items: dict = {}
     if isinstance(p_cfg.get("overrides"), dict):
         ov_items.update(p_cfg["overrides"])
+    if isinstance(p_cfg.get("params"), dict):
+        ov_items.update(p_cfg["params"])
     for k, v in p_cfg.items():
-        if k not in ("mode", "strategy", "overrides", "confirmed_exec", "added_ts"):
+        if k not in ("mode", "strategy", "overrides", "params", "confirmed_exec", "added_ts"):
             ov_items[k] = v
 
     for k, v in ov_items.items():
-        if k in ("risk", "strategy", "regime", "shock_and_ai") and isinstance(v, dict):
+        if k in ("risk", "strategy", "regime", "shock_and_ai", "early_catcher") and isinstance(v, dict):
             cfg.setdefault(k, {}).update(v)
         elif "." in k:
             sec, sub = k.split(".", 1)
             cfg.setdefault(sec, {})[sub] = v
+        elif k in _EARLY_CATCHER_KEYS:
+            cfg.setdefault("early_catcher", {})[k] = v
+            if k == "time_stop_bars":
+                cfg.setdefault("risk", {})["max_bars"] = int(v)
+            elif k == "maker_fill_penetration_pct":
+                cfg.setdefault("risk", {})["maker_fill_penetration_pct"] = float(v)
         elif k in _PAIR_KEY_SECTION:
             cfg.setdefault(_PAIR_KEY_SECTION[k], {})[k] = v
+            if k == "rr_fixed":
+                cfg.setdefault("early_catcher", {})["rr_fixed"] = v
 
     return cfg
 
@@ -371,6 +405,9 @@ def _build_signal_row(
         "spread_bps": f"{float(ctx['spread_bps']):.2f}" if (ctx.get("spread_bps") is not None and ctx.get("spread_bps") != "") else "",
         "funding_rate": f"{float(ctx['funding_rate']):.5f}" if (ctx.get("funding_rate") is not None and ctx.get("funding_rate") != "") else "",
         "mins_to_funding": f"{float(ctx['mins_to_funding']):.1f}" if (ctx.get("mins_to_funding") is not None and ctx.get("mins_to_funding") != "") else "",
+        "entry_mode": str(sig.get("entry_mode") or ""),
+        "retest_ttl_bars": str(int(sig["retest_ttl_bars"])) if sig.get("retest_ttl_bars") else "",
+        "time_stop_bars": str(int(sig["time_stop_bars"])) if sig.get("time_stop_bars") else "",
     }
 
 
@@ -384,6 +421,7 @@ def log_signal(
     sl_order_id: str = "",
     tp_order_id: str = "",
     entry_wall_ts_ms: int = 0,
+    status_override: str = "",
 ) -> str:
     _ensure_file(TRADES_FILE)
     row = _build_signal_row(
@@ -391,6 +429,8 @@ def log_signal(
         exec_mode=exec_mode, order_id=order_id, ctx=ctx,
         sl_order_id=sl_order_id, tp_order_id=tp_order_id, entry_wall_ts_ms=entry_wall_ts_ms,
     )
+    if status_override:
+        row["status"] = status_override
     rows = _read_rows(TRADES_FILE)
     if any(r.get("signal_id") == row["signal_id"] for r in rows):
         return row["signal_id"]
@@ -402,6 +442,8 @@ def log_signal(
 def log_shadow_signal(sig: dict, symbol: str, bar_ts_ms: int, ctx: dict | None = None) -> str:
     _ensure_file(SHADOW_FILE)
     row = _build_signal_row(sig, symbol, bar_ts_ms, exec_mode="shadow", order_id="", ctx=ctx)
+    if str(sig.get("entry_mode", "")).lower() == "maker_retest":
+        row["status"] = "PENDING_LIMIT"
     rows = _read_rows(SHADOW_FILE)
     if any(r.get("signal_id") == row["signal_id"] for r in rows):
         return row["signal_id"]
@@ -735,7 +777,7 @@ def open_trade_with_execution(
     pos_side = sig["side"].upper()
 
     open_ex = [
-        t for t in get_open_trades(symbol)
+        t for t in get_open_trades(symbol, include_pending=True)
         if t.get("exec_mode") in ("vst", "live") and t.get("side", "").upper() == pos_side
     ]
     if open_ex:
@@ -743,7 +785,7 @@ def open_trade_with_execution(
             "ok": False,
             "mode": mode,
             "code": -10,
-            "msg": f"Same-side {sig['side']} already open on BingX ({open_ex[0]['signal_id']})",
+            "msg": f"Same-side {sig['side']} already open/pending on BingX ({open_ex[0]['signal_id']})",
         }
 
     req_sig = dict(sig)
@@ -764,10 +806,13 @@ def open_trade_with_execution(
     sub = res.get("submitted", {})
     entry_wall_ts_ms = int(time.time() * 1000)
 
+    is_maker_retest = str(sig.get("entry_mode", "taker")).lower() == "maker_retest"
     filled_qty = float(sub.get("qty") or sig["qty"])
     fill_px = float(order_data.get("avgPrice") or 0)
+    ord_status_u = str(order_data.get("status") or "").upper()
+    ord_exec_qty = float(order_data.get("executedQty") or 0)
 
-    if not test_only and order_id and fill_px <= 0:
+    if not test_only and order_id and fill_px <= 0 and not is_maker_retest:
         for att in range(3):
             time.sleep(0.4 * (att + 1))
             q_res = execution.get_order(symbol, order_id, exec_cfg)
@@ -786,6 +831,8 @@ def open_trade_with_execution(
     actual_sig["qty"] = filled_qty
     if fill_px > 0:
         actual_sig["entry"] = fill_px
+    elif is_maker_retest and sub.get("limit_px"):
+        actual_sig["entry"] = float(sub["limit_px"])
     if sub.get("sl"):
         actual_sig["sl"] = float(sub["sl"])
     if sub.get("tp"):
@@ -793,6 +840,28 @@ def open_trade_with_execution(
         if actual_sig.get("exit_mode") == "Fixed R:R":
             actual_sig["tp1"] = float(sub["tp"])
     actual_sig["risk_usd"] = round(filled_qty * abs(actual_sig["entry"] - actual_sig["sl"]), 2)
+
+    # Resting maker_retest LIMIT order (not yet filled on BingX): track as PENDING_LIMIT until filled or TTL expires
+    if is_maker_retest and not test_only and order_id and ord_status_u != "FILLED" and ord_exec_qty <= 0 and fill_px <= 0:
+        sig_id = log_signal(
+            actual_sig, symbol, bar_ts_ms,
+            exec_mode=mode, order_id=order_id, ctx=ctx,
+            entry_wall_ts_ms=entry_wall_ts_ms, status_override="PENDING_LIMIT",
+        )
+        return {
+            "ok": True,
+            "pending_limit": True,
+            "mode": mode,
+            "order_id": order_id,
+            "sl_order_id": "",
+            "tp_order_id": "",
+            "sl_verified": False,
+            "fallback_used": False,
+            "warning": "LIMIT order resting; SL/TP verification deferred until fill",
+            "signal_id": sig_id,
+            "sig": actual_sig,
+            "msg": "Pending LIMIT placed",
+        }
 
     sl_order_id = ""
     tp_order_id = ""
@@ -906,15 +975,78 @@ def reconcile_exchange_trades(
     risk_cfg = config.get("risk", {})
     overrides = status_override or {}
     rows = _read_rows(TRADES_FILE)
+    ex_pending = [
+        r for r in rows
+        if r.get("symbol") == symbol and r.get("status") == "PENDING_LIMIT" and r.get("exec_mode") in ("vst", "live")
+    ]
     ex_open = [
         r for r in rows
         if r.get("symbol") == symbol and r.get("status") == "OPEN" and r.get("exec_mode") in ("vst", "live")
     ]
+    if not ex_open and not ex_pending:
+        return []
+
+    modified = False
+    now_ms = int(time.time() * 1000)
+
+    for prow in ex_pending:
+        oid = str(prow.get("order_id") or "").strip()
+        if not oid:
+            continue
+        q_res = execution.get_order(symbol, oid, exec_cfg)
+        if not q_res.get("ok"):
+            continue
+        q_raw = q_res.get("data") or {}
+        od = q_raw.get("order", q_raw) if isinstance(q_raw, dict) else {}
+        ost = str(od.get("status") or "").upper()
+        exec_q = float(od.get("executedQty") or 0)
+        avg_p = float(od.get("avgPrice") or 0)
+        if ost == "FILLED" or exec_q > 0:
+            fill_entry = avg_p if avg_p > 0 else _f(prow.get("entry"))
+            fill_qty = exec_q if exec_q > 0 else _f(prow.get("qty"))
+            prow["entry"] = f"{fill_entry:.4f}"
+            prow["qty"] = f"{fill_qty:.4f}"
+            prow["risk_usd"] = f"{fill_qty * abs(fill_entry - _f(prow.get('sl'))):.2f}"
+            prow["status"] = "OPEN"
+            prow["bars_held"] = "0"
+            prow["entry_wall_ts_ms"] = str(now_ms)
+            prow["last_graded_ts"] = str(now_ms)
+            prow["timestamp_utc"] = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ver = _verify_or_repair_bracket(
+                symbol=symbol,
+                pos_side=str(prow.get("side", "LONG")).upper(),
+                filled_qty=fill_qty,
+                sl_px=_f(prow.get("sl")),
+                tp_px=_f(prow.get("tp2")),
+                signal_id=prow["signal_id"],
+                config=config,
+            )
+            prow["sl_order_id"] = ver.get("sl_order_id", "")
+            prow["tp_order_id"] = ver.get("tp_order_id", "")
+            ex_open.append(prow)
+            modified = True
+        elif ost in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED"):
+            prow["status"] = "TTL_EXPIRED"
+            modified = True
+        else:
+            p_ts = _parse_ts_ms(prow.get("timestamp_utc", ""))
+            ttl_b = max(1, int(_f(prow.get("retest_ttl_bars"), 2)))
+            elapsed_b = (now_ms - p_ts) // 900_000 if p_ts > 0 else 0
+            if elapsed_b >= ttl_b:
+                c_res = execution.cancel_order_by_id(symbol, oid, exec_cfg)
+                if c_res.get("ok"):
+                    prow["status"] = "TTL_EXPIRED"
+                    modified = True
+
     if not ex_open:
+        if modified:
+            _write_rows(rows, TRADES_FILE)
         return []
 
     pos_res = execution.get_open_positions(symbol, exec_cfg)
     if not pos_res.get("ok") or not isinstance(pos_res.get("data"), list):
+        if modified:
+            _write_rows(rows, TRADES_FILE)
         return []
 
     active_sides: dict[str, dict] = {}
@@ -930,12 +1062,16 @@ def reconcile_exchange_trades(
 
     need_close = [r for r in ex_open if r.get("side", "").upper() not in active_sides]
     if not need_close:
+        if modified:
+            _write_rows(rows, TRADES_FILE)
         return []
 
     hist_res = execution.get_position_history(symbol, limit=15, exec_cfg=exec_cfg)
     ord_res = execution.get_all_orders(symbol, limit=25, exec_cfg=exec_cfg)
     # Never fabricate exit prices or close rows on API failures (e.g., 109500 / 109421 / timeout)
     if not hist_res.get("ok") or not ord_res.get("ok"):
+        if modified:
+            _write_rows(rows, TRADES_FILE)
         return []
 
     hist_raw = hist_res.get("data") if isinstance(hist_res.get("data"), list) else []
@@ -951,8 +1087,6 @@ def reconcile_exchange_trades(
     maker_tp = bool(risk_cfg.get("maker_tp", False))
     fee_usd = float(risk_cfg.get("fee_usd_side", 0.0))
     closed_now: list[dict] = []
-    modified = False
-    now_ms = int(time.time() * 1000)
 
     for row in need_close:
         sig_id = row["signal_id"]
@@ -1043,8 +1177,9 @@ def reconcile_exchange_trades(
         # Side-specific PnL (exact exit fee leg honors maker_tp when TP_HIT)
         sgn = 1 if is_long else -1
         est_gross = sgn * (exit_price - entry) * qty
+        en_fee_pct = maker_fee_pct if row.get("entry_mode") == "maker_retest" else taker_fee_pct
         ex_fee_pct = maker_fee_pct if (exit_status == "TP_HIT" and maker_tp) else taker_fee_pct
-        est_fees = (qty * entry * taker_fee_pct) + (qty * exit_price * ex_fee_pct) + (2 * fee_usd)
+        est_fees = (qty * entry * en_fee_pct) + (qty * exit_price * ex_fee_pct) + (2 * fee_usd)
 
         if hist_pnl is not None:
             net_pnl = hist_pnl - est_fees
@@ -1337,6 +1472,9 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
     be_buf = risk_cfg.get("be_buf", 0.1) / 100.0
     trail_mult = risk_cfg.get("trail_mult", 2.0)
     fee_pct = risk_cfg.get("fee_pct_side", 0.05) / 100.0
+    maker_fee_pct = risk_cfg.get("maker_fee_pct", 0.02) / 100.0
+    maker_tp = bool(risk_cfg.get("maker_tp", False))
+    pen_pct = max(0.0, float(risk_cfg.get("maker_fill_penetration_pct", 0.0)))
     fee_usd = risk_cfg.get("fee_usd_side", 0.0)
     slip_px = risk_cfg.get("slip_ticks", 3) * risk_cfg.get("mintick", 0.001)
 
@@ -1377,9 +1515,54 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
                     row["adv_sel_3b_r"] = f"{sgn * (c3 - entry) / risk_dist:+.3f}"
                     modified = True
 
+        if row.get("status") == "PENDING_LIMIT" and not is_exchange:
+            entry_ts_ms = _parse_ts_ms(row["timestamp_utc"])
+            last_graded = int(row.get("last_graded_ts") or entry_ts_ms)
+            ttl_bars = max(1, int(_f(row.get("retest_ttl_bars"), 2)))
+            pending_bars = int(row.get("bars_held") or 0)
+            req_px = entry * (1.0 - pen_pct / 100.0) if is_long else entry * (1.0 + pen_pct / 100.0)
+            new_idx = df_15m.index[df_15m["ts"] > last_graded]
+            for idx in new_idx:
+                bar = df_15m.loc[idx]
+                bar_ts = int(bar["ts"])
+                high, low = float(bar["high"]), float(bar["low"])
+                pending_bars += 1
+                row["last_graded_ts"] = str(bar_ts)
+                row["bars_held"] = str(pending_bars)
+                modified = True
+
+                touched = (is_long and low <= req_px) or ((not is_long) and high >= req_px)
+                if touched:
+                    # Filled at limit price; check same-bar SL conservatively (disallow same-bar TP)
+                    sl_same_bar = (is_long and low <= sl) or ((not is_long) and high >= sl)
+                    if sl_same_bar:
+                        gross = sgn * (sl - entry) * qty
+                        fees = qty * entry * maker_fee_pct + qty * sl * fee_pct + 2 * fee_usd + slip_px * qty
+                        net_pnl = gross - fees
+                        r_mult = net_pnl / risk_usd if risk_usd > 0 else -1.0
+                        row["status"] = "SL_HIT"
+                        row["bars_held"] = "1"
+                        row["exit_price"] = f"{sl:.4f}"
+                        row["exit_time_utc"] = datetime.fromtimestamp(bar_ts / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        row["pnl_usd"] = f"{net_pnl:.2f}"
+                        row["r_multiple"] = f"{r_mult:.2f}"
+                        _populate_exit_slippage(row)
+                        _apply_verdicts(row)
+                        closed_now.append(dict(row))
+                    else:
+                        row["status"] = "OPEN"
+                        row["bars_held"] = "0"
+                        row["timestamp_utc"] = datetime.fromtimestamp(bar_ts / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        row["last_graded_ts"] = str(bar_ts)
+                    break
+                elif pending_bars >= ttl_bars:
+                    row["status"] = "TTL_EXPIRED"
+                    break
+
         if row.get("status") == "OPEN":
             entry_ts_ms = _parse_ts_ms(row["timestamp_utc"])
             last_graded = int(row.get("last_graded_ts") or entry_ts_ms)
+            row_max_bars = int(_f(row.get("time_stop_bars"), 0)) or max_bars
             fixed_mode = row.get("exit_mode", "Fixed R:R") == "Fixed R:R"
             tp1_done = row.get("tp1_hit", "0") == "1"
             be_done = row.get("be_done", "0") == "1"
@@ -1404,7 +1587,7 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
                 modified = True
 
                 if is_exchange:
-                    if max_bars > 0 and bars_held >= max_bars:
+                    if row_max_bars > 0 and bars_held >= row_max_bars:
                         events.append({
                             "type": "TIME_STOP_REQ",
                             "signal_id": row["signal_id"],
@@ -1467,7 +1650,7 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
                             sl = min(sl, entry * (1 - be_buf), close + a * trail_mult)
                             row["sl"] = f"{sl:.4f}"
 
-                if outcome is None and max_bars > 0 and bars_held >= max_bars:
+                if outcome is None and row_max_bars > 0 and bars_held >= row_max_bars:
                     outcome, exit_price = "TIME_STOP", close
 
                 if outcome is not None:
@@ -1475,7 +1658,12 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
                         gross = sgn * ((tp1 - entry) * qty * tp1_pct + (exit_price - entry) * qty * (1 - tp1_pct))
                     else:
                         gross = sgn * (exit_price - entry) * qty
-                    fees = 2 * (qty * entry * fee_pct + fee_usd + slip_px * qty)
+                    is_mk_en = row.get("entry_mode") == "maker_retest"
+                    en_fp = maker_fee_pct if is_mk_en else fee_pct
+                    ex_fp = maker_fee_pct if ("TP" in outcome and maker_tp) else fee_pct
+                    en_sl = 0.0 if is_mk_en else slip_px * qty
+                    ex_sl = 0.0 if ("TP" in outcome and maker_tp) else slip_px * qty
+                    fees = qty * entry * en_fp + qty * exit_price * ex_fp + 2 * fee_usd + en_sl + ex_sl
                     net_pnl = gross - fees
                     r_mult = net_pnl / risk_usd if risk_usd > 0 else 0.0
 

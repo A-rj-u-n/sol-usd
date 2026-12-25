@@ -6,9 +6,12 @@ import pandas as pd
 import pytest
 
 import backtester
+import execution
+import main
 import market_specs
 import regime
 import strategies
+import tracker
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -346,3 +349,314 @@ def test_two_brain_routing_and_unified_positions(monkeypatch):
     assert "early_ifvg" in res["by_brain"]
     assert res["by_brain"]["early_ifvg"]["n"] == 1
     assert res["n"] == sum(b["n"] for b in res["by_brain"].values())
+
+
+def test_hype_pair_config_and_evaluate_early_bar(monkeypatch):
+    cfg = _base_config()
+    pairs = tracker.get_configured_pairs(cfg)
+    assert pairs["SOL-USDT"]["mode"] == "vst"
+    assert pairs["SOL-USDT"]["strategy"] == "v6.1"
+    assert pairs["HYPE-USDT"]["mode"] == "shadow"
+    assert pairs["HYPE-USDT"]["strategy"] == "early_ifvg"
+
+    hype_cfg = tracker.get_pair_config(cfg, "HYPE-USDT")
+    assert hype_cfg["strategy"]["name"] == "early_ifvg"
+    assert hype_cfg["risk"]["max_bars"] == 6
+    assert hype_cfg["risk"]["rr_fixed"] == 1.6
+    assert hype_cfg["risk"]["risk_pct"] == 3.0
+    ec = strategies.get_early_cfg(hype_cfg)
+    assert ec["entry_mode"] == "maker_retest"
+    assert ec["retest_ttl_bars"] == 2
+    assert ec["time_stop_bars"] == 6
+    assert ec["max_fee_to_r_pct"] == 0.10
+
+    df = _make_base_15m(240, base_px=25.0, step_px=0.05)
+    fake_ifvg = [None] * len(df)
+    fake_ifvg[-1] = {
+        "brain": "early_ifvg", "side": "LONG", "trig": "IFVG",
+        "sl": float(df["close"].iloc[-1]) * 0.98, "rr_fixed": 1.6, "time_stop_bars": 6,
+        "entry_mode": "maker_retest", "limit_px": float(df["close"].iloc[-1]) * 0.999,
+        "retest_ttl_bars": 2, "max_fee_to_r_pct": 0.10, "is_rev": False,
+    }
+    monkeypatch.setattr(strategies, "generate_early_ifvg_signals", lambda *a, **kw: fake_ifvg)
+    out = strategies.evaluate_early_bar("HYPE-USDT", df, "CHOP", hype_cfg, 100.0, {})
+    assert out["signal"] is not None
+    assert out["signal"]["triggers"] == "IFVG"
+    assert out["signal"]["entry_mode"] == "maker_retest"
+    assert out["signal"]["retest_ttl_bars"] == 2
+    assert out["signal"]["time_stop_bars"] == 6
+    assert out["signal"]["risk_usd"] == pytest.approx(3.0, rel=0.02)
+
+    # Fee-to-risk gate blocks ultra-tight SL (0.2% vs 0.04% round trip => 0.20 > 0.10)
+    fake_ifvg[-1]["sl"] = fake_ifvg[-1]["limit_px"] * 0.998
+    out_fee_blk = strategies.evaluate_early_bar("HYPE-USDT", df, "CHOP", hype_cfg, 100.0, {})
+    assert out_fee_blk["signal"] is None
+    assert "FeeGate" in out_fee_blk["reason"]
+
+    # squeeze_ignition runtime path
+    sqz_cfg = copy.deepcopy(hype_cfg)
+    sqz_cfg["strategy"]["name"] = "squeeze_ignition"
+    sqz_cfg["early_catcher"]["strategy"] = "squeeze_ignition"
+    fake_sqz = [None] * len(df)
+    fake_sqz[-1] = {
+        "brain": "squeeze_ignition", "side": "SHORT", "trig": "SQZ_IG",
+        "sl": float(df["close"].iloc[-1]) * 1.02, "rr_fixed": 1.8, "time_stop_bars": 6,
+        "entry_mode": "taker", "limit_px": float(df["close"].iloc[-1]),
+        "retest_ttl_bars": 2, "max_fee_to_r_pct": 0.10, "is_rev": False,
+    }
+    monkeypatch.setattr(strategies, "generate_squeeze_ignition_signals", lambda *a, **kw: fake_sqz)
+    out_sqz = strategies.evaluate_early_bar("HYPE-USDT", df, "CHOP", sqz_cfg, 100.0, {})
+    assert out_sqz["signal"] is not None
+    assert out_sqz["signal"]["triggers"] == "SQZ_IG"
+    assert out_sqz["signal"]["entry_mode"] == "taker"
+
+
+def test_execution_maker_retest_limit_and_test_only_bracket(monkeypatch):
+    cfg = _base_config()
+    hype_cfg = tracker.get_pair_config(cfg, "HYPE-USDT")
+    hype_cfg["execution"]["enabled"] = True
+
+    monkeypatch.setattr(
+        execution,
+        "get_contract_precision",
+        lambda sym, ex=None: {"price_prec": 3, "qty_prec": 2, "min_qty": 0.1, "min_usdt": 2.0},
+    )
+    calls = []
+
+    def fake_signed(method, path, params, ex=None, retry_safe=False):
+        calls.append((method, path, dict(params)))
+        return {"ok": True, "code": 0, "data": {"order": {"orderId": "LIM123"}}}
+
+    monkeypatch.setattr(execution, "_signed_request", fake_signed)
+
+    sig_lim = {
+        "signal_id": "HYPE_1",
+        "side": "LONG",
+        "qty": 2.5,
+        "entry": 24.50,
+        "limit_px": 24.50,
+        "sl": 24.00,
+        "tp1": 25.30,
+        "tp2": 25.30,
+        "exit_mode": "Fixed R:R",
+        "entry_mode": "maker_retest",
+    }
+    res = execution.place_bracket_order("HYPE-USDT", sig_lim, hype_cfg, test_only=True)
+    assert res["ok"] is True
+    assert calls[0][1] == "/openApi/swap/v2/trade/order/test"
+    assert calls[0][2]["type"] == "LIMIT"
+    assert calls[0][2]["price"] == 24.5
+    assert calls[0][2]["timeInForce"] == "GTC"
+    assert "STOP_MARKET" in calls[0][2]["stopLoss"]
+    assert "TAKE_PROFIT" in calls[0][2]["takeProfit"]
+
+    # Market v6.1 unchanged
+    calls.clear()
+    sig_mkt = {
+        "signal_id": "SOL_1",
+        "side": "LONG",
+        "qty": 1.0,
+        "entry": 100.0,
+        "sl": 98.0,
+        "tp1": 104.0,
+        "tp2": 104.0,
+        "exit_mode": "Fixed R:R",
+    }
+    res_m = execution.place_bracket_order("SOL-USDT", sig_mkt, cfg, test_only=True)
+    assert res_m["ok"] is True
+    assert calls[0][2]["type"] == "MARKET"
+    assert "price" not in calls[0][2]
+
+
+def test_shadow_pending_limit_ttl_and_6bar_time_stop(monkeypatch, tmp_path):
+    sh_path = tmp_path / "shadow_signals.csv"
+    tr_path = tmp_path / "trades.csv"
+    monkeypatch.setattr(tracker, "SHADOW_FILE", str(sh_path))
+    monkeypatch.setattr(tracker, "TRADES_FILE", str(tr_path))
+
+    t0 = 1_700_000_000_000
+    sig = {
+        "signal_id": "HYPE_LIM_FILL",
+        "side": "LONG", "score": 8, "triggers": "IFVG",
+        "entry": 100.0, "limit_px": 100.0, "sl": 98.0, "tp1": 103.2, "tp2": 103.2,
+        "sl_pct": 2.0, "tp_pct": 3.2, "qty": 1.5, "risk_usd": 3.0,
+        "exit_mode": "Fixed R:R", "atr": 0.6,
+        "entry_mode": "maker_retest", "retest_ttl_bars": 2, "time_stop_bars": 6,
+    }
+    tracker.log_shadow_signal(sig, "HYPE-USDT", t0, ctx={"regime_state": "CHOP"})
+    rows = tracker._read_rows(str(sh_path))
+    assert rows[0]["status"] == "PENDING_LIMIT"
+    assert rows[0]["time_stop_bars"] == "6"
+
+    # Bar +1: touches limit (low=99.9) and spikes to high=104 (same-bar TP must be disallowed, only fills -> OPEN)
+    # Bars +2..+7: flat (low=99.0, high=101.0, close=101.0) -> bar +7 is 6th held bar -> TIME_STOP!
+    bars = [
+        {"ts": t0, "open": 100.5, "high": 101.0, "low": 100.2, "close": 100.6, "volume": 1000.0},
+        {"ts": t0 + 900_000, "open": 100.4, "high": 104.0, "low": 99.9, "close": 100.8, "volume": 1000.0},
+    ]
+    for k in range(2, 8):
+        bars.append({"ts": t0 + k * 900_000, "open": 100.5, "high": 101.0, "low": 99.0, "close": 101.0, "volume": 1000.0})
+    df_bars = pd.DataFrame(bars)
+
+    # Even with risk_cfg['max_bars']=96, per-row time_stop_bars=6 forces TIME_STOP at bar +7!
+    risk_cfg = {"max_bars": 96, "fee_pct_side": 0.05, "maker_fee_pct": 0.02, "maker_tp": True, "slip_ticks": 0, "mintick": 0.001}
+    tracker.grade_open_trades("HYPE-USDT", df_bars, risk_cfg)
+    rows_after = tracker._read_rows(str(sh_path))
+    assert rows_after[0]["status"] == "TIME_STOP"
+    assert rows_after[0]["bars_held"] == "6"
+    assert float(rows_after[0]["exit_price"]) == pytest.approx(101.0)
+
+    # Now test TTL expiration after 2 untouched bars
+    sh_ttl = tmp_path / "shadow_ttl.csv"
+    monkeypatch.setattr(tracker, "SHADOW_FILE", str(sh_ttl))
+    sig_ttl = dict(sig, signal_id="HYPE_LIM_TTL")
+    tracker.log_shadow_signal(sig_ttl, "HYPE-USDT", t0, ctx={})
+    df_miss = pd.DataFrame([
+        {"ts": t0, "open": 101.0, "high": 102.0, "low": 100.5, "close": 101.2, "volume": 1000.0},
+        {"ts": t0 + 900_000, "open": 101.2, "high": 102.0, "low": 100.4, "close": 101.3, "volume": 1000.0},
+        {"ts": t0 + 1_800_000, "open": 101.3, "high": 102.0, "low": 100.3, "close": 101.4, "volume": 1000.0},
+    ])
+    tracker.grade_open_trades("HYPE-USDT", df_miss, risk_cfg)
+    assert tracker._read_rows(str(sh_ttl))[0]["status"] == "TTL_EXPIRED"
+
+
+def test_exchange_pending_limit_reconcile_and_ttl(monkeypatch, tmp_path):
+    tr_path = tmp_path / "trades.csv"
+    sh_path = tmp_path / "shadow.csv"
+    monkeypatch.setattr(tracker, "TRADES_FILE", str(tr_path))
+    monkeypatch.setattr(tracker, "SHADOW_FILE", str(sh_path))
+    monkeypatch.setattr(market_specs, "fetch_trade_realized_fees", lambda *a, **k: {"ok": False})
+
+    cfg = _base_config()
+    hype_cfg = tracker.get_pair_config(cfg, "HYPE-USDT")
+    hype_cfg["execution"]["enabled"] = True
+    hype_cfg["execution"]["mode"] = "vst"
+
+    t0 = 1_700_000_000_000
+    sig = {
+        "signal_id": "HYPE_EX_1",
+        "side": "LONG", "score": 8, "triggers": "IFVG",
+        "entry": 100.0, "limit_px": 100.0, "sl": 98.0, "tp1": 103.2, "tp2": 103.2,
+        "sl_pct": 2.0, "tp_pct": 3.2, "qty": 1.5, "risk_usd": 3.0,
+        "exit_mode": "Fixed R:R", "atr": 0.6,
+        "entry_mode": "maker_retest", "retest_ttl_bars": 2, "time_stop_bars": 6,
+    }
+
+    # 1. Resting LIMIT placed -> logged as PENDING_LIMIT without premature bracket repair
+    monkeypatch.setattr(
+        execution,
+        "place_bracket_order",
+        lambda sym, s, c, test_only=False, client_order_id=None: {
+            "ok": True,
+            "data": {"order": {"orderId": "LIM900", "status": "NEW", "executedQty": "0"}},
+            "submitted": {"qty": 1.5, "sl": 98.0, "tp": 103.2, "limit_px": 100.0, "entry_mode": "maker_retest"},
+        },
+    )
+    out = tracker.open_trade_with_execution(sig, "HYPE-USDT", t0, hype_cfg, ctx={})
+    assert out["ok"] is True and out.get("pending_limit") is True
+    assert tracker._read_rows(str(tr_path))[0]["status"] == "PENDING_LIMIT"
+
+    # 2. Simulate FILLED on BingX -> reconcile promotes to OPEN and verifies SL/TP
+    monkeypatch.setattr(
+        execution,
+        "get_order",
+        lambda sym, oid, ex=None: {"ok": True, "data": {"order": {"orderId": oid, "status": "FILLED", "executedQty": "1.5", "avgPrice": "100.0"}}},
+    )
+    monkeypatch.setattr(
+        tracker,
+        "_verify_or_repair_bracket",
+        lambda **kw: {"sl_order_id": "SL901", "tp_order_id": "TP902", "sl_verified": True, "fallback_used": False, "warning": ""},
+    )
+    monkeypatch.setattr(
+        execution,
+        "get_open_positions",
+        lambda sym, ex=None: {"ok": True, "data": [{"symbol": "HYPE-USDT", "positionSide": "LONG", "positionAmt": "1.5"}]},
+    )
+    tracker.reconcile_exchange_trades("HYPE-USDT", hype_cfg)
+    row = tracker._read_rows(str(tr_path))[0]
+    assert row["status"] == "OPEN"
+    assert row["sl_order_id"] == "SL901"
+
+    # 3. Verify TTL cancel path on an expired NEW order
+    tr_ttl = tmp_path / "trades_ttl.csv"
+    monkeypatch.setattr(tracker, "TRADES_FILE", str(tr_ttl))
+    sig2 = dict(sig, signal_id="HYPE_EX_TTL")
+    tracker.log_signal(sig2, "HYPE-USDT", t0 - 3 * 900_000, exec_mode="vst", order_id="LIM_OLD", status_override="PENDING_LIMIT")
+    cancelled = []
+    monkeypatch.setattr(
+        execution,
+        "get_order",
+        lambda sym, oid, ex=None: {"ok": True, "data": {"order": {"orderId": oid, "status": "NEW", "executedQty": "0"}}},
+    )
+    monkeypatch.setattr(
+        execution,
+        "cancel_order_by_id",
+        lambda sym, oid, ex=None: (cancelled.append(oid), {"ok": True})[1],
+    )
+    tracker.reconcile_exchange_trades("HYPE-USDT", hype_cfg)
+    assert cancelled == ["LIM_OLD"]
+    assert tracker._read_rows(str(tr_ttl))[0]["status"] == "TTL_EXPIRED"
+
+
+def test_main_dispatch_routes_hype_early_ifvg_to_shadow(monkeypatch, tmp_path):
+    cfg = _base_config()
+    cfg["execution"]["enabled"] = False
+    cfg["shock_and_ai"]["enabled"] = False
+    cfg["risk"]["use_live_commission_rate"] = False
+
+    tr_path = tmp_path / "trades.csv"
+    sh_path = tmp_path / "shadow_signals.csv"
+    st_path = tmp_path / "bot_state.json"
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    monkeypatch.setattr(tracker, "TRADES_FILE", str(tr_path))
+    monkeypatch.setattr(tracker, "SHADOW_FILE", str(sh_path))
+    monkeypatch.setattr(main, "STATE_FILE", str(st_path))
+    monkeypatch.setattr(main, "CONFIG_FILE", str(cfg_path))
+    monkeypatch.setattr(main.telegram_bot, "process_commands", lambda c, s: (False, False))
+    monkeypatch.setattr(main.telegram_bot, "send_telegram", lambda *a, **k: None)
+    monkeypatch.setattr(main.ai_analyst, "check_macro_defense", lambda c: {"warning": False, "active": False, "event": "", "mins_to_event": None})
+    monkeypatch.setattr(main.intel_feed, "maybe_refresh_intel_async", lambda *a, **k: None)
+    monkeypatch.setattr(main.intel_feed, "load_cached_intel", lambda: {"articles": [], "macro": {}})
+
+    df15_sol = _make_base_15m(240, base_px=100.0, step_px=0.1)
+    df15_hype = _make_base_15m(240, base_px=25.0, step_px=0.05)
+    _, df4h = _make_htf(int(df15_sol["ts"].iloc[0]), trend=False)
+    df1h, _ = _make_htf(int(df15_sol["ts"].iloc[0]), trend=True)
+
+    monkeypatch.setattr(
+        main.bingx_api,
+        "fetch_klines",
+        lambda sym, tf, lim=300, api_cfg=None: df15_hype if (sym == "HYPE-USDT" and tf == "15m") else (df15_sol if tf == "15m" else (df1h if tf == "1h" else df4h)),
+    )
+    monkeypatch.setattr(main.indicators, "evaluate_bar", lambda *a, **k: {"signal": None, "reason": "v6.1 no sig", "context": {"price": 100.0, "atr_rank": 50.0}})
+
+    seen_early = []
+    monkeypatch.setattr(
+        strategies,
+        "evaluate_early_bar",
+        lambda sym, d15, reg_s, p_cfg, eq, p_st, df_btc_15m=None: (
+            seen_early.append((sym, p_cfg["strategy"]["name"])),
+            {
+                "signal": {
+                    "side": "LONG", "score": 8, "triggers": "IFVG", "brain": "early_ifvg",
+                    "entry": 25.0, "sl": 24.5, "tp1": 25.8, "tp2": 25.8,
+                    "sl_pct": 2.0, "tp_pct": 3.2, "qty": 6.0, "risk_usd": 3.0,
+                    "exit_mode": "Fixed R:R", "atr": 0.4,
+                    "entry_mode": "maker_retest", "retest_ttl_bars": 2, "time_stop_bars": 6,
+                },
+                "reason": "SIGNAL",
+                "context": {"price": 25.0, "atr_rank": 50.0},
+            },
+        )[1],
+    )
+
+    main.run_once()
+    assert seen_early == [("HYPE-USDT", "early_ifvg")]
+    sh_rows = tracker._read_rows(str(sh_path))
+    assert len(sh_rows) == 1
+    assert sh_rows[0]["symbol"] == "HYPE-USDT"
+    assert sh_rows[0]["status"] == "PENDING_LIMIT"
+    assert sh_rows[0]["entry_mode"] == "maker_retest"
+    assert sh_rows[0]["time_stop_bars"] == "6"

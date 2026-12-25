@@ -6,6 +6,18 @@
     "SOL-USDT": {
       "mode": "vst",
       "strategy": "v6.1"
+    },
+    "HYPE-USDT": {
+      "mode": "shadow",
+      "strategy": "early_ifvg",
+      "params": {
+        "entry_mode": "maker_retest",
+        "retest_ttl_bars": 2,
+        "time_stop_bars": 6,
+        "rr_fixed": 1.6,
+        "max_fee_to_r_pct": 0.10,
+        "risk_pct": 3.0
+      }
     }
   },
   "btc_symbol": "BTC-USDT",

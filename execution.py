@@ -518,6 +518,10 @@ def place_bracket_order(
     if entry_ref > 0 and (qty * entry_ref) < min_usdt:
         return {"ok": False, "code": -3, "msg": f"Notional ${qty * entry_ref:.2f} below BingX min ${min_usdt:.2f}", "data": None}
 
+    entry_mode = str(sig.get("entry_mode", "taker") or "taker").lower()
+    is_limit_entry = entry_mode == "maker_retest" and float(sig.get("limit_px") or sig.get("entry") or 0.0) > 0.0
+    limit_px = _round_price(float(sig.get("limit_px") or entry_ref), prec["price_prec"]) if is_limit_entry else 0.0
+
     sl_px = _round_price(float(sig["sl"]), prec["price_prec"])
     tp_raw = float(sig["tp2"] if sig.get("exit_mode", "Fixed R:R") == "Fixed R:R" else sig["tp1"])
     tp_px = _round_price(tp_raw, prec["price_prec"])
@@ -550,22 +554,23 @@ def place_bracket_order(
                 "data": active_sides[pos_side],
             }
 
-        # Pre-flight validate SL/TP against live ticker to avoid immediate-trigger rejection
+        # Pre-flight validate SL/TP against live ticker (or limit entry + SL clearance for maker_retest)
         tk = bingx_api.fetch_live_ticker(symbol, exec_cfg=exec_cfg)
         ref_px = float(tk.get("price") or entry_ref or 0.0)
-        if ref_px > 0:
-            if pos_side == "LONG" and not (sl_px < ref_px < tp_px):
+        bracket_ref = limit_px if is_limit_entry else ref_px
+        if bracket_ref > 0:
+            if pos_side == "LONG" and (not (sl_px < bracket_ref < tp_px) or (is_limit_entry and ref_px > 0 and sl_px >= ref_px)):
                 return {
                     "ok": False,
                     "code": -7,
-                    "msg": f"Invalid LONG bracket vs live {ref_px}: SL={sl_px}, TP={tp_px}",
+                    "msg": f"Invalid LONG bracket vs ref {bracket_ref} (live {ref_px}): SL={sl_px}, TP={tp_px}",
                     "data": None,
                 }
-            if pos_side == "SHORT" and not (tp_px < ref_px < sl_px):
+            if pos_side == "SHORT" and (not (tp_px < bracket_ref < sl_px) or (is_limit_entry and ref_px > 0 and sl_px <= ref_px)):
                 return {
                     "ok": False,
                     "code": -7,
-                    "msg": f"Invalid SHORT bracket vs live {ref_px}: SL={sl_px}, TP={tp_px}",
+                    "msg": f"Invalid SHORT bracket vs ref {bracket_ref} (live {ref_px}): SL={sl_px}, TP={tp_px}",
                     "data": None,
                 }
 
@@ -591,17 +596,20 @@ def place_bracket_order(
         "symbol": symbol,
         "side": order_side,
         "positionSide": pos_side,
-        "type": "MARKET",
+        "type": "LIMIT" if is_limit_entry else "MARKET",
         "quantity": qty,
         "stopLoss": json.dumps(sl_obj, separators=(",", ":")),
         "takeProfit": json.dumps(tp_obj, separators=(",", ":")),
     }
+    if is_limit_entry:
+        params["price"] = limit_px
+        params["timeInForce"] = "GTC"
     if cid:
         params["clientOrderID"] = cid
 
     endpoint = "/openApi/swap/v2/trade/order/test" if test_only else "/openApi/swap/v2/trade/order"
     res = _signed_request("POST", endpoint, params, exec_cfg, retry_safe=bool(cid))
-    res["submitted"] = {
+    submitted = {
         "symbol": symbol,
         "side": order_side,
         "positionSide": pos_side,
@@ -615,6 +623,10 @@ def place_bracket_order(
         "maker_tp": maker_tp,
         "clientOrderID": cid,
     }
+    if is_limit_entry:
+        submitted["entry_mode"] = "maker_retest"
+        submitted["limit_px"] = limit_px
+    res["submitted"] = submitted
     return res
 
 

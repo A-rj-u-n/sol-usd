@@ -18,6 +18,7 @@ import intel_feed
 import market_specs
 import regime
 import state_io
+import strategies
 import telegram_bot
 import tracker
 
@@ -460,6 +461,19 @@ def run_once() -> None:
     primary_symbol = next(iter(pairs), "SOL-USDT")
     intel_feed.maybe_refresh_intel_async(list(pairs.keys()), config)
 
+    # Pre-fetch BTC 15m only if any active non-BTC pair enables Early Catcher rs_btc_mode='confirm'
+    btc_sym = config.get("btc_symbol", "BTC-USDT")
+    df_btc_15m = None
+    for s_k in pairs:
+        if str(pairs[s_k].get("mode", "off")).lower() == "off":
+            continue
+        p_c = tracker.get_pair_config(config, s_k)
+        s_n = strategies.resolve_strategy_name(p_c)
+        if s_n != "v6.1" and s_k != btc_sym and str(strategies.get_early_cfg(p_c).get("rs_btc_mode", "off")).lower() == "confirm":
+            df_btc_15m = bingx_api.fetch_klines(btc_sym, tf_cfg["entry"], limits.get("15m", 1000), api_cfg)
+            time.sleep(spacing)
+            break
+
     for symbol, pair_info in pairs.items():
         pair_mode = str(pair_info.get("mode", "shadow")).lower()
         if pair_mode == "off":
@@ -554,7 +568,9 @@ def run_once() -> None:
                 state=state,
             )
 
-        if chop_mode == "pause" and cur_regime == "CHOP":
+        pair_strat_name = strategies.resolve_strategy_name(pair_cfg)
+        is_pure_early = pair_strat_name in ("early_ifvg", "squeeze_ignition")
+        if (not is_pure_early) and chop_mode == "pause" and cur_regime == "CHOP":
             pair_state["trigger_mem"] = {"LONG": None, "SHORT": None}
             _sync_primary_state(state, pair_state, symbol, primary_symbol)
             print(f"[{now_str}] {symbol} | 4h Regime CHOP pause active (ADX4={cur_adx4:.1f}, ER4={cur_er4:.2f}).")
@@ -570,7 +586,12 @@ def run_once() -> None:
         scanned_map[symbol] = bar_ts
         save_json(STATE_FILE, state)
 
-        res = indicators.evaluate_bar(df_15m, ctx1, ctx2, btc_dir, pair_cfg, state["equity"], pair_state)
+        if is_pure_early or (pair_strat_name == "two_brain" and cur_regime == "CHOP"):
+            res = strategies.evaluate_early_bar(
+                symbol, df_15m, cur_regime, pair_cfg, state["equity"], pair_state, df_btc_15m=df_btc_15m
+            )
+        else:
+            res = indicators.evaluate_bar(df_15m, ctx1, ctx2, btc_dir, pair_cfg, state["equity"], pair_state)
         ctx = res["context"]
         ctx["regime_state"] = cur_regime
         ctx["adx4"] = round(cur_adx4, 1)
@@ -680,8 +701,12 @@ def run_once() -> None:
         _attach_ai_governor_telemetry(symbol, sig, ctx, pair_exec, config)
 
         if is_shadow_pair:
+            if sig.get("brain") and tracker.get_open_shadow_trades(symbol, include_pending=True):
+                print(f"[{now_str}] {symbol} [SHADOW] | Active/pending shadow trade — skipping duplicate {sig['triggers']}.")
+                continue
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
-            print(f"[{now_str}] {symbol} [SHADOW] | Signal {sig['side']} {sig['triggers']} logged to shadow_signals.csv.")
+            mode_tag = f"PENDING_LIMIT@{sig['entry']:.4f}" if sig.get("entry_mode") == "maker_retest" else "OPEN"
+            print(f"[{now_str}] {symbol} [SHADOW] | Signal {sig['side']} {sig['triggers']} ({mode_tag}) logged to shadow_signals.csv.")
             continue
 
         first_trig = sig["triggers"].split()[0]
@@ -717,7 +742,7 @@ def run_once() -> None:
             print(f"[{now_str}] {symbol} | Daily/weekly lock active — logged as shadow.")
             continue
 
-        open_trades = tracker.get_open_trades(symbol)
+        open_trades = tracker.get_open_trades(symbol, include_pending=True)
         live_pos = None
         live_pos_all = None
         if pair_exec.get("enabled", False):

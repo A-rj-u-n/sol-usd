@@ -417,6 +417,7 @@ def test_telegram_pair_add_mode_guards_and_nonblocking_worker(monkeypatch, tmp_p
     )
 
     cfg = _base_config()
+    cfg.get("pairs", {}).pop("HYPE-USDT", None)
     state = {"last_update_id": 0, "tracked_msg_ids": [], "pending_ai_signals": {}, "paused": False, "equity": 100.0}
 
     # Route requests.get by URL (since market_specs and telegram_bot share the requests module)

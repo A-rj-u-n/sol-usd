@@ -409,3 +409,185 @@ def generate_squeeze_ignition_signals(
                 }
 
     return out
+
+
+def evaluate_early_bar(
+    symbol: str,
+    df_15m: pd.DataFrame,
+    cur_regime: str,
+    pair_cfg: dict,
+    equity: float,
+    pair_state: dict | None = None,
+    df_btc_15m: pd.DataFrame | None = None,
+) -> dict:
+    """
+    Single-bar runtime evaluator for Early Catcher strategies ('early_ifvg',
+    'squeeze_ignition', or the CHOP branch of 'two_brain').
+    Strictly causal (evaluates newly closed bar len(df_15m) - 1) and enforces the same
+    speed, ALT/BTC RS, regime filter, fee-to-risk gate, and sizing math as backtester.py.
+    """
+    strat_cfg = pair_cfg.get("strategy", {}) or {}
+    risk_cfg = pair_cfg.get("risk", {}) or {}
+    shock_cfg = pair_cfg.get("shock_and_ai", {}) or {}
+    ec_cfg = get_early_cfg(pair_cfg)
+    lb100 = int(strat_cfg.get("lb100", 100))
+
+    n = len(df_15m)
+    if n < 30:
+        return {"signal": None, "reason": "Insufficient 15m bars", "context": {}}
+
+    atr15_s = indicators.atr(df_15m, 14)
+    atr15 = atr15_s.to_numpy(dtype=np.float64)
+    rsi15_s = indicators.rsi(df_15m["close"], 14)
+    chop15_s = indicators.choppiness(df_15m, 14)
+    _, _, adx15_s = indicators.dmi_adx(df_15m, 14)
+    vol_ma_s = df_15m["volume"].rolling(20).mean()
+
+    i = n - 1
+    c_arr = df_15m["close"].to_numpy(dtype=np.float64)
+    c_val = float(c_arr[i])
+    h_val = float(df_15m["high"].iloc[i])
+    l_val = float(df_15m["low"].iloc[i])
+    v_val = float(df_15m["volume"].iloc[i])
+    v_ma_val = float(vol_ma_s.iloc[i]) if not np.isnan(vol_ma_s.iloc[i]) else 1.0
+    a_val = float(atr15[i]) if not np.isnan(atr15[i]) else 0.0
+    atr_rank = indicators.percentrank(atr15_s, lb100)
+    chop_val = float(chop15_s.iloc[i]) if not np.isnan(chop15_s.iloc[i]) else 50.0
+    adx_val = float(adx15_s.iloc[i]) if not np.isnan(adx15_s.iloc[i]) else 20.0
+    rsi_val = float(rsi15_s.iloc[i]) if not np.isnan(rsi15_s.iloc[i]) else 50.0
+
+    range_atr = (h_val - l_val) / max(a_val, 1e-6)
+    vol_mult = v_val / max(v_ma_val, 1e-6)
+    shock_detected = bool(
+        shock_cfg.get("enabled", True)
+        and (
+            range_atr >= float(shock_cfg.get("shock_atr_mult", 3.0))
+            or vol_mult >= float(shock_cfg.get("shock_vol_mult", 3.0))
+        )
+    )
+    context = {
+        "price": c_val,
+        "atr": a_val,
+        "atr_rank": atr_rank,
+        "adx15": adx_val,
+        "rsi15": rsi_val,
+        "chop": chop_val,
+        "range_atr": round(range_atr, 2),
+        "vol_mult": round(vol_mult, 2),
+        "shock_detected": shock_detected,
+        "regime_state": cur_regime,
+        "trend15": 0,
+        "dir1": 0,
+        "dir2": 0,
+    }
+
+    strat_name = resolve_strategy_name(pair_cfg)
+    brain = ec_cfg["early_brain"] if strat_name == "two_brain" else strat_name
+    reg_filter = str(ec_cfg.get("regime_filter", "all")).lower()
+    if reg_filter == "chop_only" and cur_regime != "CHOP":
+        return {"signal": None, "reason": f"{brain}: skipped by chop_only ({cur_regime})", "context": context}
+    if reg_filter == "trend_only" and cur_regime != "TREND":
+        return {"signal": None, "reason": f"{brain}: skipped by trend_only ({cur_regime})", "context": context}
+
+    start_i = max(20, n - 2)
+    if brain == "early_ifvg":
+        sigs = generate_early_ifvg_signals(df_15m, pair_cfg, atr15=atr15, start_i=start_i)
+    elif brain == "squeeze_ignition":
+        sigs = generate_squeeze_ignition_signals(df_15m, pair_cfg, atr15=atr15, start_i=start_i)
+    else:
+        return {"signal": None, "reason": f"Unsupported early brain: {brain}", "context": context}
+
+    ec_sig = sigs[i]
+    if ec_sig is None:
+        return {"signal": None, "reason": f"No {brain} signal ({cur_regime})", "context": context}
+
+    if ec_cfg["speed_filter_on"] and not check_speed_filter(
+        ec_sig["side"], i, c_arr, a_val, float(ec_cfg["speed_atr_mult"])
+    ):
+        return {"signal": None, "reason": f"{ec_sig['side']} blocked by speed filter", "context": context}
+
+    if str(ec_cfg.get("rs_btc_mode", "off")).lower() == "confirm":
+        ts_arr = df_15m["ts"].to_numpy(dtype=np.int64)
+        rs_l, rs_s = align_btc_15m_rs(
+            ts_arr,
+            c_arr,
+            df_btc_15m,
+            rs_lookback=int(ec_cfg.get("rs_lookback", 8)),
+            symbol=symbol,
+            btc_symbol=pair_cfg.get("btc_symbol", "BTC-USDT"),
+        )
+        if (ec_sig["side"] == "LONG" and not rs_l[i]) or (ec_sig["side"] == "SHORT" and not rs_s[i]):
+            return {"signal": None, "reason": f"{ec_sig['side']} blocked by ALT/BTC RS", "context": context}
+
+    e_mode = str(ec_sig["entry_mode"]).lower()
+    ref_entry = float(ec_sig["limit_px"]) if e_mode == "maker_retest" else c_val
+    sl_px = float(ec_sig["sl"])
+    dist = abs(ref_entry - sl_px)
+    if dist <= 0.0 or ref_entry <= 0.0:
+        return {"signal": None, "reason": f"{ec_sig['side']} invalid SL distance", "context": context}
+
+    taker_fee_pct = float(risk_cfg.get("fee_pct_side", 0.05))
+    maker_fee_pct = float(risk_cfg.get("maker_fee_pct", 0.02))
+    maker_tp = bool(risk_cfg.get("maker_tp", False))
+    e_fee_p = maker_fee_pct if e_mode == "maker_retest" else taker_fee_pct
+    x_fee_p = maker_fee_pct if maker_tp else taker_fee_pct
+    sl_pct = dist / ref_entry * 100.0
+    fee_to_r = (e_fee_p + x_fee_p) / max(sl_pct, 1e-9)
+    max_f2r = float(ec_sig.get("max_fee_to_r_pct", 0.10))
+    if max_f2r > 0 and fee_to_r > max_f2r + 1e-9:
+        return {
+            "signal": None,
+            "reason": f"{ec_sig['side']} FeeGate ({fee_to_r:.3f} > {max_f2r:.2f})",
+            "context": context,
+        }
+
+    tilt_mult = 1.0
+    if pair_state is not None and risk_cfg.get("anti_tilt", True):
+        if pair_state.get("consecutive_losses", 0) >= risk_cfg.get("anti_tilt_losses", 2):
+            tilt_mult = float(risk_cfg.get("anti_tilt_mult", 0.5))
+
+    leverage = float(risk_cfg.get("leverage", 10))
+    sizing_mode = risk_cfg.get("sizing_mode", "percent")
+    risk_pct = float(risk_cfg.get("risk_pct", 3.0))
+    margin_pct = float(risk_cfg.get("margin_pct", 60.0))
+    if sizing_mode == "percent":
+        eff_risk_usd = max(float(equity), 1.0) * (risk_pct / 100.0)
+        eff_margin_usd = max(float(equity), 1.0) * (margin_pct / 100.0)
+    else:
+        eff_risk_usd = float(risk_cfg.get("risk_usd", 3.0))
+        eff_margin_usd = min(float(risk_cfg.get("margin_usd", 30.0)), max(float(equity), 1.0))
+
+    qty = min(eff_risk_usd / dist, eff_margin_usd * leverage / ref_entry) * tilt_mult
+    risk_usd = qty * dist
+    rr_fixed = float(ec_sig["rr_fixed"])
+    sgn = 1 if ec_sig["side"] == "LONG" else -1
+    tp_px = ref_entry + sgn * dist * rr_fixed
+    tp_pct = abs(tp_px - ref_entry) / ref_entry * 100.0
+
+    sig = {
+        "side": ec_sig["side"],
+        "score": 8,
+        "triggers": ec_sig["trig"],
+        "brain": brain,
+        "entry": ref_entry,
+        "sl": sl_px,
+        "tp1": tp_px,
+        "tp2": tp_px,
+        "sl_pct": sl_pct,
+        "tp_pct": tp_pct,
+        "qty": qty,
+        "risk_usd": risk_usd,
+        "reward_usd": risk_usd * rr_fixed,
+        "cost_pct": fee_to_r * 100.0,
+        "exit_mode": "Fixed R:R",
+        "atr": a_val,
+        "tilt_mult": tilt_mult,
+        "regime_risk_mult": 1.0,
+        "sizing_mode": sizing_mode,
+        "entry_mode": e_mode,
+        "limit_px": float(ec_sig["limit_px"]),
+        "retest_ttl_bars": int(ec_sig["retest_ttl_bars"]),
+        "time_stop_bars": int(ec_sig["time_stop_bars"]),
+        "maker_fill_penetration_pct": float(ec_cfg.get("maker_fill_penetration_pct", 0.0)),
+    }
+    return {"signal": sig, "reason": "SIGNAL", "context": context}
