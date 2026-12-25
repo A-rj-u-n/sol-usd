@@ -1,3 +1,4 @@
+import copy
 import csv
 import html
 import os
@@ -34,6 +35,10 @@ COLUMNS = [
     "post_first_hit", "hold_delta_r",
     # Mutually exclusive 2-axis verdicts
     "setup_verdict", "exit_verdict",
+    # 4h regime entry context, post-fill adverse selection, and exit slippage audit
+    "regime_4h", "adx_4h", "er_4h",
+    "adv_sel_1b_r", "adv_sel_3b_r",
+    "planned_exit", "slip_r",
 ]
 
 
@@ -152,6 +157,148 @@ def can_stack_trade(
     return True, "OK"
 
 
+VALID_PAIR_MODES = ("off", "shadow", "vst", "live")
+
+_PAIR_KEY_SECTION = {
+    "risk_pct": "risk", "margin_pct": "risk", "margin_usd": "risk", "risk_usd": "risk",
+    "leverage": "risk", "rr_fixed": "risk", "be_at_r": "risk", "exit_mode": "risk",
+    "rev_size_mult": "risk", "max_stop_pct": "risk", "max_open_trades": "risk",
+    "allow_pyramid": "risk", "allow_opp_rb": "risk", "maker_tp": "risk",
+    "min_score": "strategy", "mtf_mode": "strategy", "btc_mode": "strategy",
+    "mem_bars": "strategy", "max_chase_atr": "strategy", "enabled_triggers": "strategy",
+    "atr_rank_lo": "strategy", "atr_rank_hi": "strategy", "chop_max": "strategy",
+    "adx_min": "strategy", "sl_mult": "strategy", "stop_mode": "strategy",
+    "chop_mode": "regime", "chop_risk_mult": "regime",
+}
+
+
+def get_configured_pairs(config: dict) -> dict[str, dict]:
+    """
+    Returns normalized {SYMBOL: pair_cfg} registry.
+    Backward-compatible with single-symbol configs lacking a 'pairs' section.
+    """
+    pairs = config.get("pairs")
+    if isinstance(pairs, dict) and pairs:
+        out: dict[str, dict] = {}
+        for sym, raw in pairs.items():
+            sym_u = str(sym).upper().strip()
+            if not sym_u:
+                continue
+            entry = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+            mode = str(entry.get("mode", "shadow")).lower().strip()
+            if mode not in VALID_PAIR_MODES:
+                mode = "shadow"
+            entry["mode"] = mode
+            entry.setdefault("strategy", "v6.1")
+            out[sym_u] = entry
+        if out:
+            return out
+
+    exec_cfg = config.get("execution", {})
+    default_mode = (
+        str(exec_cfg.get("mode", "vst")).lower()
+        if exec_cfg.get("enabled", False)
+        else "shadow"
+    )
+    if default_mode not in VALID_PAIR_MODES:
+        default_mode = "shadow"
+    syms = config.get("symbols") or ["SOL-USDT"]
+    return {str(s).upper().strip(): {"mode": default_mode, "strategy": "v6.1"} for s in syms if str(s).strip()}
+
+
+def get_pair_config(config: dict, symbol: str) -> dict:
+    """Builds a per-symbol config with pair execution mode and optional parameter overrides applied."""
+    sym_u = str(symbol).upper().strip()
+    cfg = copy.deepcopy(config)
+    cfg["symbols"] = [sym_u]
+
+    pairs = get_configured_pairs(config)
+    p_cfg = pairs.get(sym_u, {})
+    pair_mode = str(p_cfg.get("mode", "shadow")).lower()
+    global_exec = bool(config.get("execution", {}).get("enabled", False))
+
+    ex = cfg.setdefault("execution", {})
+    if pair_mode in ("vst", "live") and global_exec:
+        ex["enabled"] = True
+        ex["mode"] = pair_mode
+    else:
+        ex["enabled"] = False
+
+    # Apply nested or flat per-pair overrides (e.g., risk_pct, rr_fixed, min_score)
+    ov_items: dict = {}
+    if isinstance(p_cfg.get("overrides"), dict):
+        ov_items.update(p_cfg["overrides"])
+    for k, v in p_cfg.items():
+        if k not in ("mode", "strategy", "overrides", "confirmed_exec", "added_ts"):
+            ov_items[k] = v
+
+    for k, v in ov_items.items():
+        if k in ("risk", "strategy", "regime", "shock_and_ai") and isinstance(v, dict):
+            cfg.setdefault(k, {}).update(v)
+        elif "." in k:
+            sec, sub = k.split(".", 1)
+            cfg.setdefault(sec, {})[sub] = v
+        elif k in _PAIR_KEY_SECTION:
+            cfg.setdefault(_PAIR_KEY_SECTION[k], {})[k] = v
+
+    return cfg
+
+
+def check_portfolio_risk_caps(
+    sig: dict,
+    symbol: str,
+    config: dict,
+    equity: float,
+    live_positions_all: list[dict] | None = None,
+) -> tuple[bool, str]:
+    """
+    Enforces global portfolio caps across ALL active symbols before opening any new exchange trade:
+      - risk.max_total_open_positions (default 2)
+      - risk.max_portfolio_risk_pct (default 6.0%)
+    """
+    risk_cfg = config.get("risk", {})
+    max_total_pos = int(risk_cfg.get("max_total_open_positions", 2))
+    max_port_risk_pct = float(risk_cfg.get("max_portfolio_risk_pct", 6.0))
+    exec_enabled = bool(config.get("execution", {}).get("enabled", False))
+
+    all_open = get_open_trades()
+    if exec_enabled:
+        active_rows = [r for r in all_open if r.get("exec_mode") in ("vst", "live")]
+    else:
+        active_rows = list(all_open)
+
+    active_keys = {(str(r.get("symbol", "")).upper(), str(r.get("side", "")).upper()) for r in active_rows}
+    open_risk_usd = sum(max(_f(r.get("risk_usd")), 0.0) for r in active_rows)
+
+    if exec_enabled and live_positions_all:
+        leverage = max(float(risk_cfg.get("leverage", 10)), 1.0)
+        for p in live_positions_all:
+            if not isinstance(p, dict):
+                continue
+            amt = abs(float(p.get("positionAmt") or 0))
+            if amt <= 0:
+                continue
+            p_sym = str(p.get("symbol", "")).upper()
+            p_side = str(p.get("positionSide", "")).upper()
+            if (p_sym, p_side) not in active_keys:
+                active_keys.add((p_sym, p_side))
+                avg_px = float(p.get("avgPrice") or p.get("entryPrice") or 0)
+                if avg_px > 0:
+                    open_risk_usd += (amt * avg_px) / leverage
+
+    total_open_count = len(active_keys)
+    if max_total_pos > 0 and total_open_count >= max_total_pos:
+        return False, f"Portfolio max open positions ({total_open_count}/{max_total_pos}) reached"
+
+    new_risk_usd = max(float(sig.get("risk_usd") or 0.0), 0.0)
+    eff_eq = max(float(equity), 1.0)
+    proj_risk_pct = (open_risk_usd + new_risk_usd) / eff_eq * 100.0
+    if max_port_risk_pct > 0 and proj_risk_pct > max_port_risk_pct + 1e-9:
+        return False, f"Portfolio risk cap ({proj_risk_pct:.2f}% > {max_port_risk_pct:.2f}%)"
+
+    return True, "OK"
+
+
 def _build_signal_id(symbol: str, bar_ts_ms: int, triggers: str) -> str:
     return f"{symbol}_{bar_ts_ms}_{str(triggers or 'SIG').replace(' ', '_')}"
 
@@ -210,6 +357,13 @@ def _build_signal_row(
         "exit_eff_pct": "", "giveback_r": "", "post_mfe_r": "0.00", "post_mae_r": "0.00",
         "post_first_hit": "", "hold_delta_r": "",
         "setup_verdict": "", "exit_verdict": "",
+        "regime_4h": str(ctx.get("regime_state") or ""),
+        "adx_4h": f"{float(ctx['adx4']):.1f}" if (ctx.get("adx4") is not None and not pd.isna(ctx.get("adx4"))) else "",
+        "er_4h": f"{float(ctx['er4']):.2f}" if (ctx.get("er4") is not None and not pd.isna(ctx.get("er4"))) else "",
+        "adv_sel_1b_r": "",
+        "adv_sel_3b_r": "",
+        "planned_exit": "",
+        "slip_r": "",
     }
 
 
@@ -370,6 +524,29 @@ def _classify_exit_verdict(row: dict) -> str:
         return "BOT_TIME_NEUTRAL"
 
     return "BOT_OTHER"
+
+
+def _populate_exit_slippage(row: dict) -> None:
+    """Computes planned_exit (sl or tp2) and signed slip_r for SL/BE/TP exits."""
+    st = str(row.get("status") or "")
+    exit_px = _f(row.get("exit_price"))
+    entry = _f(row.get("entry"))
+    init_sl = _f(row.get("init_sl") or row.get("sl"))
+    risk_dist = abs(entry - init_sl)
+    if exit_px <= 0 or risk_dist <= 0:
+        return
+    if "TP" in st:
+        planned = _f(row.get("tp2"))
+    elif "SL" in st or "BE" in st:
+        planned = _f(row.get("sl"), init_sl)
+    else:
+        return
+    if planned <= 0:
+        return
+    sgn = 1 if str(row.get("side", "")).upper() == "LONG" else -1
+    slip_r = sgn * (exit_px - planned) / risk_dist
+    row["planned_exit"] = f"{planned:.4f}"
+    row["slip_r"] = f"{slip_r:+.4f}"
 
 
 def _apply_verdicts(row: dict, orig_first_hit: str | None = None) -> None:
@@ -885,6 +1062,7 @@ def reconcile_exchange_trades(
         row["exit_time_utc"] = datetime.fromtimestamp(exit_ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         row["pnl_usd"] = f"{net_pnl:.2f}"
         row["r_multiple"] = f"{r_mult:.2f}"
+        _populate_exit_slippage(row)
         _apply_verdicts(row)
         closed_now.append(dict(row))
         modified = True
@@ -1178,6 +1356,20 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
         if risk_dist <= 0:
             continue
 
+        entry_ts_ms = _parse_ts_ms(row.get("timestamp_utc", ""))
+        if entry_ts_ms > 0 and (row.get("adv_sel_1b_r", "") == "" or row.get("adv_sel_3b_r", "") == ""):
+            first_bar_ts = int(df_15m["ts"].iloc[0])
+            if first_bar_ts <= entry_ts_ms + 900_000:
+                after_bars = df_15m[df_15m["ts"] > entry_ts_ms]
+                if len(after_bars) >= 1 and row.get("adv_sel_1b_r", "") == "":
+                    c1 = float(after_bars.iloc[0]["close"])
+                    row["adv_sel_1b_r"] = f"{sgn * (c1 - entry) / risk_dist:+.3f}"
+                    modified = True
+                if len(after_bars) >= 3 and row.get("adv_sel_3b_r", "") == "":
+                    c3 = float(after_bars.iloc[2]["close"])
+                    row["adv_sel_3b_r"] = f"{sgn * (c3 - entry) / risk_dist:+.3f}"
+                    modified = True
+
         if row.get("status") == "OPEN":
             entry_ts_ms = _parse_ts_ms(row["timestamp_utc"])
             last_graded = int(row.get("last_graded_ts") or entry_ts_ms)
@@ -1285,6 +1477,7 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
                     row["exit_time_utc"] = datetime.fromtimestamp(bar_ts / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                     row["pnl_usd"] = f"{net_pnl:.2f}"
                     row["r_multiple"] = f"{r_mult:.2f}"
+                    _populate_exit_slippage(row)
                     _apply_verdicts(row)
                     closed_now.append(dict(row))
                     break
@@ -1734,6 +1927,83 @@ def compute_autopsy_report(scope: str | None = None, mode_filter: str | None = N
                 f"• <b>{html.escape(tr)}</b> ({len(d['r'])}): {_avg(d['r']):+.2f}R | "
                 f"{_avg(d['mfe']):.2f}/{_avg(d['mae']):.2f}R | <code>{top_sv}</code>"
             )
+
+        # 5. By 4h Regime
+        lines.append("\n<b>5. By 4h Regime:</b>")
+        reg_buckets: dict[str, list[dict]] = {"TREND": [], "CHOP": []}
+        for r in closed:
+            rk = (r.get("regime_4h") or "").strip().upper()
+            if rk in ("TREND", "CHOP"):
+                reg_buckets[rk].append(r)
+            elif rk:
+                reg_buckets.setdefault(rk, []).append(r)
+        for rk, r_rows in reg_buckets.items():
+            if not r_rows:
+                lines.append(f"• <b>{rk}</b> (0): —")
+                continue
+            nr = len(r_rows)
+            wr_r = sum(1 for x in r_rows if _f(x.get("pnl_usd")) > 0) / nr * 100.0
+            gw_r = sum(_f(x.get("pnl_usd")) for x in r_rows if _f(x.get("pnl_usd")) > 0)
+            gl_r = sum(-_f(x.get("pnl_usd")) for x in r_rows if _f(x.get("pnl_usd")) < 0)
+            pf_r = gw_r / gl_r if gl_r > 0 else (99.0 if gw_r > 0 else 0.0)
+            exp_r = _avg([_f(x.get("r_multiple")) for x in r_rows])
+            net_r = gw_r - gl_r
+            lines.append(
+                f"• <b>{html.escape(rk)}</b> ({nr}): {wr_r:.1f}% WR | PF {pf_r:.2f} | Exp {exp_r:+.2f}R | ${net_r:+.2f}"
+            )
+
+        # 6. Slippage Audit
+        sl_slips = [
+            _f(r["slip_r"]) for r in closed
+            if r.get("slip_r", "") != "" and ("SL" in r.get("status", "") or "BE" in r.get("status", ""))
+        ]
+        tp_slips = [
+            _f(r["slip_r"]) for r in closed
+            if r.get("slip_r", "") != "" and "TP" in r.get("status", "")
+        ]
+        overshoots = sum(1 for s in (sl_slips + tp_slips) if s < -0.25)
+        lines.append("\n<b>6. Slippage Audit:</b>")
+        if sl_slips or tp_slips:
+            if sl_slips:
+                lines.append(f"• SL ({len(sl_slips)}): avg <b>{_avg(sl_slips):+.3f}R</b> | worst <b>{min(sl_slips):+.3f}R</b>")
+            if tp_slips:
+                lines.append(f"• TP ({len(tp_slips)}): avg <b>{_avg(tp_slips):+.3f}R</b> | worst <b>{min(tp_slips):+.3f}R</b>")
+            lines.append(f"• Overshoots (&gt;0.25R): <b>{overshoots}</b>")
+        else:
+            lines.append("• No SL/TP slippage rows recorded yet")
+
+        # 7. Post-Fill Adverse Selection (1b / 3b R)
+        adv_win_1, adv_win_3, adv_los_1, adv_los_3 = [], [], [], []
+        adv_by_trig: dict[str, tuple[list[float], list[float]]] = {}
+        for r in closed:
+            v1_s, v3_s = r.get("adv_sel_1b_r", ""), r.get("adv_sel_3b_r", "")
+            if v1_s == "" and v3_s == "":
+                continue
+            is_win = _f(r.get("pnl_usd")) > 0
+            tr_k = (r.get("trigger") or "UNK").split()[0]
+            b1, b3 = adv_by_trig.setdefault(tr_k, ([], []))
+            if v1_s != "":
+                v1 = _f(v1_s)
+                (adv_win_1 if is_win else adv_los_1).append(v1)
+                b1.append(v1)
+            if v3_s != "":
+                v3 = _f(v3_s)
+                (adv_win_3 if is_win else adv_los_3).append(v3)
+                b3.append(v3)
+        lines.append("\n<b>7. Post-Fill Adverse Selection (1b/3b R):</b>")
+        if adv_win_1 or adv_los_1 or adv_win_3 or adv_los_3:
+            lines.append(
+                f"• Wins: 1b <b>{_avg(adv_win_1):+.2f}R</b> / 3b <b>{_avg(adv_win_3):+.2f}R</b> | "
+                f"Losses: 1b <b>{_avg(adv_los_1):+.2f}R</b> / 3b <b>{_avg(adv_los_3):+.2f}R</b>"
+            )
+            trig_parts = [
+                f"<code>{html.escape(tk)}</code>({_avg(b1):+.2f}/{_avg(b3):+.2f}R)"
+                for tk, (b1, b3) in adv_by_trig.items()
+            ]
+            lines.append("• By Trig: " + ", ".join(trig_parts))
+        else:
+            lines.append("• No 1b/3b adverse-selection rows yet")
+
         lines.append("<i>Filter: /autopsy vst | /autopsy manual | /autopsy PB | /autopsy vst RB</i>")
 
     if shadows:

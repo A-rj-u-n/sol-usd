@@ -1,0 +1,10 @@
+{
+  "chop_mode": ["pause", "profile", "half_size"],
+  "enabled_triggers": [
+    ["PB", "BO", "ST", "MC", "SW", "RB"],
+    ["PB", "BO", "ST", "MC", "SW"],
+    ["PB", "BO", "ST", "MC"]
+  ],
+  "mem_bars": [0, 2],
+  "allow_opp_rb": [false, true]
+}

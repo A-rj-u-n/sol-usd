@@ -2,6 +2,12 @@
   "symbols": [
     "SOL-USDT"
   ],
+  "pairs": {
+    "SOL-USDT": {
+      "mode": "vst",
+      "strategy": "v6.1"
+    }
+  },
   "btc_symbol": "BTC-USDT",
   "timeframes": {
     "entry": "15m",
@@ -23,6 +29,8 @@
     "max_stop_pct": 2.0,
     "liq_safety": 0.5,
     "max_open_trades": 2,
+    "max_portfolio_risk_pct": 6.0,
+    "max_total_open_positions": 2,
     "allow_pyramid": true,
     "pyramid_min_r": 0.8,
     "allow_opp_rb": false,

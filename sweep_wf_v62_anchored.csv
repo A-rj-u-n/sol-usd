@@ -1,0 +1,6 @@
+window,is_start,is_end,is_days,oos_start,oos_end,oos_days,is_n,is_pf,is_net,is_exp_r,oos_n,oos_pf,oos_net,oos_exp_r,oos_dd_pct,oos_win_strk,oos_loss_strk,chop_bars_pct,wfe_pct,selected_config
+1,09-16,10-23,36.6,10-23,11-04,12.2,82,0.93,-5.02,0.069,25,1.98,19.17,0.465,11.0,4,4,80.9,,BASELINE
+2,09-16,11-04,48.9,11-04,11-16,12.2,94,1.08,6.24,0.177,27,1.17,4.69,0.332,17.1,4,4,36.6,300.8,chop_mode=half_size | chop_risk_mult=0.75 | mem_bars=0 | allow_opp_rb=False | min_score=6 | risk_pct=5.0
+3,09-16,11-16,61.1,11-16,11-28,12.2,143,1.2,25.43,0.214,18,2.13,18.94,0.743,8.8,6,3,70.7,372.6,BASELINE
+4,09-16,11-28,73.3,11-28,12-11,12.2,157,1.4,57.98,0.289,18,0.57,-8.86,-0.181,17.7,2,5,74.1,-91.7,chop_mode=half_size | chop_risk_mult=0.75 | mem_bars=2 | allow_opp_rb=False | min_score=6 | risk_pct=5.0
+5,09-16,12-11,85.5,12-11,12-23,12.2,176,1.2,38.62,0.233,26,0.51,-12.85,-0.431,33.9,2,11,50.9,-233.1,chop_mode=half_size | chop_risk_mult=0.75 | mem_bars=2 | allow_opp_rb=False | min_score=6 | risk_pct=5.0

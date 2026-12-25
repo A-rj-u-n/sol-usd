@@ -1,0 +1,18 @@
+name,n,wr,pf,exp_r,net,max_dd_pct,max_win_strk,max_loss_strk,is_n,is_pf,oos_n,oos_pf,oos_exp_r,top_autopsy,wrong_dir,wick_out,score
+BASELINE (config.json),206,42.2,1.07,0.153,15.59,41.1,6,10,153,1.37,53,0.67,-0.178,WRONG_DIRECTION,91,5,-0.049
+chop_mode=half_size | chop_risk_mult=0.5 | mem_bars=0 | allow_opp_rb=False | min_score=6 | risk_pct=3.0,172,44.2,1.08,0.215,7.25,23.8,5,6,130,1.14,41,0.91,0.025,WRONG_DIRECTION,74,6,0.603
+chop_mode=half_size | chop_risk_mult=0.5 | mem_bars=0 | allow_opp_rb=False | min_score=6 | risk_pct=5.0,172,44.2,1.05,0.215,7.37,33.2,5,6,130,1.17,41,0.77,0.025,WRONG_DIRECTION,74,6,0.263
+chop_mode=half_size | chop_risk_mult=0.5 | mem_bars=0 | allow_opp_rb=False | min_score=7 | risk_pct=3.0,167,42.5,1.09,0.159,7.92,27.5,6,8,125,1.15,41,0.91,0.025,WRONG_DIRECTION,78,3,0.458
+chop_mode=half_size | chop_risk_mult=0.5 | mem_bars=0 | allow_opp_rb=False | min_score=7 | risk_pct=5.0,167,42.5,1.08,0.159,10.78,36.0,6,8,125,1.2,41,0.77,0.025,WRONG_DIRECTION,78,3,0.153
+chop_mode=half_size | chop_risk_mult=0.5 | mem_bars=2 | allow_opp_rb=False | min_score=6 | risk_pct=3.0,202,42.6,1.05,0.163,5.03,28.5,6,10,148,1.21,53,0.72,-0.178,WRONG_DIRECTION,88,5,0.299
+chop_mode=half_size | chop_risk_mult=0.5 | mem_bars=2 | allow_opp_rb=False | min_score=6 | risk_pct=5.0,202,42.6,1.03,0.163,5.55,39.0,6,10,148,1.25,53,0.65,-0.178,WRONG_DIRECTION,88,5,-0.015
+chop_mode=half_size | chop_risk_mult=0.5 | mem_bars=2 | allow_opp_rb=False | min_score=7 | risk_pct=3.0,193,42.0,1.02,0.151,2.16,24.8,6,7,144,1.16,48,0.71,-0.138,WRONG_DIRECTION,87,3,0.357
+chop_mode=half_size | chop_risk_mult=0.5 | mem_bars=2 | allow_opp_rb=False | min_score=7 | risk_pct=5.0,193,42.0,1.01,0.151,2.36,34.0,6,7,144,1.2,48,0.64,-0.138,WRONG_DIRECTION,87,3,0.081
+chop_mode=half_size | chop_risk_mult=0.75 | mem_bars=0 | allow_opp_rb=False | min_score=6 | risk_pct=3.0,172,44.2,1.15,0.215,16.07,25.2,5,6,130,1.2,41,0.99,0.025,WRONG_DIRECTION,74,6,0.663
+chop_mode=half_size | chop_risk_mult=0.75 | mem_bars=0 | allow_opp_rb=False | min_score=6 | risk_pct=5.0,172,44.2,1.11,0.215,19.54,34.9,5,6,130,1.24,41,0.84,0.025,WRONG_DIRECTION,74,6,0.298
+chop_mode=half_size | chop_risk_mult=0.75 | mem_bars=0 | allow_opp_rb=False | min_score=7 | risk_pct=3.0,167,42.5,1.15,0.159,16.01,28.9,6,8,125,1.2,41,0.99,0.025,WRONG_DIRECTION,78,3,0.51
+chop_mode=half_size | chop_risk_mult=0.75 | mem_bars=0 | allow_opp_rb=False | min_score=7 | risk_pct=5.0,167,42.5,1.12,0.159,22.12,37.6,6,8,125,1.26,41,0.84,0.025,WRONG_DIRECTION,78,3,0.182
+chop_mode=half_size | chop_risk_mult=0.75 | mem_bars=2 | allow_opp_rb=False | min_score=6 | risk_pct=3.0,202,42.6,1.11,0.163,14.75,29.6,6,10,148,1.32,53,0.75,-0.178,WRONG_DIRECTION,88,5,0.322
+chop_mode=half_size | chop_risk_mult=0.75 | mem_bars=2 | allow_opp_rb=False | min_score=6 | risk_pct=5.0,202,42.6,1.08,0.163,18.87,41.1,6,10,148,1.38,53,0.67,-0.178,WRONG_DIRECTION,88,5,-0.033
+chop_mode=half_size | chop_risk_mult=0.75 | mem_bars=2 | allow_opp_rb=False | min_score=7 | risk_pct=3.0,193,42.0,1.08,0.151,10.66,27.3,6,7,144,1.24,48,0.76,-0.138,WRONG_DIRECTION,87,3,0.362
+chop_mode=half_size | chop_risk_mult=0.75 | mem_bars=2 | allow_opp_rb=False | min_score=7 | risk_pct=5.0,193,42.0,1.06,0.151,13.34,38.1,6,7,144,1.29,48,0.69,-0.138,WRONG_DIRECTION,87,3,0.032

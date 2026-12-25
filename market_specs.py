@@ -108,6 +108,68 @@ def get_live_commission_rates(mode: str = "live", refresh: bool = False) -> dict
     }
 
 
+def _parse_contract_item(item: dict) -> dict:
+    sym = str(item.get("symbol", "")).upper()
+    p_prec = int(item.get("pricePrecision", 3))
+    q_prec = int(item.get("quantityPrecision", 2))
+    return {
+        "symbol": sym,
+        "price_prec": p_prec,
+        "qty_prec": q_prec,
+        "mintick": round(10.0 ** (-p_prec), p_prec + 2),
+        "min_qty": float(item.get("tradeMinQuantity") or 0.01),
+        "min_usdt": float(item.get("tradeMinUSDT") or 2.0),
+    }
+
+
+def validate_bingx_contract(symbol: str, base_url: str = LIVE_BASE, timeout: int = 12) -> dict:
+    """
+    Validates a symbol live against GET /openApi/swap/v2/quote/contracts.
+    Rejects unlisted, offline, or API-disabled symbols cleanly and caches valid specs.
+    """
+    sym_u = str(symbol or "").upper().strip()
+    if not sym_u:
+        return {"ok": False, "code": 109418, "msg": "Empty symbol"}
+
+    try:
+        r = requests.get(f"{base_url}/openApi/swap/v2/quote/contracts", timeout=timeout)
+        r.raise_for_status()
+        body = r.json()
+    except Exception as e:
+        return {"ok": False, "code": -2, "msg": f"BingX contracts fetch failed: {e}"}
+
+    code = int(body.get("code", -1) or 0)
+    if code != 0 or not isinstance(body.get("data"), list):
+        return {"ok": False, "code": code, "msg": str(body.get("msg") or "Invalid contracts response")}
+
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    cache_path = os.path.join(CACHE_DIR, "contracts_cache.json")
+    contracts: dict[str, dict] = {}
+    matched_raw = None
+    for item in body["data"]:
+        if not isinstance(item, dict):
+            continue
+        sym = str(item.get("symbol", "")).upper()
+        if not sym:
+            continue
+        contracts[sym] = _parse_contract_item(item)
+        if sym == sym_u:
+            matched_raw = item
+
+    if contracts:
+        state_io.atomic_write_json(cache_path, {"ts": time.time(), "contracts": contracts})
+
+    if matched_raw is None:
+        return {"ok": False, "code": 109418, "msg": f"Symbol {sym_u} not listed on BingX Perpetual Swap"}
+
+    status = matched_raw.get("status", 1)
+    api_open = str(matched_raw.get("apiStateOpen", "true")).lower()
+    if int(status if status is not None else 1) != 1 or api_open == "false":
+        return {"ok": False, "code": 109419, "msg": f"Symbol {sym_u} is offline or disabled for API trading"}
+
+    return {"ok": True, "code": 0, "spec": contracts[sym_u]}
+
+
 def get_contract_spec(symbol: str, refresh: bool = False) -> dict:
     """
     Fetches live BingX contract mintick, quantity precision, and min order size

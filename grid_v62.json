@@ -1,0 +1,8 @@
+{
+  "chop_mode": ["half_size"],
+  "chop_risk_mult": [0.5, 0.75],
+  "mem_bars": [0, 2],
+  "allow_opp_rb": [false],
+  "min_score": [6, 7],
+  "risk_pct": [3.0, 5.0]
+}

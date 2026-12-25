@@ -270,13 +270,13 @@ def run_walkforward(
     tot_oos_gw = tot_oos_gl = 0.0
     tot_is_n = tot_oos_n = 0
     tot_is_r_sum = tot_oos_r_sum = 0.0
-    worst_oos_dd = 0.0
+    worst_oos_dd = worst_oos_eq_dd = 0.0
     best_win_streak = worst_loss_streak = 0
     prof_windows = 0
 
     header = (
         f"{'Win':>3}  {'OOS Dates':>11}  {'IS n/PF/Net$':>18}  {'OOS n/PF/Net$':>19}  "
-        f"{'OOS DD':>6}  {'WFE%':>7}  Selected Config"
+        f"{'OOS DD':>6}  {'EqDD%':>6}  {'WFE%':>7}  Selected Config"
     )
     print("\n" + header)
     print("-" * len(header))
@@ -309,6 +309,7 @@ def run_walkforward(
         oos_net = float(r_oos.get("net", 0.0))
         oos_exp = float(r_oos.get("exp_r", 0.0))
         oos_dd = float(r_oos.get("max_dd_pct", 0.0))
+        oos_eq_dd = float(r_oos.get("max_eq_dd_pct", oos_dd))
         oos_rate = oos_net / oos_days
         oos_gw, oos_gl = _extract_gross(r_oos)
         best_win_streak = max(best_win_streak, int(r_oos.get("max_win_streak", 0)))
@@ -328,13 +329,14 @@ def run_walkforward(
         tot_is_r_sum += is_n * is_exp
         tot_oos_r_sum += oos_n * oos_exp
         worst_oos_dd = max(worst_oos_dd, oos_dd)
+        worst_oos_eq_dd = max(worst_oos_eq_dd, oos_eq_dd)
         if oos_net > 0:
             prof_windows += 1
 
         dates_lbl = f"{_ts_md(oos_s)}..{_ts_md(oos_e)}"
         is_col = f"{is_n:>3}/{min(is_pf, 99.0):>4.2f}/{is_net:>+7.2f}"
         oos_col = f"{oos_n:>3}/{min(oos_pf, 99.0):>4.2f}/{oos_net:>+8.2f}"
-        print(f"{win['idx']:>3}  {dates_lbl:>11}  {is_col:>18}  {oos_col:>19}  {oos_dd:>5.1f}%  {wfe_str:>7}  {best_label}")
+        print(f"{win['idx']:>3}  {dates_lbl:>11}  {is_col:>18}  {oos_col:>19}  {oos_dd:>5.1f}%  {oos_eq_dd:>5.1f}%  {wfe_str:>7}  {best_label}")
 
         rows.append({
             "window": win["idx"],
@@ -343,6 +345,9 @@ def run_walkforward(
             "is_n": is_n, "is_pf": round(is_pf, 2), "is_net": round(is_net, 2), "is_exp_r": round(is_exp, 3),
             "oos_n": oos_n, "oos_pf": round(oos_pf, 2), "oos_net": round(oos_net, 2), "oos_exp_r": round(oos_exp, 3),
             "oos_dd_pct": round(oos_dd, 1),
+            "oos_eq_dd_pct": round(oos_eq_dd, 1),
+            "avg_adv_sel_1b_r": float(r_oos.get("avg_adv_sel_1b_r", 0.0)),
+            "avg_adv_sel_3b_r": float(r_oos.get("avg_adv_sel_3b_r", 0.0)),
             "oos_win_strk": int(r_oos.get("max_win_streak", 0)),
             "oos_loss_strk": int(r_oos.get("max_loss_streak", 0)),
             "chop_bars_pct": float(r_oos.get("chop_bars_pct", 0.0)),
@@ -366,7 +371,7 @@ def run_walkforward(
     print(f"  Weighted OOS ExpR : {avg_oos_exp:+.3f}R (vs IS {avg_is_exp:+.3f}R | ExpR WFE: {exp_wfe:.1f}%)")
     print(f"  Composite WFE     : {comp_wfe:.1f}%  (pass >= 50%, strong >= 70%)")
     print(f"  Profitable Windows: {prof_windows}/{len(windows)} ({win_pct:.0f}% | target >= 60%)")
-    print(f"  Worst Window DD   : {worst_oos_dd:.1f}% | Window Streaks: +{best_win_streak}W / -{worst_loss_streak}L")
+    print(f"  Worst Window DD   : Closed {worst_oos_dd:.1f}% | Floating EqDD {worst_oos_eq_dd:.1f}% | Window Streaks: +{best_win_streak}W / -{worst_loss_streak}L")
 
     passed = (stitched_oos_pf >= 1.20) and (comp_wfe >= 50.0) and (win_pct >= 60.0)
     print(f"  VERDICT           : {'PASS — Robust across rolling regimes' if passed else 'MIXED/FAIL — Review weak OOS windows before scaling'}")
@@ -412,6 +417,7 @@ def evaluate_config(name: str, cfg: dict, full_data, is_data, oos_data) -> dict:
     pf = float(full.get("pf", 0.0))
     exp_r = float(full.get("exp_r", 0.0))
     dd = float(full.get("max_dd_pct", 0.0))
+    eq_dd = float(full.get("max_eq_dd_pct", dd))
 
     eff_pf = min(pf, 4.0)
     eff_oos_pf = min(oos_pf, 4.0) if (oos_data and oos_n > 0) else (0.0 if oos_data else eff_pf)
@@ -425,6 +431,9 @@ def evaluate_config(name: str, cfg: dict, full_data, is_data, oos_data) -> dict:
         "exp_r": round(exp_r, 3),
         "net": round(float(full.get("net", 0.0)), 2),
         "max_dd_pct": round(dd, 1),
+        "max_eq_dd_pct": round(eq_dd, 1),
+        "avg_adv_sel_1b_r": float(full.get("avg_adv_sel_1b_r", 0.0)),
+        "avg_adv_sel_3b_r": float(full.get("avg_adv_sel_3b_r", 0.0)),
         "max_win_strk": int(full.get("max_win_streak", 0)),
         "max_loss_strk": int(full.get("max_loss_streak", 0)),
         "is_n": is_n,
@@ -442,7 +451,7 @@ def evaluate_config(name: str, cfg: dict, full_data, is_data, oos_data) -> dict:
 def _print_row(prefix: str, r: dict) -> None:
     print(
         f"{prefix:>3}  {r['n']:>3} {r['wr']:>5.1f} {r['pf']:>5.2f} {r['exp_r']:>+6.2f} "
-        f"{r['net']:>+7.2f} {r['max_dd_pct']:>5.1f} {r['is_n']:>3}/{r['is_pf']:>4.2f} "
+        f"{r['net']:>+7.2f} {r['max_dd_pct']:>5.1f} {r.get('max_eq_dd_pct', r['max_dd_pct']):>5.1f} {r['is_n']:>3}/{r['is_pf']:>4.2f} "
         f"{r['oos_n']:>3}/{min(r['oos_pf'], 99.0):>5.2f} {r['wrong_dir']:>4} {r['wick_out']:>4}  {r['name']}"
     )
 
@@ -473,34 +482,8 @@ def _parse_inline_overrides(items: list[str]) -> dict:
     return ov
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="SOL-MTF Multi-Config Backtester & Rolling Walk-Forward Engine")
-    parser.add_argument("--mode", choices=["presets", "grid", "compare", "wf"], default="presets")
-    parser.add_argument("--days", type=int, default=90, help="Historical days to fetch/cache (e.g., 60, 90, 150)")
-    parser.add_argument("--split", type=float, default=0.7, help="Single IS split ratio for presets/grid/compare")
-    parser.add_argument("--wf-windows", type=int, default=5, help="Sequential OOS windows for --mode wf")
-    parser.add_argument("--wf-ratio", type=float, default=3.0, help="IS:OOS length ratio for --mode wf (default 3.0)")
-    parser.add_argument("--wf-type", choices=["rolling", "anchored"], default="rolling")
-    parser.add_argument("--wf-metric", choices=["score", "pf", "exp_r", "net"], default="score")
-    parser.add_argument("--min-is-trades", type=int, default=15, help="Min IS trades when optimizing inside --mode wf")
-    parser.add_argument("--min-trades", type=int, default=8, help="Minimum total trades required for ranking")
-    parser.add_argument("--min-oos-trades", type=int, default=3, help="Minimum OOS trades required when split is enabled")
-    parser.add_argument("--sort", choices=["score", "oos_pf", "oos_exp_r", "pf", "exp_r", "net"], default="score")
-    parser.add_argument("--top", type=int, default=20, help="Rows to print in console")
-    parser.add_argument("--grid", type=str, default="", help="Optional path to custom JSON parameter grid")
-    parser.add_argument("--configs", nargs="*", default=[], help="Config JSON paths for --mode compare or wf")
-    parser.add_argument("--symbol", type=str, default="", help="Override trading symbol (e.g., ETH-USDT, BTC-USDT)")
-    parser.add_argument("--override", nargs="*", default=[], help="Inline key=val overrides (e.g. regime.chop_mode=pause)")
-    parser.add_argument("--refresh", action="store_true", help="Ignore disk cache and re-download BingX candles")
-    parser.add_argument("--out", type=str, default="sweep_results.csv", help="CSV output path")
-    args = parser.parse_args()
-
-    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-        base_cfg = json.load(f)
-    if args.symbol:
-        base_cfg["symbols"] = [args.symbol.upper()]
-
-    inline_ov = _parse_inline_overrides(args.override) if args.override else {}
+def build_jobs(base_cfg: dict, args) -> list[tuple[str, dict]]:
+    inline_ov = _parse_inline_overrides(args.override) if getattr(args, "override", None) else {}
 
     def _load_cfg_file(path: str) -> dict:
         with open(path, "r", encoding="utf-8") as f:
@@ -522,7 +505,8 @@ def main() -> None:
                 grid_spec = json.load(f)
         keys = list(grid_spec.keys())
         combos = list(itertools.product(*(grid_spec[k] for k in keys)))
-        jobs.append(("BASELINE (config.json)", copy.deepcopy(run_base)))
+        if not getattr(args, "no_baseline", False):
+            jobs.append(("BASELINE (config.json)", copy.deepcopy(run_base)))
         for vals in combos:
             ov = dict(zip(keys, vals))
             jobs.append((_format_label(ov), apply_overrides(run_base, ov)))
@@ -537,7 +521,8 @@ def main() -> None:
             with open(args.grid, "r", encoding="utf-8") as f:
                 grid_spec = json.load(f)
             keys = list(grid_spec.keys())
-            jobs.append(("BASELINE", copy.deepcopy(run_base)))
+            if not getattr(args, "no_baseline", False):
+                jobs.append(("BASELINE", copy.deepcopy(run_base)))
             for vals in itertools.product(*(grid_spec[k] for k in keys)):
                 ov = dict(zip(keys, vals))
                 jobs.append((_format_label(ov), apply_overrides(run_base, ov)))
@@ -550,6 +535,38 @@ def main() -> None:
         else:
             sym_lbl = base_cfg.get("symbols", ["SOL-USDT"])[0]
             jobs.append((f"BASELINE ({sym_lbl})", copy.deepcopy(base_cfg)))
+    return jobs
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="SOL-MTF Multi-Config Backtester & Rolling Walk-Forward Engine")
+    parser.add_argument("--mode", choices=["presets", "grid", "compare", "wf"], default="presets")
+    parser.add_argument("--days", type=int, default=90, help="Historical days to fetch/cache (e.g., 60, 90, 150)")
+    parser.add_argument("--split", type=float, default=0.7, help="Single IS split ratio for presets/grid/compare")
+    parser.add_argument("--wf-windows", type=int, default=5, help="Sequential OOS windows for --mode wf")
+    parser.add_argument("--wf-ratio", type=float, default=3.0, help="IS:OOS length ratio for --mode wf (default 3.0)")
+    parser.add_argument("--wf-type", choices=["rolling", "anchored"], default="rolling")
+    parser.add_argument("--wf-metric", choices=["score", "pf", "exp_r", "net"], default="score")
+    parser.add_argument("--min-is-trades", type=int, default=15, help="Min IS trades when optimizing inside --mode wf")
+    parser.add_argument("--min-trades", type=int, default=8, help="Minimum total trades required for ranking")
+    parser.add_argument("--min-oos-trades", type=int, default=3, help="Minimum OOS trades required when split is enabled")
+    parser.add_argument("--sort", choices=["score", "oos_pf", "oos_exp_r", "pf", "exp_r", "net"], default="score")
+    parser.add_argument("--top", type=int, default=20, help="Rows to print in console")
+    parser.add_argument("--grid", type=str, default="", help="Optional path to custom JSON parameter grid")
+    parser.add_argument("--no-baseline", action="store_true", help="Do not auto-inject BASELINE into --mode grid or --mode wf")
+    parser.add_argument("--configs", nargs="*", default=[], help="Config JSON paths for --mode compare or wf")
+    parser.add_argument("--symbol", type=str, default="", help="Override trading symbol (e.g., ETH-USDT, BTC-USDT)")
+    parser.add_argument("--override", nargs="*", default=[], help="Inline key=val overrides (e.g. regime.chop_mode=pause)")
+    parser.add_argument("--refresh", action="store_true", help="Ignore disk cache and re-download BingX candles")
+    parser.add_argument("--out", type=str, default="sweep_results.csv", help="CSV output path")
+    args = parser.parse_args()
+
+    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+        base_cfg = json.load(f)
+    if args.symbol:
+        base_cfg["symbols"] = [args.symbol.upper()]
+
+    jobs = build_jobs(base_cfg, args)
 
     sym = base_cfg.get("symbols", ["SOL-USDT"])[0]
     spec = market_specs.get_contract_spec(sym, refresh=args.refresh)
@@ -605,7 +622,7 @@ def main() -> None:
         ranked.sort(key=lambda x: (x[args.sort], x["score"]), reverse=True)
 
     print(f"\n=== TOP {min(args.top, len(ranked))} CONFIGS (sort={args.sort}, min_n={args.min_trades}, min_oos={min_oos}) ===")
-    header = f"{'Rnk':>3}  {'N':>3} {'WR%':>5} {'PF':>5} {'ExpR':>6} {'Net$':>7} {'DD%':>5} {'IS n/PF':>8} {'OOS n/PF':>9} {'Wrng':>4} {'Wick':>4}  Configuration"
+    header = f"{'Rnk':>3}  {'N':>3} {'WR%':>5} {'PF':>5} {'ExpR':>6} {'Net$':>7} {'DD%':>5} {'EqDD%':>5} {'IS n/PF':>8} {'OOS n/PF':>9} {'Wrng':>4} {'Wick':>4}  Configuration"
     print(header)
     print("-" * len(header))
     baseline = next((r for r in results if r["name"].startswith("BASELINE")), None)

@@ -94,19 +94,84 @@ def fetch_live_ticker(symbol: str = "SOL-USDT", timeout: int = 8, exec_cfg: dict
     return out
 
 
+def _parse_kline_rows(raw: list) -> pd.DataFrame:
+    if not raw:
+        return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"])
+    if isinstance(raw[0], dict):
+        df = pd.DataFrame(raw).rename(columns={"time": "ts"})
+    else:
+        df = pd.DataFrame(
+            [row[:6] for row in raw],
+            columns=["ts", "open", "high", "low", "close", "volume"],
+        )
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = df[col].astype(float)
+    df["ts"] = df["ts"].astype(np.int64)
+    return df[["ts", "open", "high", "low", "close", "volume"]]
+
+
+def _backfill_binance_klines(
+    symbol: str,
+    interval: str,
+    end_ts: int,
+    needed_bars: int,
+    spacing: float,
+    timeout: int,
+) -> list[pd.DataFrame]:
+    """Backfills older bars (< end_ts) from Binance USDT-M Futures when BingX hits its 9,600-bar server cap."""
+    b_sym = symbol.replace("-", "").upper()
+    url = "https://fapi.binance.com/fapi/v1/klines"
+    chunks: list[pd.DataFrame] = []
+    seen_ts: set[int] = set()
+    cur_end = end_ts
+    while len(seen_ts) < needed_bars:
+        batch = min(1000, needed_bars - len(seen_ts) + 10)
+        try:
+            r = requests.get(
+                url,
+                params={"symbol": b_sym, "interval": interval, "limit": batch, "endTime": cur_end},
+                timeout=timeout,
+            )
+            if not r.ok:
+                break
+            raw = r.json()
+            if not isinstance(raw, list) or not raw:
+                break
+            df_b = _parse_kline_rows(raw)
+            df_b = df_b[df_b["ts"] <= cur_end].sort_values("ts")
+            if df_b.empty:
+                break
+            new_ts = [int(t) for t in df_b["ts"] if int(t) not in seen_ts]
+            if not new_ts:
+                break
+            seen_ts.update(new_ts)
+            chunks.append(df_b)
+            earliest = int(df_b["ts"].iloc[0])
+            if earliest >= cur_end:
+                break
+            cur_end = earliest - 1
+            time.sleep(min(spacing, 0.25))
+        except Exception as e:
+            print(f"[BINANCE BACKFILL ERR] {symbol} {interval}: {e}")
+            break
+    return chunks
+
+
 def fetch_klines_paginated(symbol: str, interval: str, total_bars: int = 3000, api_cfg: dict | None = None) -> pd.DataFrame:
-    """Chains BingX kline calls backwards via endTime with retries, dropping any incomplete live bar."""
+    """Chains BingX kline calls backwards via endTime with retries, deduplicating by ts and dropping any incomplete live bar."""
     api_cfg = api_cfg or {}
     base = api_cfg.get("bingx_base_url", "https://open-api.bingx.com")
-    spacing = float(api_cfg.get("request_spacing_sec", 1.1))
+    spacing = float(api_cfg.get("request_spacing_sec", 0.4))
     timeout = int(api_cfg.get("timeout_sec", 15))
     max_retries = int(api_cfg.get("max_retries", 4))
 
-    chunks = []
-    end_ts = None
-    remaining = total_bars + 1  # +1 so dropping forming bar still yields total_bars
-    while remaining > 0:
-        batch = min(1000, remaining)
+    chunks: list[pd.DataFrame] = []
+    seen_ts: set[int] = set()
+    end_ts: int | None = None
+    target_bars = total_bars + 1  # +1 so dropping forming bar still yields total_bars
+
+    while len(seen_ts) < target_bars:
+        batch = min(1000, max(100, target_bars - len(seen_ts)))
         params = {"symbol": symbol, "interval": interval, "limit": batch}
         if end_ts is not None:
             params["endTime"] = end_ts
@@ -117,7 +182,7 @@ def fetch_klines_paginated(symbol: str, interval: str, total_bars: int = 3000, a
                 r = requests.get(f"{base}/openApi/swap/v3/quote/klines", params=params, timeout=timeout)
                 r.raise_for_status()
                 j = r.json()
-                if j.get("code", 0) != 0:
+                if int(j.get("code", 0) or 0) != 0:
                     raise RuntimeError(f"BingX code {j.get('code')}: {j.get('msg')}")
                 raw = j.get("data", [])
                 break
@@ -129,29 +194,41 @@ def fetch_klines_paginated(symbol: str, interval: str, total_bars: int = 3000, a
 
         if not raw:
             break
-        df_c = pd.DataFrame([
-            {
-                "ts": int(x["time"]),
-                "open": float(x["open"]),
-                "high": float(x["high"]),
-                "low": float(x["low"]),
-                "close": float(x["close"]),
-                "volume": float(x["volume"]),
-            }
-            for x in raw
-        ]).sort_values("ts")
-        chunks.append(df_c)
+
+        df_c = _parse_kline_rows(raw).drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
+        if end_ts is not None:
+            df_c = df_c[df_c["ts"] <= end_ts].reset_index(drop=True)
+        if df_c.empty:
+            break
+
         earliest = int(df_c["ts"].iloc[0])
+
+        new_ts = [int(t) for t in df_c["ts"] if int(t) not in seen_ts]
+        if not new_ts:
+            break
+
+        seen_ts.update(new_ts)
+        chunks.append(df_c)
         if end_ts is not None and earliest >= end_ts:
             break
         end_ts = earliest - 1
-        remaining -= len(df_c)
-        time.sleep(spacing)
-        if len(df_c) < batch:
-            break
+        if len(seen_ts) < target_bars:
+            time.sleep(spacing)
 
     if not chunks:
         return fetch_klines(symbol, interval, min(total_bars, 1000), api_cfg)
+
+    # BingX swap v3/quote/klines enforces a ~9,600-bar rolling retention cap per interval (100d on 15m).
+    # When more history is requested and BingX hit that wall, backfill strictly older bars from Binance USDT-M Futures.
+    if (
+        len(seen_ts) < target_bars
+        and len(seen_ts) >= 9000
+        and end_ts is not None
+        and api_cfg.get("backfill_binance", True)
+        and "bingx.com" in base
+    ):
+        bf_chunks = _backfill_binance_klines(symbol, interval, end_ts, target_bars - len(seen_ts), spacing, timeout)
+        chunks.extend(bf_chunks)
 
     df = pd.concat(chunks, ignore_index=True).drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
     bar_ms = _INTERVAL_MS.get(interval, 900_000)

@@ -1,0 +1,6 @@
+window,is_start,is_end,is_days,oos_start,oos_end,oos_days,is_n,is_pf,is_net,is_exp_r,oos_n,oos_pf,oos_net,oos_exp_r,oos_dd_pct,oos_win_strk,oos_loss_strk,chop_bars_pct,wfe_pct,selected_config
+1,09-08,10-15,36.6,10-15,10-27,12.2,75,0.96,-2.17,0.062,23,0.84,-2.8,-0.036,15.7,4,4,92.4,,chop_mode=half_size | trigs=PB+BO+ST+MC+SW+RB | mem_bars=2 | allow_opp_rb=False
+2,09-20,10-27,36.6,10-27,11-08,12.2,73,1.02,1.26,0.107,22,1.52,10.62,0.48,13.2,2,3,71.3,2533.7,chop_mode=half_size | trigs=PB+BO+ST+MC+SW+RB | mem_bars=0 | allow_opp_rb=False
+3,10-03,11-08,36.6,11-08,11-21,12.2,78,1.31,20.57,0.264,31,2.01,33.02,0.633,17.7,5,5,35.5,481.9,chop_mode=half_size | trigs=PB+BO+ST+MC+SW+RB | mem_bars=2 | allow_opp_rb=False
+4,10-15,11-21,36.6,11-21,12-03,12.2,69,1.48,31.2,0.413,17,1.13,2.03,0.203,13.0,2,2,81.4,19.5,chop_mode=half_size | trigs=PB+BO+ST+MC+SW+RB | mem_bars=0 | allow_opp_rb=False
+5,10-27,12-03,36.6,12-03,12-15,12.2,75,1.53,54.97,0.469,26,0.83,-4.7,-0.168,23.9,3,10,63.2,-25.6,chop_mode=half_size | trigs=PB+BO+ST+MC+SW+RB | mem_bars=2 | allow_opp_rb=False

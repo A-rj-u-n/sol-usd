@@ -1,0 +1,10 @@
+{
+  "enabled_triggers": [
+    ["PB", "BO", "ST", "MC", "RB", "SW"],
+    ["PB", "BO", "ST", "MC", "SW"]
+  ],
+  "stop_mode": ["Swing", "ATR"],
+  "sl_mult": [1.5, 1.8, 2.2],
+  "chop_max": [0.0, 52.0, 55.0, 58.0],
+  "btc_mode": ["Off", "BTC not against"]
+}

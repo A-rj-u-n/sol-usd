@@ -48,7 +48,7 @@ def load_state(initial_capital: float = 50.0, notify_heartbeat: bool = True) -> 
         "macro_warned_event": None, "tracked_msg_ids": [],
         "pending_ai_signals": {}, "proximity_alerted": [],
         "regime_state": "TREND", "regime_risk_mult": 1.0,
-        "last_scanned_bar_ts": {},
+        "last_scanned_bar_ts": {}, "pair_states": {}, "pair_regimes": {},
     }
     st = load_json(STATE_FILE, defaults)
     for k, dv in defaults.items():
@@ -56,6 +56,10 @@ def load_state(initial_capital: float = 50.0, notify_heartbeat: bool = True) -> 
             st[k] = dict(dv) if isinstance(dv, dict) else (list(dv) if isinstance(dv, list) else dv)
     if not isinstance(st.get("last_scanned_bar_ts"), dict):
         st["last_scanned_bar_ts"] = {}
+    if not isinstance(st.get("pair_states"), dict):
+        st["pair_states"] = {}
+    if not isinstance(st.get("pair_regimes"), dict):
+        st["pair_regimes"] = {}
 
     if st.get("day") != today:
         if notify_heartbeat and st.get("day"):
@@ -320,6 +324,42 @@ def _handle_watchdog_events(events: list[dict], config: dict, state: dict) -> No
             )
 
 
+def _get_pair_state(state: dict, symbol: str, primary_symbol: str) -> dict:
+    p_states = state.setdefault("pair_states", {})
+    if symbol not in p_states:
+        if symbol == primary_symbol:
+            p_states[symbol] = {
+                "trigger_mem": dict(state.get("trigger_mem") or {"LONG": None, "SHORT": None}),
+                "regime_state": state.get("regime_state", "TREND"),
+                "regime_risk_mult": float(state.get("regime_risk_mult", 1.0)),
+                "last_shock_bar_ts": int(state.get("last_shock_bar_ts", 0)),
+                "shock_pause_until_ts": int(state.get("shock_pause_until_ts", 0)),
+                "shock_allow_sw": bool(state.get("shock_allow_sw", False)),
+                "last_context": dict(state.get("last_context") or {}),
+            }
+        else:
+            p_states[symbol] = {
+                "trigger_mem": {"LONG": None, "SHORT": None},
+                "regime_state": "TREND",
+                "regime_risk_mult": 1.0,
+                "last_shock_bar_ts": 0,
+                "shock_pause_until_ts": 0,
+                "shock_allow_sw": False,
+                "last_context": {},
+            }
+    ps = p_states[symbol]
+    ps["consecutive_losses"] = state.get("consecutive_losses", 0)
+    return ps
+
+
+def _sync_primary_state(state: dict, ps: dict, symbol: str, primary_symbol: str) -> None:
+    if symbol != primary_symbol:
+        return
+    for k in ("trigger_mem", "regime_state", "regime_risk_mult", "last_shock_bar_ts", "shock_pause_until_ts", "shock_allow_sw", "last_context"):
+        if k in ps:
+            state[k] = ps[k]
+
+
 def run_once() -> None:
     now_str = datetime.now(timezone.utc).strftime("%H:%M")
     config = load_json(CONFIG_FILE, {})
@@ -378,28 +418,49 @@ def run_once() -> None:
             if live_eq > 0:
                 state["equity"] = round(live_eq, 2)
 
-    for symbol in config.get("symbols", ["SOL-USDT"]):
+    pairs = tracker.get_configured_pairs(config)
+    primary_symbol = next(iter(pairs), "SOL-USDT")
+
+    for symbol, pair_info in pairs.items():
+        pair_mode = str(pair_info.get("mode", "shadow")).lower()
+        if pair_mode == "off":
+            continue
+
+        pair_cfg = tracker.get_pair_config(config, symbol)
+        pair_risk = pair_cfg.get("risk", {})
+        pair_strat = pair_cfg.get("strategy", {})
+        pair_shock = pair_cfg.get("shock_and_ai", {})
+        pair_exec = pair_cfg.get("execution", {})
+        pair_state = _get_pair_state(state, symbol, primary_symbol)
+        is_shadow_pair = pair_mode == "shadow"
+
+        if pair_risk.get("use_live_commission_rate", True):
+            live_comm = market_specs.get_live_commission_rates(pair_exec.get("mode", "live"))
+            pair_risk["fee_pct_side"] = float(live_comm["taker_pct"])
+            pair_risk["maker_fee_pct"] = float(live_comm["maker_pct"])
+
         df_15m = bingx_api.fetch_klines(symbol, tf_cfg["entry"], limits.get("15m", 1000), api_cfg)
         bar_ts = int(df_15m["ts"].iloc[-1])
 
         # 1a. Reconcile BingX VST/live positions first so exchange SL/TP hits sync immediately
-        ex_closed = tracker.reconcile_exchange_trades(symbol, config)
-        _handle_closed_trades(ex_closed, config, state, bar_ts, df_15m=df_15m)
+        if not is_shadow_pair:
+            ex_closed = tracker.reconcile_exchange_trades(symbol, pair_cfg)
+            _handle_closed_trades(ex_closed, pair_cfg, state, bar_ts, df_15m=df_15m)
 
         # 1b. Grade OPEN paper trades, MFE/MAE on exchange trades, shadow signals & 4h post-exit autopsy
-        closed, events = tracker.grade_open_trades(symbol, df_15m, risk_cfg)
+        closed, events = tracker.grade_open_trades(symbol, df_15m, pair_risk)
         for ev in events:
             if ev["type"] == "TIME_STOP_REQ":
                 c_res = execution.close_position_side(
-                    ev["symbol"], ev["side"], ev["qty"], exec_cfg,
+                    ev["symbol"], ev["side"], ev["qty"], pair_exec,
                     tracked_order_ids=ev.get("tracked_order_ids") or None,
                 )
                 if c_res.get("ok"):
                     time.sleep(0.5)
                     ts_closed = tracker.reconcile_exchange_trades(
-                        ev["symbol"], config, status_override={ev["signal_id"]: "TIME_STOP"}
+                        ev["symbol"], pair_cfg, status_override={ev["signal_id"]: "TIME_STOP"}
                     )
-                    _handle_closed_trades(ts_closed, config, state, bar_ts, df_15m=df_15m)
+                    _handle_closed_trades(ts_closed, pair_cfg, state, bar_ts, df_15m=df_15m)
                 else:
                     telegram_bot.send_telegram(
                         f"⚠️ <b>TIME STOP CLOSE FAILED — {ev['symbol']}</b>\n"
@@ -413,42 +474,50 @@ def run_once() -> None:
                 elif ev["type"] == "BE":
                     telegram_bot.send_telegram(f"🛡️ <b>BREAKEVEN — {ev['symbol']}</b>\nReached {ev['be_at_r']}R → move SL to <code>{ev['sl']:.3f}</code>", state=state)
 
-        _handle_closed_trades(closed, config, state, bar_ts, df_15m=df_15m)
+        _handle_closed_trades(closed, pair_cfg, state, bar_ts, df_15m=df_15m)
 
         # 2. Fetch HTF context & evaluate closed bar
         time.sleep(spacing)
         df_1h = bingx_api.fetch_klines(symbol, tf_cfg["htf_1"], limits.get("1h", 300), api_cfg)
-        ctx1 = indicators.compute_htf_context(df_1h, strat_cfg.get("htf_fast", 20), strat_cfg.get("htf_slow", 50))
+        ctx1 = indicators.compute_htf_context(df_1h, pair_strat.get("htf_fast", 20), pair_strat.get("htf_slow", 50))
 
         time.sleep(spacing)
         df_4h = bingx_api.fetch_klines(symbol, tf_cfg["htf_2"], limits.get("4h", 300), api_cfg)
-        ctx2 = indicators.compute_htf_context(df_4h, strat_cfg.get("htf_fast", 20), strat_cfg.get("htf_slow", 50))
+        ctx2 = indicators.compute_htf_context(df_4h, pair_strat.get("htf_fast", 20), pair_strat.get("htf_slow", 50))
 
-        reg_cfg = config.get("regime", {})
+        reg_cfg = pair_cfg.get("regime", {})
         chop_mode = reg_cfg.get("chop_mode", "off")
-        prev_regime = state.get("regime_state", "TREND")
+        prev_regime = pair_state.get("regime_state", "TREND")
         reg_series = regime.compute_4h_regime_series(df_4h, reg_cfg)
         cur_regime = str(reg_series["state"][-1]) if len(reg_series["state"]) else "TREND"
-        cur_adx4 = float(reg_series["adx"][-1]) if len(reg_series["adx"]) else 0.0
-        cur_er4 = float(reg_series["er"][-1]) if len(reg_series["er"]) else 0.0
+        raw_adx4 = float(reg_series["adx"][-1]) if len(reg_series["adx"]) else 0.0
+        raw_er4 = float(reg_series["er"][-1]) if len(reg_series["er"]) else 0.0
+        cur_adx4 = 0.0 if math.isnan(raw_adx4) else raw_adx4
+        cur_er4 = 0.0 if math.isnan(raw_er4) else raw_er4
 
-        state["regime_state"] = cur_regime
-        state["regime_risk_mult"] = (
+        pair_state["regime_state"] = cur_regime
+        pair_state["regime_risk_mult"] = (
             float(reg_cfg.get("chop_risk_mult", 0.75))
             if (chop_mode in ("half_size", "profile") and cur_regime == "CHOP")
             else 1.0
         )
+        state.setdefault("pair_regimes", {})[symbol] = {
+            "state": cur_regime,
+            "adx4": round(cur_adx4, 1),
+            "er4": round(cur_er4, 2),
+        }
 
-        if chop_mode != "off" and cur_regime != prev_regime:
+        if chop_mode != "off" and cur_regime != prev_regime and not is_shadow_pair:
             telegram_bot.send_telegram(
                 f"🧭 <b>4H REGIME SHIFT — {symbol}</b>\n"
                 f"State: <b>{prev_regime} → {cur_regime}</b> (Mode: <code>{chop_mode}</code>)\n"
-                f"4h ADX: <b>{cur_adx4:.1f}</b> | 4h ER: <b>{cur_er4:.2f}</b> | Size Mult: <b>{state['regime_risk_mult']:.2f}x</b>",
+                f"4h ADX: <b>{cur_adx4:.1f}</b> | 4h ER: <b>{cur_er4:.2f}</b> | Size Mult: <b>{pair_state['regime_risk_mult']:.2f}x</b>",
                 state=state,
             )
 
         if chop_mode == "pause" and cur_regime == "CHOP":
-            state["trigger_mem"] = {"LONG": None, "SHORT": None}
+            pair_state["trigger_mem"] = {"LONG": None, "SHORT": None}
+            _sync_primary_state(state, pair_state, symbol, primary_symbol)
             print(f"[{now_str}] {symbol} | 4h Regime CHOP pause active (ADX4={cur_adx4:.1f}, ER4={cur_er4:.2f}).")
             save_json(STATE_FILE, state)
             continue
@@ -456,30 +525,32 @@ def run_once() -> None:
         # Deduplicate repeated scans of the exact same closed bar (e.g., restart or double --once)
         scanned_map = state.setdefault("last_scanned_bar_ts", {})
         if scanned_map.get(symbol) == bar_ts:
+            _sync_primary_state(state, pair_state, symbol, primary_symbol)
             print(f"[{now_str}] {symbol} | Bar {bar_ts} already scanned — skipping duplicate entry check.")
             continue
         scanned_map[symbol] = bar_ts
         save_json(STATE_FILE, state)
 
-        res = indicators.evaluate_bar(df_15m, ctx1, ctx2, btc_dir, config, state["equity"], state)
+        res = indicators.evaluate_bar(df_15m, ctx1, ctx2, btc_dir, pair_cfg, state["equity"], pair_state)
         ctx = res["context"]
         ctx["regime_state"] = cur_regime
         ctx["adx4"] = round(cur_adx4, 1)
         ctx["er4"] = round(cur_er4, 2)
-        state["last_context"] = ctx
+        pair_state["last_context"] = ctx
+        _sync_primary_state(state, pair_state, symbol, primary_symbol)
         save_json(STATE_FILE, state)
 
         # Layer 2 & 3: Volatility Shock Tripwire + Gemini AI Analyst (deduped per bar_ts)
         ai_fired_bar = False
-        if ctx.get("shock_detected") and shock_cfg.get("enabled", True) and state.get("last_shock_bar_ts") != bar_ts:
-            state["last_shock_bar_ts"] = bar_ts
-            pause_bars = int(shock_cfg.get("shock_pause_bars", 2))
-            state["shock_pause_until_ts"] = bar_ts + pause_bars * 900_000
+        if (not is_shadow_pair) and ctx.get("shock_detected") and pair_shock.get("enabled", True) and pair_state.get("last_shock_bar_ts") != bar_ts:
+            pair_state["last_shock_bar_ts"] = bar_ts
+            pause_bars = int(pair_shock.get("shock_pause_bars", 2))
+            pair_state["shock_pause_until_ts"] = bar_ts + pause_bars * 900_000
 
-            tk = bingx_api.fetch_live_ticker(symbol, exec_cfg=exec_cfg)
-            ai_res = ai_analyst.analyze_market_with_gemini(symbol, ctx, tk.get("funding_rate"), config, is_shock=True)
+            tk = bingx_api.fetch_live_ticker(symbol, exec_cfg=pair_exec)
+            ai_res = ai_analyst.analyze_market_with_gemini(symbol, ctx, tk.get("funding_rate"), pair_cfg, is_shock=True)
             trig = ai_res.get("trigger", "STAND_DOWN")
-            state["shock_allow_sw"] = (ai_res.get("classification") == "LIQUIDATION_SWEEP")
+            pair_state["shock_allow_sw"] = (ai_res.get("classification") == "LIQUIDATION_SWEEP")
             hl_txt = "\n".join(f"• {html.escape(str(h))}" for h in ai_res.get("headlines", [])[:3]) or "• None"
             ai_summary = html.escape(str(ai_res.get("summary", "")))
 
@@ -490,39 +561,48 @@ def run_once() -> None:
                 f"📝 {ai_summary}\n\n<b>Headlines:</b>\n{hl_txt}"
             )
             ai_sig = (
-                _build_ai_event_signal(symbol, trig, ctx, risk_cfg, state["equity"], state=state, config=config)
+                _build_ai_event_signal(symbol, trig, ctx, pair_risk, state["equity"], state=pair_state, config=pair_cfg)
                 if trig in ("NC_LONG", "NC_SHORT", "SW_LONG", "SW_SHORT")
                 else None
             )
 
             if ai_sig:
                 ai_fired_bar = True
-                if shock_cfg.get("ai_auto_paper", False):
+                if pair_shock.get("ai_auto_paper", False):
                     ai_open_trades = tracker.get_open_trades(symbol)
                     ai_live_pos = None
-                    if exec_cfg.get("enabled", False):
-                        lp_res = execution.get_open_positions(symbol, exec_cfg)
-                        ai_live_pos = lp_res.get("data") if (lp_res.get("ok") and isinstance(lp_res.get("data"), list)) else None
+                    ai_live_all = None
+                    if pair_exec.get("enabled", False):
+                        lp_all = execution.get_open_positions(None, pair_exec)
+                        if lp_all.get("ok") and isinstance(lp_all.get("data"), list):
+                            ai_live_all = lp_all.get("data")
+                            ai_live_pos = [p for p in ai_live_all if str(p.get("symbol", "")).upper() == symbol.upper()]
                     ai_can_open, ai_stack_reason = _can_stack_trade(
-                        ai_sig, ai_open_trades, ctx["price"], risk_cfg,
-                        exec_enabled=bool(exec_cfg.get("enabled", False)),
+                        ai_sig, ai_open_trades, ctx["price"], pair_risk,
+                        exec_enabled=bool(pair_exec.get("enabled", False)),
                         live_positions=ai_live_pos,
+                    )
+                    port_ok_ai, port_reason_ai = tracker.check_portfolio_risk_caps(
+                        ai_sig, symbol, config, state["equity"], live_positions_all=ai_live_all
                     )
                     day_pnl_pct_ai = (state["equity"] / max(state.get("day_start_equity", 50.0), 1.0) - 1) * 100
                     wk_pnl_pct_ai = (state["equity"] / max(state.get("week_start_equity", 50.0), 1.0) - 1) * 100
-                    max_wk_ai = risk_cfg.get("max_weekly_loss_pct", 0.0)
+                    max_wk_ai = pair_risk.get("max_weekly_loss_pct", 0.0)
                     daily_locked_ai = (
-                        state["alerts_today"] >= risk_cfg.get("max_trades_day", 5)
-                        or state["losses_today"] >= risk_cfg.get("max_losses_day", 3)
-                        or day_pnl_pct_ai <= -risk_cfg.get("max_daily_loss_pct", 7.0)
+                        state["alerts_today"] >= pair_risk.get("max_trades_day", 5)
+                        or state["losses_today"] >= pair_risk.get("max_losses_day", 3)
+                        or day_pnl_pct_ai <= -pair_risk.get("max_daily_loss_pct", 7.0)
                         or (max_wk_ai > 0 and wk_pnl_pct_ai <= -max_wk_ai)
                     )
-                    if macro["active"] or daily_locked_ai or not ai_can_open:
-                        reason_blk = "Macro Shield active" if macro["active"] else ("Daily/weekly lock active" if daily_locked_ai else ai_stack_reason)
+                    if macro["active"] or daily_locked_ai or not ai_can_open or not port_ok_ai:
+                        reason_blk = (
+                            "Macro Shield active" if macro["active"]
+                            else ("Daily/weekly lock active" if daily_locked_ai else (port_reason_ai if not port_ok_ai else ai_stack_reason))
+                        )
                         tracker.log_shadow_signal(ai_sig, symbol, bar_ts, ctx=ctx)
                         telegram_bot.send_telegram(brief + f"\n\n🛡️ <b>Auto Entry Blocked (Shadow):</b> <code>{html.escape(str(reason_blk))}</code>", state=state)
                     else:
-                        ex_out = tracker.open_trade_with_execution(ai_sig, symbol, bar_ts, config, ctx=ctx)
+                        ex_out = tracker.open_trade_with_execution(ai_sig, symbol, bar_ts, pair_cfg, ctx=ctx)
                         if ex_out.get("ok"):
                             ai_sig = ex_out["sig"]
                             state["alerts_today"] += 1
@@ -535,7 +615,7 @@ def run_once() -> None:
                             telegram_bot.send_telegram(brief + ex_note, reply_markup=telegram_bot.signal_keyboard(ai_sig), state=state)
                         else:
                             if ex_out.get("closed_row"):
-                                _handle_closed_trades([ex_out["closed_row"]], config, state, bar_ts, df_15m=df_15m)
+                                _handle_closed_trades([ex_out["closed_row"]], pair_cfg, state, bar_ts, df_15m=df_15m)
                             telegram_bot.send_telegram(brief + f"\n\n⚠️ <b>Execution Rejected:</b> <code>{html.escape(str(ex_out.get('msg')))}</code>", state=state)
                 else:
                     pid = uuid.uuid4().hex[:6]
@@ -549,12 +629,18 @@ def run_once() -> None:
                     telegram_bot.send_telegram(sig_brief, reply_markup=telegram_bot.ai_signal_keyboard(pid, ai_sig), state=state)
             else:
                 telegram_bot.send_telegram(brief, state=state)
+            _sync_primary_state(state, pair_state, symbol, primary_symbol)
             save_json(STATE_FILE, state)
 
-        # 3. Regular strategy signal + concurrent stacking & shadow logging
+        # 3. Regular strategy signal + SHADOW routing / concurrent stacking / portfolio risk guard
         sig = res["signal"]
         if not sig:
-            print(f"[{now_str}] {symbol} | {res['reason']}")
+            print(f"[{now_str}] {symbol} ({pair_mode}) | {res['reason']}")
+            continue
+
+        if is_shadow_pair:
+            tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
+            print(f"[{now_str}] {symbol} [SHADOW] | Signal {sig['side']} {sig['triggers']} logged to shadow_signals.csv.")
             continue
 
         first_trig = sig["triggers"].split()[0]
@@ -566,24 +652,24 @@ def run_once() -> None:
             print(f"[{now_str}] {symbol} | Macro Shield active — logged as shadow.")
             continue
 
-        if bar_ts < state.get("shock_pause_until_ts", 0):
-            if not (first_trig == "SW" and state.get("shock_allow_sw", False)):
+        if bar_ts < pair_state.get("shock_pause_until_ts", 0):
+            if not (first_trig == "SW" and pair_state.get("shock_allow_sw", False)):
                 tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
                 print(f"[{now_str}] {symbol} | Shock pause active — logged as shadow.")
                 continue
 
-        if not in_session(strat_cfg.get("trade_session", "0000-2359")):
+        if not in_session(pair_strat.get("trade_session", "0000-2359")):
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
             print(f"[{now_str}] {symbol} | Outside UTC session — logged as shadow.")
             continue
 
         day_pnl_pct = (state["equity"] / max(state.get("day_start_equity", 50.0), 1.0) - 1) * 100
         wk_pnl_pct = (state["equity"] / max(state.get("week_start_equity", 50.0), 1.0) - 1) * 100
-        max_wk = risk_cfg.get("max_weekly_loss_pct", 0.0)
+        max_wk = pair_risk.get("max_weekly_loss_pct", 0.0)
         if (
-            state["alerts_today"] >= risk_cfg.get("max_trades_day", 5)
-            or state["losses_today"] >= risk_cfg.get("max_losses_day", 3)
-            or day_pnl_pct <= -risk_cfg.get("max_daily_loss_pct", 7.0)
+            state["alerts_today"] >= pair_risk.get("max_trades_day", 5)
+            or state["losses_today"] >= pair_risk.get("max_losses_day", 3)
+            or day_pnl_pct <= -pair_risk.get("max_daily_loss_pct", 7.0)
             or (max_wk > 0 and wk_pnl_pct <= -max_wk)
         ):
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
@@ -592,12 +678,15 @@ def run_once() -> None:
 
         open_trades = tracker.get_open_trades(symbol)
         live_pos = None
-        if exec_cfg.get("enabled", False):
-            lp_res = execution.get_open_positions(symbol, exec_cfg)
-            live_pos = lp_res.get("data") if (lp_res.get("ok") and isinstance(lp_res.get("data"), list)) else None
+        live_pos_all = None
+        if pair_exec.get("enabled", False):
+            lp_all_res = execution.get_open_positions(None, pair_exec)
+            if lp_all_res.get("ok") and isinstance(lp_all_res.get("data"), list):
+                live_pos_all = lp_all_res.get("data")
+                live_pos = [p for p in live_pos_all if str(p.get("symbol", "")).upper() == symbol.upper()]
         can_open, stack_reason = _can_stack_trade(
-            sig, open_trades, ctx["price"], risk_cfg,
-            exec_enabled=bool(exec_cfg.get("enabled", False)),
+            sig, open_trades, ctx["price"], pair_risk,
+            exec_enabled=bool(pair_exec.get("enabled", False)),
             live_positions=live_pos,
         )
         if not can_open:
@@ -605,8 +694,16 @@ def run_once() -> None:
             print(f"[{now_str}] {symbol} | {stack_reason} — logged as shadow.")
             continue
 
+        port_ok, port_reason = tracker.check_portfolio_risk_caps(
+            sig, symbol, config, state["equity"], live_positions_all=live_pos_all
+        )
+        if not port_ok:
+            tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
+            print(f"[{now_str}] {symbol} | {port_reason} — logged as shadow.")
+            continue
+
         # 4. Directional cooldown check
-        cd_loss_same, cd_loss_opp, cd_win = risk_cfg.get("cd_loss", 5), risk_cfg.get("cd_loss_opp", 2), risk_cfg.get("cd_win", 2)
+        cd_loss_same, cd_loss_opp, cd_win = pair_risk.get("cd_loss", 5), pair_risk.get("cd_loss_opp", 2), pair_risk.get("cd_win", 2)
         cd_req = (cd_loss_same if sig["side"] == state.get("last_exit_side") else cd_loss_opp) if state.get("last_was_loss") else cd_win
         bars_since = (bar_ts - state.get("last_exit_ts", 0)) // 900_000
         if state.get("last_exit_ts", 0) > 0 and bars_since < cd_req:
@@ -615,10 +712,10 @@ def run_once() -> None:
             continue
 
         # 5. Execute on BingX (if enabled) + log, alert & chart
-        ex_out = tracker.open_trade_with_execution(sig, symbol, bar_ts, config, ctx=ctx)
+        ex_out = tracker.open_trade_with_execution(sig, symbol, bar_ts, pair_cfg, ctx=ctx)
         if not ex_out.get("ok"):
             if ex_out.get("closed_row"):
-                _handle_closed_trades([ex_out["closed_row"]], config, state, bar_ts, df_15m=df_15m)
+                _handle_closed_trades([ex_out["closed_row"]], pair_cfg, state, bar_ts, df_15m=df_15m)
             err_txt = html.escape(str(ex_out.get("msg", "Unknown error")))
             print(f"[{now_str}] {symbol} | BingX execution rejected: {err_txt}")
             telegram_bot.send_telegram(
@@ -633,8 +730,8 @@ def run_once() -> None:
         state["alerts_today"] += 1
 
         msg = telegram_bot.format_signal_alert(
-            symbol=symbol, sig=sig, leverage=risk_cfg.get("leverage", 10),
-            alerts_today=state["alerts_today"], max_trades_day=risk_cfg.get("max_trades_day", 5),
+            symbol=symbol, sig=sig, leverage=pair_risk.get("leverage", 10),
+            alerts_today=state["alerts_today"], max_trades_day=pair_risk.get("max_trades_day", 5),
             alert_fmt=notif_cfg.get("alert_fmt", "Text"),
         )
         if stack_reason in ("PYRAMID_OK", "OPP_REV_OK"):
@@ -650,7 +747,7 @@ def run_once() -> None:
         print(msg)
         telegram_bot.send_telegram(msg, reply_markup=telegram_bot.signal_keyboard(sig), state=state)
         if notif_cfg.get("send_chart_on_sig", True):
-            telegram_bot.send_photo(charting.render_chart_png(df_15m, symbol, config, tracker.get_open_trades(symbol)), state=state)
+            telegram_bot.send_photo(charting.render_chart_png(df_15m, symbol, pair_cfg, tracker.get_open_trades(symbol)), state=state)
         save_json(STATE_FILE, state)
 
 
@@ -690,12 +787,16 @@ if __name__ == "__main__":
                             risk_cfg["fee_pct_side"] = float(live_comm["taker_pct"])
                             risk_cfg["maker_fee_pct"] = float(live_comm["maker_pct"])
 
-                        for sym in config.get("symbols", ["SOL-USDT"]):
-                            ex_closed = tracker.reconcile_exchange_trades(sym, config)
-                            _handle_closed_trades(ex_closed, config, state, closed_bar_ts)
-                            if exec_cfg.get("enabled", False):
-                                wd_events = tracker.watchdog_check_exchange_protection(sym, config)
-                                _handle_watchdog_events(wd_events, config, state)
+                        for sym, p_info in tracker.get_configured_pairs(config).items():
+                            if str(p_info.get("mode", "shadow")).lower() not in ("vst", "live"):
+                                continue
+                            pair_cfg = tracker.get_pair_config(config, sym)
+                            pair_exec = pair_cfg.get("execution", {})
+                            ex_closed = tracker.reconcile_exchange_trades(sym, pair_cfg)
+                            _handle_closed_trades(ex_closed, pair_cfg, state, closed_bar_ts)
+                            if pair_exec.get("enabled", False):
+                                wd_events = tracker.watchdog_check_exchange_protection(sym, pair_cfg)
+                                _handle_watchdog_events(wd_events, pair_cfg, state)
 
                         if not state.get("paused", False) and check_live_proximity(config, state):
                             save_json(STATE_FILE, state)

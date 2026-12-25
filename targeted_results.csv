@@ -1,0 +1,98 @@
+name,n,wr,pf,exp_r,net,max_dd_pct,is_n,is_pf,oos_n,oos_pf,oos_exp_r,top_autopsy,wrong_dir,wick_out,score
+BASELINE (config.json),126,46.0,1.44,0.281,61.77,12.6,90,1.74,34,0.89,-0.01,WRONG_DIRECTION,45,3,1.145
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=0.0 | btc_mode=Off,126,46.0,1.44,0.281,61.77,12.6,90,1.74,34,0.89,-0.01,WRONG_DIRECTION,45,3,1.145
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=0.0 | btc_mode=BTC not against,118,46.6,1.41,0.298,54.01,13.8,84,1.66,32,0.94,0.061,WRONG_DIRECTION,41,3,1.154
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=52.0 | btc_mode=Off,94,47.9,1.43,0.346,47.59,18.8,72,1.95,22,0.45,-0.083,WRONG_DIRECTION,32,3,0.734
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=52.0 | btc_mode=BTC not against,87,48.3,1.35,0.361,35.66,16.8,67,1.75,20,0.52,0.025,WRONG_DIRECTION,30,2,0.803
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=55.0 | btc_mode=Off,106,49.1,1.68,0.365,77.1,9.5,78,2.13,28,0.83,0.016,WRONG_DIRECTION,34,3,1.414
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=55.0 | btc_mode=BTC not against,98,49.0,1.56,0.364,59.67,11.2,72,1.91,26,0.89,0.105,WRONG_DIRECTION,32,2,1.344
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=58.0 | btc_mode=Off,117,45.3,1.4,0.25,53.63,13.1,85,1.74,30,0.73,-0.06,WRONG_DIRECTION,42,3,0.965
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=58.0 | btc_mode=BTC not against,109,45.9,1.37,0.268,45.57,14.3,79,1.68,28,0.78,0.018,WRONG_DIRECTION,39,2,0.968
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=0.0 | btc_mode=Off,126,46.0,1.44,0.281,61.77,12.6,90,1.74,34,0.89,-0.01,WRONG_DIRECTION,45,3,1.145
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=0.0 | btc_mode=BTC not against,118,46.6,1.41,0.298,54.01,13.8,84,1.66,32,0.94,0.061,WRONG_DIRECTION,41,3,1.154
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=52.0 | btc_mode=Off,94,47.9,1.43,0.346,47.59,18.8,72,1.95,22,0.45,-0.083,WRONG_DIRECTION,32,3,0.734
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=52.0 | btc_mode=BTC not against,87,48.3,1.35,0.361,35.66,16.8,67,1.75,20,0.52,0.025,WRONG_DIRECTION,30,2,0.803
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=55.0 | btc_mode=Off,106,49.1,1.68,0.365,77.1,9.5,78,2.13,28,0.83,0.016,WRONG_DIRECTION,34,3,1.414
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=55.0 | btc_mode=BTC not against,98,49.0,1.56,0.364,59.67,11.2,72,1.91,26,0.89,0.105,WRONG_DIRECTION,32,2,1.344
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=58.0 | btc_mode=Off,117,45.3,1.4,0.25,53.63,13.1,85,1.74,30,0.73,-0.06,WRONG_DIRECTION,42,3,0.965
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=58.0 | btc_mode=BTC not against,109,45.9,1.37,0.268,45.57,14.3,79,1.68,28,0.78,0.018,WRONG_DIRECTION,39,2,0.968
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=0.0 | btc_mode=Off,126,46.0,1.44,0.281,61.77,12.6,90,1.74,34,0.89,-0.01,WRONG_DIRECTION,45,3,1.145
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=0.0 | btc_mode=BTC not against,118,46.6,1.41,0.298,54.01,13.8,84,1.66,32,0.94,0.061,WRONG_DIRECTION,41,3,1.154
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=52.0 | btc_mode=Off,94,47.9,1.43,0.346,47.59,18.8,72,1.95,22,0.45,-0.083,WRONG_DIRECTION,32,3,0.734
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=52.0 | btc_mode=BTC not against,87,48.3,1.35,0.361,35.66,16.8,67,1.75,20,0.52,0.025,WRONG_DIRECTION,30,2,0.803
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=55.0 | btc_mode=Off,106,49.1,1.68,0.365,77.1,9.5,78,2.13,28,0.83,0.016,WRONG_DIRECTION,34,3,1.414
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=55.0 | btc_mode=BTC not against,98,49.0,1.56,0.364,59.67,11.2,72,1.91,26,0.89,0.105,WRONG_DIRECTION,32,2,1.344
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=58.0 | btc_mode=Off,117,45.3,1.4,0.25,53.63,13.1,85,1.74,30,0.73,-0.06,WRONG_DIRECTION,42,3,0.965
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=58.0 | btc_mode=BTC not against,109,45.9,1.37,0.268,45.57,14.3,79,1.68,28,0.78,0.018,WRONG_DIRECTION,39,2,0.968
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=0.0 | btc_mode=Off,166,45.2,1.47,0.192,78.04,18.4,121,1.31,45,1.88,0.32,WRONG_DIRECTION,65,15,1.565
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=0.0 | btc_mode=BTC not against,158,45.6,1.49,0.205,77.1,18.5,114,1.32,44,1.89,0.287,WRONG_DIRECTION,63,12,1.599
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=52.0 | btc_mode=Off,127,44.1,1.3,0.162,39.28,32.0,98,1.24,29,1.51,0.202,WRONG_DIRECTION,52,11,0.842
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=52.0 | btc_mode=BTC not against,121,43.8,1.33,0.154,40.73,29.0,93,1.27,28,1.51,0.146,WRONG_DIRECTION,51,9,0.921
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=55.0 | btc_mode=Off,142,46.5,1.52,0.232,71.05,33.6,105,1.34,37,2.1,0.313,WRONG_DIRECTION,56,10,1.426
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=55.0 | btc_mode=BTC not against,135,45.9,1.5,0.216,65.71,32.2,99,1.3,36,2.12,0.273,WRONG_DIRECTION,55,8,1.436
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=58.0 | btc_mode=Off,158,46.2,1.54,0.224,84.65,16.1,114,1.4,43,2.04,0.321,WRONG_DIRECTION,61,14,1.816
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=58.0 | btc_mode=BTC not against,150,46.0,1.52,0.219,78.65,17.0,107,1.37,42,2.05,0.287,WRONG_DIRECTION,59,12,1.782
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=0.0 | btc_mode=Off,146,43.8,1.47,0.163,73.81,39.3,111,1.28,34,1.99,0.286,WRONG_DIRECTION,58,10,1.061
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=0.0 | btc_mode=BTC not against,140,42.9,1.45,0.133,68.19,50.3,106,1.25,33,1.97,0.238,WRONG_DIRECTION,56,10,0.71
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=52.0 | btc_mode=Off,115,44.3,1.33,0.185,42.79,35.9,93,1.32,22,1.35,0.234,WRONG_DIRECTION,47,9,0.69
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=52.0 | btc_mode=BTC not against,109,43.1,1.29,0.148,35.94,49.8,88,1.3,21,1.27,0.156,WRONG_DIRECTION,46,8,0.224
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=55.0 | btc_mode=Off,129,44.2,1.44,0.173,61.4,32.3,98,1.34,31,1.77,0.226,WRONG_DIRECTION,50,10,1.093
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=55.0 | btc_mode=BTC not against,123,43.1,1.4,0.14,52.91,45.0,93,1.29,30,1.74,0.171,WRONG_DIRECTION,49,9,0.684
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=58.0 | btc_mode=Off,137,43.8,1.37,0.163,56.96,42.8,104,1.26,32,1.58,0.19,WRONG_DIRECTION,51,12,0.66
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=58.0 | btc_mode=BTC not against,131,42.7,1.36,0.131,51.63,50.3,99,1.24,31,1.56,0.136,WRONG_DIRECTION,50,11,0.405
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=0.0 | btc_mode=Off,128,45.3,1.57,0.229,83.36,35.8,95,1.55,32,1.48,0.11,WRONG_DIRECTION,56,3,0.976
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=0.0 | btc_mode=BTC not against,121,45.5,1.59,0.232,80.63,40.6,90,1.52,30,1.61,0.193,WRONG_DIRECTION,53,3,0.953
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=52.0 | btc_mode=Off,103,46.6,1.46,0.272,56.04,41.1,82,1.66,21,0.81,0.032,WRONG_DIRECTION,42,4,0.37
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=52.0 | btc_mode=BTC not against,96,46.9,1.48,0.28,53.72,32.6,77,1.62,19,0.99,0.154,WRONG_DIRECTION,40,3,0.737
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=55.0 | btc_mode=Off,113,46.9,1.62,0.286,79.27,24.0,86,1.8,27,1.11,-0.002,WRONG_DIRECTION,45,4,1.123
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=55.0 | btc_mode=BTC not against,106,47.2,1.64,0.294,75.23,27.2,81,1.76,25,1.27,0.088,WRONG_DIRECTION,43,3,1.181
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=58.0 | btc_mode=Off,120,45.8,1.48,0.244,68.27,35.1,89,1.6,30,1.03,-0.006,WRONG_DIRECTION,50,3,0.65
+trigs=PB+BO+ST+MC+RB+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=58.0 | btc_mode=BTC not against,113,46.0,1.48,0.248,64.21,39.3,84,1.55,28,1.14,0.074,WRONG_DIRECTION,48,2,0.635
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=0.0 | btc_mode=Off,111,46.8,1.42,0.317,53.31,12.0,81,1.66,28,0.96,0.172,WRONG_DIRECTION,36,3,1.235
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=0.0 | btc_mode=BTC not against,105,46.7,1.4,0.315,47.5,13.0,78,1.58,25,1.03,0.215,WRONG_DIRECTION,34,3,1.245
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=52.0 | btc_mode=Off,84,46.4,1.44,0.323,43.18,16.9,66,1.85,18,0.53,-0.099,WRONG_DIRECTION,28,3,0.823
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=52.0 | btc_mode=BTC not against,79,46.8,1.35,0.339,31.86,15.2,63,1.63,16,0.61,0.033,WRONG_DIRECTION,27,2,0.881
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=55.0 | btc_mode=Off,93,48.4,1.53,0.359,57.04,11.0,70,1.91,23,0.87,0.194,WRONG_DIRECTION,28,3,1.313
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=55.0 | btc_mode=BTC not against,87,48.3,1.44,0.36,44.4,12.7,67,1.7,20,0.94,0.25,WRONG_DIRECTION,27,2,1.27
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=58.0 | btc_mode=Off,104,45.2,1.37,0.259,44.59,13.6,77,1.67,25,0.77,0.089,WRONG_DIRECTION,35,3,0.968
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.5 | chop_max=58.0 | btc_mode=BTC not against,98,44.9,1.33,0.254,37.07,15.0,74,1.57,22,0.82,0.126,WRONG_DIRECTION,34,2,0.943
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=0.0 | btc_mode=Off,111,46.8,1.42,0.317,53.31,12.0,81,1.66,28,0.96,0.172,WRONG_DIRECTION,36,3,1.235
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=0.0 | btc_mode=BTC not against,105,46.7,1.4,0.315,47.5,13.0,78,1.58,25,1.03,0.215,WRONG_DIRECTION,34,3,1.245
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=52.0 | btc_mode=Off,84,46.4,1.44,0.323,43.18,16.9,66,1.85,18,0.53,-0.099,WRONG_DIRECTION,28,3,0.823
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=52.0 | btc_mode=BTC not against,79,46.8,1.35,0.339,31.86,15.2,63,1.63,16,0.61,0.033,WRONG_DIRECTION,27,2,0.881
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=55.0 | btc_mode=Off,93,48.4,1.53,0.359,57.04,11.0,70,1.91,23,0.87,0.194,WRONG_DIRECTION,28,3,1.313
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=55.0 | btc_mode=BTC not against,87,48.3,1.44,0.36,44.4,12.7,67,1.7,20,0.94,0.25,WRONG_DIRECTION,27,2,1.27
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=58.0 | btc_mode=Off,104,45.2,1.37,0.259,44.59,13.6,77,1.67,25,0.77,0.089,WRONG_DIRECTION,35,3,0.968
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=1.8 | chop_max=58.0 | btc_mode=BTC not against,98,44.9,1.33,0.254,37.07,15.0,74,1.57,22,0.82,0.126,WRONG_DIRECTION,34,2,0.943
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=0.0 | btc_mode=Off,111,46.8,1.42,0.317,53.31,12.0,81,1.66,28,0.96,0.172,WRONG_DIRECTION,36,3,1.235
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=0.0 | btc_mode=BTC not against,105,46.7,1.4,0.315,47.5,13.0,78,1.58,25,1.03,0.215,WRONG_DIRECTION,34,3,1.245
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=52.0 | btc_mode=Off,84,46.4,1.44,0.323,43.18,16.9,66,1.85,18,0.53,-0.099,WRONG_DIRECTION,28,3,0.823
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=52.0 | btc_mode=BTC not against,79,46.8,1.35,0.339,31.86,15.2,63,1.63,16,0.61,0.033,WRONG_DIRECTION,27,2,0.881
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=55.0 | btc_mode=Off,93,48.4,1.53,0.359,57.04,11.0,70,1.91,23,0.87,0.194,WRONG_DIRECTION,28,3,1.313
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=55.0 | btc_mode=BTC not against,87,48.3,1.44,0.36,44.4,12.7,67,1.7,20,0.94,0.25,WRONG_DIRECTION,27,2,1.27
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=58.0 | btc_mode=Off,104,45.2,1.37,0.259,44.59,13.6,77,1.67,25,0.77,0.089,WRONG_DIRECTION,35,3,0.968
+trigs=PB+BO+ST+MC+SW | stop_mode=Swing | sl_mult=2.2 | chop_max=58.0 | btc_mode=BTC not against,98,44.9,1.33,0.254,37.07,15.0,74,1.57,22,0.82,0.126,WRONG_DIRECTION,34,2,0.943
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=0.0 | btc_mode=Off,148,45.3,1.41,0.196,65.22,21.1,109,1.23,39,1.91,0.395,WRONG_DIRECTION,57,14,1.491
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=0.0 | btc_mode=BTC not against,143,45.5,1.44,0.202,66.49,20.5,106,1.26,37,1.89,0.321,WRONG_DIRECTION,57,11,1.518
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=52.0 | btc_mode=Off,114,43.0,1.23,0.129,28.39,38.9,89,1.2,25,1.41,0.18,WRONG_DIRECTION,48,10,0.528
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=52.0 | btc_mode=BTC not against,110,42.7,1.25,0.122,30.26,22.3,86,1.23,24,1.41,0.113,WRONG_DIRECTION,48,8,0.946
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=55.0 | btc_mode=Off,127,45.7,1.45,0.207,58.68,33.1,95,1.29,32,2.05,0.356,WRONG_DIRECTION,51,9,1.324
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=55.0 | btc_mode=BTC not against,122,45.1,1.44,0.191,55.37,31.6,92,1.28,30,2.03,0.262,WRONG_DIRECTION,51,7,1.31
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=58.0 | btc_mode=Off,142,45.8,1.49,0.211,72.7,18.3,103,1.34,38,2.06,0.358,WRONG_DIRECTION,55,13,1.729
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.5 | chop_max=58.0 | btc_mode=BTC not against,137,45.3,1.48,0.197,69.05,18.7,100,1.33,36,2.04,0.28,WRONG_DIRECTION,55,11,1.675
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=0.0 | btc_mode=Off,131,45.0,1.5,0.199,71.45,37.7,102,1.29,28,2.34,0.485,WRONG_DIRECTION,52,8,1.41
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=0.0 | btc_mode=BTC not against,126,43.7,1.46,0.157,65.14,46.1,99,1.26,26,2.27,0.381,WRONG_DIRECTION,51,8,1.055
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=52.0 | btc_mode=Off,103,42.7,1.28,0.136,34.24,39.5,85,1.28,18,1.38,0.205,WRONG_DIRECTION,44,8,0.53
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=52.0 | btc_mode=BTC not against,99,41.4,1.24,0.096,27.76,51.8,82,1.25,17,1.29,0.107,WRONG_DIRECTION,44,7,0.093
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=55.0 | btc_mode=Off,116,44.8,1.44,0.191,58.27,30.7,90,1.35,26,1.86,0.372,WRONG_DIRECTION,46,8,1.225
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=55.0 | btc_mode=BTC not against,111,43.2,1.4,0.143,50.51,42.9,87,1.3,24,1.88,0.25,WRONG_DIRECTION,46,7,0.832
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=58.0 | btc_mode=Off,124,44.4,1.37,0.179,52.51,41.3,96,1.26,27,1.74,0.324,WRONG_DIRECTION,47,10,0.824
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=1.8 | chop_max=58.0 | btc_mode=BTC not against,119,42.9,1.34,0.134,46.7,48.1,93,1.25,25,1.67,0.203,WRONG_DIRECTION,47,9,0.521
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=0.0 | btc_mode=Off,113,46.0,1.51,0.248,70.19,38.5,87,1.52,25,1.46,0.215,WRONG_DIRECTION,47,3,0.886
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=0.0 | btc_mode=BTC not against,108,46.3,1.53,0.256,69.35,44.7,84,1.49,23,1.64,0.332,WRONG_DIRECTION,46,3,0.88
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=52.0 | btc_mode=Off,93,46.2,1.45,0.274,51.56,26.0,76,1.69,17,0.69,-0.052,WRONG_DIRECTION,37,4,0.66
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=52.0 | btc_mode=BTC not against,88,46.6,1.47,0.285,50.01,29.3,73,1.63,15,0.84,0.091,WRONG_DIRECTION,36,3,0.713
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=55.0 | btc_mode=Off,100,47.0,1.53,0.288,65.69,14.1,79,1.78,21,0.97,0.03,WRONG_DIRECTION,38,4,1.224
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=55.0 | btc_mode=BTC not against,95,47.4,1.56,0.299,63.97,28.7,76,1.72,19,1.17,0.153,WRONG_DIRECTION,38,3,1.028
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=58.0 | btc_mode=Off,107,45.8,1.4,0.24,53.73,38.1,82,1.57,24,0.96,0.021,WRONG_DIRECTION,43,3,0.482
+trigs=PB+BO+ST+MC+SW | stop_mode=ATR | sl_mult=2.2 | chop_max=58.0 | btc_mode=BTC not against,102,46.1,1.39,0.248,50.34,44.0,79,1.51,22,1.07,0.127,WRONG_DIRECTION,43,2,0.419

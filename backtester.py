@@ -148,8 +148,10 @@ def run_backtest(
     min_stop_atr, max_stop_atr = strat.get("min_stop_atr", 1.0), strat.get("max_stop_atr", 3.0)
 
     init_cap = float(risk.get("initial_capital", 50.0))
-    equity = peak_eq = init_cap
+    equity = peak_eq = peak_float_eq = init_cap
     max_dd_usd = max_dd_pct = 0.0
+    max_eq_dd_usd = max_eq_dd_pct = 0.0
+    total_fees = 0.0
 
     sizing_mode = risk.get("sizing_mode", "fixed")  # "fixed" | "percent"
     risk_pct = float(risk.get("risk_pct", 3.0))
@@ -264,14 +266,22 @@ def run_backtest(
                     fees = entry_fee + ex_fee
 
                 net = gross - fees
+                total_fees += fees
                 equity += net
                 peak_eq = max(peak_eq, equity)
+                peak_float_eq = max(peak_float_eq, equity)
                 dd_u = peak_eq - equity
                 dd_p = (dd_u / max(peak_eq, 1.0)) * 100.0
                 if dd_u > max_dd_usd:
                     max_dd_usd = dd_u
                 if dd_p > max_dd_pct:
                     max_dd_pct = dd_p
+                eq_dd_closed_u = max(0.0, peak_float_eq - equity)
+                eq_dd_closed_p = (eq_dd_closed_u / max(peak_float_eq, 1.0)) * 100.0
+                if eq_dd_closed_u > max_eq_dd_usd:
+                    max_eq_dd_usd = eq_dd_closed_u
+                if eq_dd_closed_p > max_eq_dd_pct:
+                    max_eq_dd_pct = eq_dd_closed_p
 
                 post_hi, post_lo = h[i + 1 : min(n_bars, i + 17)], l[i + 1 : min(n_bars, i + 17)]
                 if "TP" in outcome:
@@ -290,12 +300,44 @@ def run_backtest(
                         autopsy_tags["WRONG_DIRECTION"] += 1
 
                 r_val = net / pos["risk_usd"] if pos["risk_usd"] > 0 else 0.0
-                trades.append({"side": side, "trig": pos["trig"], "pnl": net, "r": r_val, "mfe_r": pos["mfe_r"]})
+                ei = pos["entry_i"]
+                adv_1b = (sgn * (c[ei + 1] - pos["entry"]) / pos["dist"]) if (ei + 1 < n_bars) else None
+                adv_3b = (sgn * (c[ei + 3] - pos["entry"]) / pos["dist"]) if (ei + 3 < n_bars) else None
+                trades.append({
+                    "side": side, "trig": pos["trig"], "pnl": net, "r": r_val,
+                    "mfe_r": pos["mfe_r"], "adv_1b": adv_1b, "adv_3b": adv_3b,
+                })
                 last_exit_i, last_exit_side, last_was_loss = i, side, net < 0
                 consec_losses = (consec_losses + 1) if net < 0 else (0 if net > 0 else consec_losses)
             else:
                 still_open.append(pos)
         open_positions = still_open
+
+        # Track intrabar worst-case floating equity drawdown while trades remain open
+        if open_positions:
+            worst_float = 0.0
+            close_float = 0.0
+            for pos in open_positions:
+                is_long = pos["side"] == "LONG"
+                sgn = 1 if is_long else -1
+                worst_px = l[i] if is_long else h[i]
+                if not fixed_mode and pos["tp1_done"]:
+                    q1 = pos["qty"] * tp1_pct
+                    q2 = pos["qty"] * (1.0 - tp1_pct)
+                    tp1_net = sgn * (pos["tp1"] - pos["entry"]) * q1 - (q1 * pos["tp1"] * tp_fee_pct + fee_usd + tp_slip_px * q1)
+                    worst_float += tp1_net + sgn * (worst_px - pos["entry"]) * q2
+                    close_float += tp1_net + sgn * (c[i] - pos["entry"]) * q2
+                else:
+                    worst_float += sgn * (worst_px - pos["entry"]) * pos["qty"]
+                    close_float += sgn * (c[i] - pos["entry"]) * pos["qty"]
+            worst_eq = equity + worst_float
+            eq_dd_u = max(0.0, peak_float_eq - worst_eq)
+            eq_dd_p = (eq_dd_u / max(peak_float_eq, 1.0)) * 100.0
+            if eq_dd_u > max_eq_dd_usd:
+                max_eq_dd_usd = eq_dd_u
+            if eq_dd_p > max_eq_dd_pct:
+                max_eq_dd_pct = eq_dd_p
+            peak_float_eq = max(peak_float_eq, equity + close_float)
 
         # 2. Volatility Shock Tripwire
         a = atr15[i]
@@ -538,10 +580,19 @@ def run_backtest(
             cur_w = 0
             max_l = max(max_l, cur_l)
 
+    adv_1b_vals = [t["adv_1b"] for t in trades if t.get("adv_1b") is not None]
+    adv_3b_vals = [t["adv_3b"] for t in trades if t.get("adv_3b") is not None]
+    avg_adv_sel_1b_r = (sum(adv_1b_vals) / len(adv_1b_vals)) if adv_1b_vals else 0.0
+    avg_adv_sel_3b_r = (sum(adv_3b_vals) / len(adv_3b_vals)) if adv_3b_vals else 0.0
+
     return {
         "n": n, "wins": wins, "wr": (wins / n * 100 if n else 0.0),
         "gw": gw, "gl": gl, "pf": pf, "net": net, "tot_r": tot_r, "exp_r": (tot_r / n if n else 0.0),
         "max_dd_usd": max_dd_usd, "max_dd_pct": max_dd_pct,
+        "max_eq_dd_usd": max_eq_dd_usd, "max_eq_dd_pct": max_eq_dd_pct,
+        "avg_adv_sel_1b_r": round(avg_adv_sel_1b_r, 4),
+        "avg_adv_sel_3b_r": round(avg_adv_sel_3b_r, 4),
+        "total_fees": round(total_fees, 4),
         "max_win_streak": max_w, "max_loss_streak": max_l,
         "taker_fee_pct": taker_fee_pct, "maker_fee_pct": maker_fee_pct,
         "chop_bars_pct": round(chop_bars_seen / max(eval_bars_seen, 1) * 100.0, 1),
