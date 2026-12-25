@@ -3,6 +3,7 @@ import pandas as pd
 import indicators
 import market_specs
 import regime
+import strategies
 
 
 def _align_htf(ts_15m: np.ndarray, htf_df: pd.DataFrame, htf_bar_ms: int, entry_bar_ms: int = 900_000) -> list[dict]:
@@ -57,12 +58,15 @@ def run_backtest(
     df_4h: pd.DataFrame,
     config: dict,
     df_btc_1h: pd.DataFrame | None = None,
+    df_btc_15m: pd.DataFrame | None = None,
 ) -> dict:
     strat = config.get("strategy", {})
     risk = config.get("risk", {})
     shock_cfg = config.get("shock_and_ai", {})
     reg_cfg = config.get("regime", {})
     exec_cfg = config.get("execution", {})
+    strat_name = strategies.resolve_strategy_name(config)
+    ec_cfg = strategies.get_early_cfg(config)
 
     htf_fast, htf_slow = strat.get("htf_fast", 20), strat.get("htf_slow", 50)
     ts_15m = df_15m["ts"].to_numpy(dtype=np.int64)
@@ -181,16 +185,20 @@ def run_backtest(
     shock_pause_bars = int(shock_cfg.get("shock_pause_bars", 2))
 
     open_positions: list[dict] = []
+    pending_ec: dict | None = None
     last_exit_i, last_exit_side, last_was_loss = -1000, None, False
     consec_losses = 0
     shock_pause_until_i = -1
     mem = {"LONG": None, "SHORT": None}
     trades = []
+    signals_total = 0
+    signals_filled = 0
     autopsy_tags = {"CLEAN_TP": 0, "LEFT_MONEY": 0, "WICK_OUT_STOP_HUNT": 0, "NEAR_MISS_TP": 0, "WRONG_DIRECTION": 0}
     blk = {
         "In trade": 0, "Vol/chop": 0, "Regime Chop": 0, "Shock pause": 0, "Cooldown": 0,
         "Score": 0, "MTF": 0, "TF1 RSI": 0, "BTC": 0, "Stop wide": 0, "Cost": 0,
         "MinQty": 0, "PASSED": 0, "Range/Side": 0,
+        "Speed Filter": 0, "ALT/BTC RS": 0, "Regime Filter": 0, "FeeGate": 0, "TTL Expired": 0,
     }
 
     n_bars = len(df_15m)
@@ -198,32 +206,132 @@ def run_backtest(
     chop_bars_seen = 0
     eval_bars_seen = 0
 
+    ec_signals: list[dict | None] | None = None
+    rs_long_ok = np.ones(n_bars, dtype=bool)
+    rs_short_ok = np.ones(n_bars, dtype=bool)
+    if strat_name in ("early_ifvg", "squeeze_ignition", "two_brain"):
+        ec_brain = strat_name if strat_name in ("early_ifvg", "squeeze_ignition") else str(ec_cfg["early_brain"]).lower()
+        if ec_brain == "early_ifvg":
+            ec_signals = strategies.generate_early_ifvg_signals(df_15m, config, atr15=atr15, start_i=start_i)
+        elif ec_brain == "squeeze_ignition":
+            ec_signals = strategies.generate_squeeze_ignition_signals(
+                df_15m, config, atr15=atr15, sqz_on=sqzOn, vol_ma=volMA, start_i=start_i
+            )
+        else:
+            raise ValueError(f"Unknown early_brain '{ec_brain}'")
+        if str(ec_cfg["rs_btc_mode"]).lower() == "confirm":
+            rs_long_ok, rs_short_ok = strategies.align_btc_15m_rs(
+                ts_15m,
+                c,
+                df_btc_15m,
+                rs_lookback=int(ec_cfg["rs_lookback"]),
+                symbol=sym,
+                btc_symbol=config.get("btc_symbol", "BTC-USDT"),
+            )
+
+    def _compute_qty(dist_val: float, px_val: float, is_rev_flag: bool, reg_mult: float) -> float:
+        if sizing_mode == "percent":
+            eff_r_usd = max(equity, 1.0) * (risk_pct / 100.0)
+            eff_m_usd = max(equity, 1.0) * (margin_pct / 100.0)
+        else:
+            eff_r_usd = risk_target
+            eff_m_usd = min(margin_usd, max(equity, 1.0))
+        tilt_m = anti_tilt_mult if (anti_tilt and consec_losses >= anti_tilt_losses) else 1.0
+        return min(eff_r_usd / dist_val, eff_m_usd * leverage / px_val) * (rev_size_mult if is_rev_flag else 1.0) * tilt_m * reg_mult
+
     for i in range(start_i, n_bars):
         eval_bars_seen += 1
-        # 1. Manage open positions (always active even if regime flips to CHOP)
+        # 0. Fill queued Early Catcher entries (taker on next bar open, or maker_retest limit touch)
+        if pending_ec is not None:
+            if i > pending_ec["expires_i"] or len(open_positions) >= max_open:
+                if i > pending_ec["expires_i"]:
+                    blk["TTL Expired"] += 1
+                pending_ec = None
+            else:
+                p_side = pending_ec["side"]
+                p_long = p_side == "LONG"
+                p_sgn = 1 if p_long else -1
+                p_sl = pending_ec["sl"]
+                p_mode = pending_ec["entry_mode"]
+                fill_px = None
+                if p_mode == "taker":
+                    # Next bar open entry (skip if price gapped past SL)
+                    if (p_long and o[i] > p_sl) or ((not p_long) and o[i] < p_sl):
+                        fill_px = float(o[i])
+                    else:
+                        pending_ec = None
+                else:
+                    lim = float(pending_ec["limit_px"])
+                    pen_pct = max(0.0, float(ec_cfg.get("maker_fill_penetration_pct", 0.0)))
+                    req_px = lim * (1.0 - pen_pct / 100.0) if p_long else lim * (1.0 + pen_pct / 100.0)
+                    touched = (p_long and l[i] <= req_px) or ((not p_long) and h[i] >= req_px)
+                    if touched:
+                        fill_px = lim
+
+                if fill_px is not None:
+                    p_dist = abs(fill_px - p_sl)
+                    if p_dist > 0.0:
+                        p_qty = _compute_qty(p_dist, fill_px, pending_ec.get("is_rev", False), 1.0)
+                        if p_qty >= min_qty:
+                            signals_filled += 1
+                            blk["PASSED"] += 1
+                            is_mk = p_mode == "maker_retest"
+                            open_positions.append({
+                                "brain": pending_ec["brain"],
+                                "side": p_side,
+                                "trig": pending_ec["trig"],
+                                "entry_i": i,
+                                "entry": fill_px,
+                                "dist": p_dist,
+                                "sl": p_sl,
+                                "tp1": fill_px + p_sgn * p_dist * pending_ec["rr_fixed"],
+                                "tp2": fill_px + p_sgn * p_dist * pending_ec["rr_fixed"],
+                                "qty": p_qty,
+                                "risk_usd": p_qty * p_dist,
+                                "tp1_done": False,
+                                "be_done": False,
+                                "mfe_r": 0.0,
+                                "mae_r": 0.0,
+                                "fixed_mode": True,
+                                "entry_fee_pct": (maker_fee_pct / 100.0) if is_mk else fee_pct,
+                                "entry_slip_px": 0.0 if is_mk else slip_px,
+                                "time_stop_bars": pending_ec["time_stop_bars"],
+                                "opened_at_open": not is_mk,
+                                "just_opened_retest": is_mk,
+                            })
+                        else:
+                            blk["MinQty"] += 1
+                    pending_ec = None
+
+        # 1. Manage open positions (always active even if regime flips)
         still_open = []
         for pos in open_positions:
             side = pos["side"]
             is_long = side == "LONG"
+            pos_fixed = pos.get("fixed_mode", fixed_mode)
+            retest_fill_bar = bool(pos.get("just_opened_retest", False))
+            if retest_fill_bar:
+                pos["just_opened_retest"] = False
+
             fav = (h[i] - pos["entry"]) / pos["dist"] if is_long else (pos["entry"] - l[i]) / pos["dist"]
             adv = (pos["entry"] - l[i]) / pos["dist"] if is_long else (h[i] - pos["entry"]) / pos["dist"]
             pos["mfe_r"], pos["mae_r"] = max(pos["mfe_r"], fav), max(pos["mae_r"], adv)
 
             outcome, exit_px = None, None
-            if fixed_mode:
+            if pos_fixed:
                 if is_long:
                     if l[i] <= pos["sl"]:
                         outcome, exit_px = ("BE" if pos["be_done"] else "SL"), pos["sl"]
-                    elif h[i] >= pos["tp2"]:
+                    elif (not retest_fill_bar) and h[i] >= pos["tp2"]:
                         outcome, exit_px = "TP", pos["tp2"]
-                    elif be_at_r > 0 and not pos["be_done"] and h[i] >= pos["entry"] + pos["dist"] * be_at_r:
+                    elif (not retest_fill_bar) and be_at_r > 0 and not pos["be_done"] and h[i] >= pos["entry"] + pos["dist"] * be_at_r:
                         pos["be_done"], pos["sl"] = True, max(pos["sl"], pos["entry"] * (1 + be_buf))
                 else:
                     if h[i] >= pos["sl"]:
                         outcome, exit_px = ("BE" if pos["be_done"] else "SL"), pos["sl"]
-                    elif l[i] <= pos["tp2"]:
+                    elif (not retest_fill_bar) and l[i] <= pos["tp2"]:
                         outcome, exit_px = "TP", pos["tp2"]
-                    elif be_at_r > 0 and not pos["be_done"] and l[i] <= pos["entry"] - pos["dist"] * be_at_r:
+                    elif (not retest_fill_bar) and be_at_r > 0 and not pos["be_done"] and l[i] <= pos["entry"] - pos["dist"] * be_at_r:
                         pos["be_done"], pos["sl"] = True, min(pos["sl"], pos["entry"] * (1 - be_buf))
             else:
                 if is_long:
@@ -245,13 +353,20 @@ def run_backtest(
                     elif outcome is None and pos["tp1_done"] and trail_mult > 0:
                         pos["sl"] = min(pos["sl"], pos["entry"] * (1 - be_buf), c[i] + atr15[i] * trail_mult)
 
-            if outcome is None and max_bars > 0 and (i - pos["entry_i"]) >= max_bars:
+            ts_lim = pos.get("time_stop_bars")
+            if ts_lim is not None:
+                bars_held_pos = (i - pos["entry_i"] + 1) if pos.get("opened_at_open") else (i - pos["entry_i"])
+                if outcome is None and ts_lim > 0 and bars_held_pos >= ts_lim:
+                    outcome, exit_px = "TIME", c[i]
+            elif outcome is None and max_bars > 0 and (i - pos["entry_i"]) >= max_bars:
                 outcome, exit_px = "TIME", c[i]
 
             if outcome is not None:
                 sgn = 1 if is_long else -1
-                entry_fee = pos["qty"] * pos["entry"] * fee_pct + fee_usd + slip_px * pos["qty"]
-                if not fixed_mode and pos["tp1_done"]:
+                e_fee_pct = pos.get("entry_fee_pct", fee_pct)
+                e_slip_px = pos.get("entry_slip_px", slip_px)
+                entry_fee = pos["qty"] * pos["entry"] * e_fee_pct + fee_usd + e_slip_px * pos["qty"]
+                if not pos_fixed and pos["tp1_done"]:
                     q1 = pos["qty"] * tp1_pct
                     q2 = pos["qty"] * (1.0 - tp1_pct)
                     gross = sgn * ((pos["tp1"] - pos["entry"]) * q1 + (exit_px - pos["entry"]) * q2)
@@ -301,9 +416,13 @@ def run_backtest(
 
                 r_val = net / pos["risk_usd"] if pos["risk_usd"] > 0 else 0.0
                 ei = pos["entry_i"]
-                adv_1b = (sgn * (c[ei + 1] - pos["entry"]) / pos["dist"]) if (ei + 1 < n_bars) else None
-                adv_3b = (sgn * (c[ei + 3] - pos["entry"]) / pos["dist"]) if (ei + 3 < n_bars) else None
+                off = 0 if pos.get("opened_at_open") else 1
+                idx_1b = ei + off
+                idx_3b = ei + off + 2
+                adv_1b = (sgn * (c[idx_1b] - pos["entry"]) / pos["dist"]) if (idx_1b < n_bars) else None
+                adv_3b = (sgn * (c[idx_3b] - pos["entry"]) / pos["dist"]) if (idx_3b < n_bars) else None
                 trades.append({
+                    "brain": pos.get("brain", "v6.1"),
                     "side": side, "trig": pos["trig"], "pnl": net, "r": r_val,
                     "mfe_r": pos["mfe_r"], "adv_1b": adv_1b, "adv_3b": adv_3b,
                 })
@@ -321,7 +440,8 @@ def run_backtest(
                 is_long = pos["side"] == "LONG"
                 sgn = 1 if is_long else -1
                 worst_px = l[i] if is_long else h[i]
-                if not fixed_mode and pos["tp1_done"]:
+                pos_fixed = pos.get("fixed_mode", fixed_mode)
+                if not pos_fixed and pos["tp1_done"]:
                     q1 = pos["qty"] * tp1_pct
                     q2 = pos["qty"] * (1.0 - tp1_pct)
                     tp1_net = sgn * (pos["tp1"] - pos["entry"]) * q1 - (q1 * pos["tp1"] * tp_fee_pct + fee_usd + tp_slip_px * q1)
@@ -347,10 +467,90 @@ def run_backtest(
         if shock_enabled and (range_atr >= shock_atr_mult or vol_mult >= shock_vol_mult):
             shock_pause_until_i = max(shock_pause_until_i, i + shock_pause_bars)
 
-        # 3. 4h Regime Routing
+        # 3. 4h Regime Routing & Pluggable Brain Selection
         is_chop = (chop_mode != "off") and (reg_states[i] == "CHOP")
-        if is_chop:
+        if reg_states[i] == "CHOP":
             chop_bars_seen += 1
+
+        if strat_name == "v6.1":
+            run_v61, run_ec = True, False
+        elif strat_name in ("early_ifvg", "squeeze_ignition"):
+            run_v61, run_ec = False, True
+        else:  # two_brain: v6.1 in 4h TREND, Early Catcher in 4h CHOP
+            if reg_states[i] == "TREND":
+                run_v61, run_ec = True, False
+                if pending_ec is not None:
+                    pending_ec = None
+            else:
+                run_v61, run_ec = False, True
+                mem["LONG"] = mem["SHORT"] = None
+
+        if run_ec and ec_signals is not None:
+            ec_sig = ec_signals[i]
+            if ec_sig is None:
+                continue
+            ec_reg_f = str(ec_cfg["regime_filter"]).lower()
+            if ec_reg_f == "chop_only" and reg_states[i] != "CHOP":
+                blk["Regime Filter"] += 1
+                continue
+            if ec_reg_f == "trend_only" and reg_states[i] != "TREND":
+                blk["Regime Filter"] += 1
+                continue
+            if ec_cfg["speed_filter_on"] and not strategies.check_speed_filter(
+                ec_sig["side"], i, c, float(a), float(ec_cfg["speed_atr_mult"])
+            ):
+                blk["Speed Filter"] += 1
+                continue
+            if str(ec_cfg["rs_btc_mode"]).lower() == "confirm":
+                if (ec_sig["side"] == "LONG" and not rs_long_ok[i]) or (
+                    ec_sig["side"] == "SHORT" and not rs_short_ok[i]
+                ):
+                    blk["ALT/BTC RS"] += 1
+                    continue
+            if open_positions:
+                if len(open_positions) >= max_open:
+                    blk["In trade"] += 1
+                    continue
+                same_s = [p for p in open_positions if p["side"] == ec_sig["side"]]
+                if same_s or len(open_positions) > 0:
+                    blk["In trade"] += 1
+                    continue
+            cd_req_ec = (cd_loss if ec_sig["side"] == last_exit_side else cd_loss_opp) if last_was_loss else cd_win
+            if i - last_exit_i < cd_req_ec:
+                blk["Cooldown"] += 1
+                continue
+            # Hard Fee-to-Risk Gate: (entry_fee_pct + exit_fee_pct) / sl_dist_pct <= max_fee_to_r_pct
+            e_mode = ec_sig["entry_mode"]
+            ref_entry = float(ec_sig["limit_px"]) if e_mode == "maker_retest" else float(c[i])
+            sl_px_ec = float(ec_sig["sl"])
+            sl_dist_pct = abs(ref_entry - sl_px_ec) / max(ref_entry, 1e-9) * 100.0
+            e_fee_p = maker_fee_pct if e_mode == "maker_retest" else taker_fee_pct
+            x_fee_p = maker_fee_pct if maker_tp else taker_fee_pct
+            fee_to_r = (e_fee_p + x_fee_p) / max(sl_dist_pct, 1e-9)
+            max_f2r = float(ec_sig.get("max_fee_to_r_pct", 0.10))
+            if max_f2r > 0 and fee_to_r > max_f2r + 1e-9:
+                blk["FeeGate"] += 1
+                continue
+            if i + 1 >= n_bars:
+                continue
+            signals_total += 1
+            ttl = 1 if e_mode == "taker" else max(1, int(ec_sig["retest_ttl_bars"]))
+            pending_ec = {
+                "brain": ec_sig["brain"],
+                "side": ec_sig["side"],
+                "trig": ec_sig["trig"],
+                "sl": sl_px_ec,
+                "rr_fixed": float(ec_sig["rr_fixed"]),
+                "time_stop_bars": int(ec_sig["time_stop_bars"]),
+                "entry_mode": e_mode,
+                "limit_px": float(ec_sig["limit_px"]),
+                "expires_i": i + ttl,
+                "is_rev": bool(ec_sig.get("is_rev", False)),
+            }
+            continue
+
+        if not run_v61:
+            continue
 
         bar_triggers = base_enabled
         bar_rr = base_rr_fixed
@@ -551,13 +751,17 @@ def run_backtest(
             continue
 
         blk["PASSED"] += 1
+        signals_total += 1
+        signals_filled += 1
         m1, m2 = (bar_rr, bar_rr) if fixed_mode else (tp1_r, tp2_r)
         sgn = 1 if cand_side == "LONG" else -1
         open_positions.append({
+            "brain": "v6.1",
             "side": cand_side, "trig": cand_trig, "entry_i": i, "entry": c[i], "dist": dist,
             "sl": c[i] - sgn * dist, "tp1": c[i] + sgn * dist * m1, "tp2": c[i] + sgn * dist * m2,
             "qty": qty, "risk_usd": risk_usd, "tp1_done": False, "be_done": False,
             "mfe_r": 0.0, "mae_r": 0.0,
+            "fixed_mode": fixed_mode, "entry_fee_pct": fee_pct, "entry_slip_px": slip_px,
         })
         mem[cand_side] = None
 
@@ -585,7 +789,28 @@ def run_backtest(
     avg_adv_sel_1b_r = (sum(adv_1b_vals) / len(adv_1b_vals)) if adv_1b_vals else 0.0
     avg_adv_sel_3b_r = (sum(adv_3b_vals) / len(adv_3b_vals)) if adv_3b_vals else 0.0
 
+    by_brain: dict[str, dict] = {}
+    for t in trades:
+        bk = t.get("brain", "v6.1")
+        b = by_brain.setdefault(bk, {"n": 0, "wins": 0, "gw": 0.0, "gl": 0.0, "tot_r": 0.0})
+        b["n"] += 1
+        b["tot_r"] += t["r"]
+        if t["pnl"] > 0:
+            b["wins"] += 1
+            b["gw"] += t["pnl"]
+        elif t["pnl"] < 0:
+            b["gl"] += -t["pnl"]
+    for b in by_brain.values():
+        b["net"] = round(b["gw"] - b["gl"], 4)
+        b["wr"] = round((b["wins"] / b["n"] * 100.0) if b["n"] else 0.0, 1)
+        b["pf"] = round((b["gw"] / b["gl"]) if b["gl"] > 0 else (99.0 if b["gw"] > 0 else 0.0), 2)
+        b["exp_r"] = round((b["tot_r"] / b["n"]) if b["n"] else 0.0, 4)
+
+    fill_rate = (signals_filled / signals_total * 100.0) if signals_total > 0 else (100.0 if n > 0 else 0.0)
+    fee_pct_of_gross = (total_fees / gw * 100.0) if gw > 0 else (999.0 if total_fees > 0 else 0.0)
+
     return {
+        "strategy_name": strat_name,
         "n": n, "wins": wins, "wr": (wins / n * 100 if n else 0.0),
         "gw": gw, "gl": gl, "pf": pf, "net": net, "tot_r": tot_r, "exp_r": (tot_r / n if n else 0.0),
         "max_dd_usd": max_dd_usd, "max_dd_pct": max_dd_pct,
@@ -593,6 +818,11 @@ def run_backtest(
         "avg_adv_sel_1b_r": round(avg_adv_sel_1b_r, 4),
         "avg_adv_sel_3b_r": round(avg_adv_sel_3b_r, 4),
         "total_fees": round(total_fees, 4),
+        "fee_pct_of_gross": round(fee_pct_of_gross, 1),
+        "signals_total": signals_total,
+        "signals_filled": signals_filled,
+        "signal_fill_rate": round(fill_rate, 1),
+        "by_brain": by_brain,
         "max_win_streak": max_w, "max_loss_streak": max_l,
         "taker_fee_pct": taker_fee_pct, "maker_fee_pct": maker_fee_pct,
         "chop_bars_pct": round(chop_bars_seen / max(eval_bars_seen, 1) * 100.0, 1),

@@ -94,6 +94,179 @@ def fetch_live_ticker(symbol: str = "SOL-USDT", timeout: int = 8, exec_cfg: dict
     return out
 
 
+_OI_CACHE: dict[str, float] = {}
+
+
+def _public_base(exec_cfg: dict | None = None) -> str:
+    mode = (exec_cfg or {}).get("mode", "live").lower()
+    return "https://open-api-vst.bingx.com" if mode == "vst" else "https://open-api.bingx.com"
+
+
+def _parse_premium_item(d: dict, now_ms: int) -> dict:
+    sym = str(d.get("symbol", "")).upper()
+    fr = d.get("lastFundingRate")
+    next_ms = int(float(d.get("nextFundingTime") or 0))
+    mins_to_funding = round((next_ms - now_ms) / 60_000.0, 1) if next_ms > 0 else None
+    return {
+        "symbol": sym,
+        "mark_price": float(d.get("markPrice") or 0) or None,
+        "index_price": float(d.get("indexPrice") or 0) or None,
+        "funding_rate": round(float(fr) * 100.0, 5) if fr is not None else None,
+        "next_funding_ts_ms": next_ms,
+        "mins_to_funding": mins_to_funding,
+    }
+
+
+def fetch_premium_index(
+    symbol: str | None = None,
+    timeout: int = 8,
+    exec_cfg: dict | None = None,
+) -> dict:
+    """Fetches BingX swap premiumIndex (live funding rate, mark price, mins_to_funding)."""
+    base = _public_base(exec_cfg)
+    params = {"symbol": symbol.upper()} if symbol else {}
+    try:
+        r = requests.get(f"{base}/openApi/swap/v2/quote/premiumIndex", params=params, timeout=timeout)
+        r.raise_for_status()
+        j = r.json()
+        if int(j.get("code", -1) or 0) != 0:
+            return {"ok": False, "code": j.get("code"), "msg": j.get("msg", "")}
+        raw = j.get("data")
+        now_ms = int(time.time() * 1000)
+        if symbol:
+            item = raw[0] if (isinstance(raw, list) and raw) else (raw if isinstance(raw, dict) else None)
+            if not item:
+                return {"ok": False, "code": -1, "msg": "Empty premiumIndex"}
+            parsed = _parse_premium_item(item, now_ms)
+            parsed["ok"] = True
+            return parsed
+        items_list = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
+        items = {}
+        for row in items_list:
+            if isinstance(row, dict) and row.get("symbol"):
+                p = _parse_premium_item(row, now_ms)
+                items[p["symbol"]] = p
+        return {"ok": True, "items": items}
+    except Exception as e:
+        return {"ok": False, "code": -2, "msg": str(e)}
+
+
+def fetch_open_interest(
+    symbol: str,
+    timeout: int = 8,
+    exec_cfg: dict | None = None,
+    oi_cache: dict[str, float] | None = None,
+) -> dict:
+    """Fetches current BingX openInterest and computes rolling delta % against cached prior value."""
+    base = _public_base(exec_cfg)
+    sym_u = symbol.upper()
+    cache = oi_cache if oi_cache is not None else _OI_CACHE
+    try:
+        r = requests.get(f"{base}/openApi/swap/v2/quote/openInterest", params={"symbol": sym_u}, timeout=timeout)
+        r.raise_for_status()
+        j = r.json()
+        if int(j.get("code", -1) or 0) != 0:
+            return {"ok": False, "code": j.get("code"), "msg": j.get("msg", "")}
+        d = j.get("data") or {}
+        if isinstance(d, list) and d:
+            d = d[0]
+        oi_val = float(d.get("openInterest") or 0.0)
+        prev = cache.get(sym_u)
+        delta_pct = round(((oi_val - prev) / prev) * 100.0, 3) if (prev and prev > 0) else None
+        if oi_val > 0:
+            cache[sym_u] = oi_val
+        return {"ok": True, "symbol": sym_u, "open_interest": oi_val, "oi_delta_pct": delta_pct}
+    except Exception as e:
+        return {"ok": False, "code": -2, "msg": str(e)}
+
+
+def fetch_book_ticker(
+    symbol: str,
+    timeout: int = 8,
+    exec_cfg: dict | None = None,
+) -> dict:
+    """Fetches best bid/ask from BingX bookTicker and computes live spread_bps."""
+    base = _public_base(exec_cfg)
+    sym_u = symbol.upper()
+    try:
+        r = requests.get(f"{base}/openApi/swap/v2/quote/bookTicker", params={"symbol": sym_u}, timeout=timeout)
+        r.raise_for_status()
+        j = r.json()
+        if int(j.get("code", -1) or 0) != 0:
+            return {"ok": False, "code": j.get("code"), "msg": j.get("msg", "")}
+        raw = j.get("data") or {}
+        bt = raw.get("book_ticker", raw) if isinstance(raw, dict) else (raw[0] if isinstance(raw, list) and raw else {})
+        bid = float(bt.get("bid_price") if bt.get("bid_price") is not None else (bt.get("bidPrice") or 0.0))
+        ask = float(bt.get("ask_price") if bt.get("ask_price") is not None else (bt.get("askPrice") or 0.0))
+        mid = (bid + ask) / 2.0
+        spread_bps = ((ask - bid) / mid * 10_000.0) if (bid > 0 and ask >= bid and mid > 0) else None
+        return {
+            "ok": True,
+            "symbol": sym_u,
+            "bid": bid,
+            "ask": ask,
+            "spread_bps": round(spread_bps, 2) if spread_bps is not None else None,
+        }
+    except Exception as e:
+        return {"ok": False, "code": -2, "msg": str(e)}
+
+
+def fetch_universe_tickers(timeout: int = 10, exec_cfg: dict | None = None) -> dict:
+    """Fetches all perpetual swap 24h tickers in one public request (symbol omitted)."""
+    base = _public_base(exec_cfg)
+    try:
+        r = requests.get(f"{base}/openApi/swap/v2/quote/ticker", timeout=timeout)
+        r.raise_for_status()
+        j = r.json()
+        if int(j.get("code", -1) or 0) != 0 or not isinstance(j.get("data"), list):
+            return {"ok": False, "code": j.get("code", -1), "msg": str(j.get("msg") or "Invalid ticker list")}
+        tickers: dict[str, dict] = {}
+        for d in j["data"]:
+            if not isinstance(d, dict):
+                continue
+            sym = str(d.get("symbol", "")).upper()
+            if not sym:
+                continue
+            last_px = float(d.get("lastPrice") or 0.0)
+            bid = float(d.get("bidPrice") or d.get("bid_price") or 0.0)
+            ask = float(d.get("askPrice") or d.get("ask_price") or 0.0)
+            mid = (bid + ask) / 2.0
+            spread_bps = ((ask - bid) / mid * 10_000.0) if (bid > 0 and ask >= bid and mid > 0) else None
+            tickers[sym] = {
+                "symbol": sym,
+                "last_price": last_px,
+                "change_pct": float(d.get("priceChangePercent") or 0.0),
+                "quote_volume": float(d.get("quoteVolume") or 0.0),
+                "bid": bid,
+                "ask": ask,
+                "spread_bps": round(spread_bps, 2) if spread_bps is not None else None,
+            }
+        return {"ok": True, "tickers": tickers}
+    except Exception as e:
+        return {"ok": False, "code": -2, "msg": str(e)}
+
+
+def fetch_symbol_derivatives_snapshot(symbol: str, exec_cfg: dict | None = None) -> dict:
+    """Combines premiumIndex, bookTicker, and openInterest for a single symbol cleanly."""
+    sym_u = symbol.upper()
+    prem = fetch_premium_index(sym_u, exec_cfg=exec_cfg)
+    time.sleep(0.05)
+    book = fetch_book_ticker(sym_u, exec_cfg=exec_cfg)
+    time.sleep(0.05)
+    oi = fetch_open_interest(sym_u, exec_cfg=exec_cfg)
+    return {
+        "symbol": sym_u,
+        "mark_price": prem.get("mark_price") if prem.get("ok") else None,
+        "funding_rate": prem.get("funding_rate") if prem.get("ok") else None,
+        "mins_to_funding": prem.get("mins_to_funding") if prem.get("ok") else None,
+        "spread_bps": book.get("spread_bps") if book.get("ok") else None,
+        "bid": book.get("bid") if book.get("ok") else None,
+        "ask": book.get("ask") if book.get("ok") else None,
+        "open_interest": oi.get("open_interest") if oi.get("ok") else None,
+        "oi_delta_pct": oi.get("oi_delta_pct") if oi.get("ok") else None,
+    }
+
+
 def _parse_kline_rows(raw: list) -> pd.DataFrame:
     if not raw:
         return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"])

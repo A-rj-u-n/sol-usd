@@ -118,6 +118,15 @@
     "macro_defense_min_after": 15,
     "macro_events_utc": []
   },
+  "ai_governor": {
+    "enabled": true,
+    "mode": "shadow",
+    "min_shadow_trades": 30,
+    "max_spread_bps": 8.0,
+    "funding_warn_mins": 15,
+    "min_funding_flag_pct": 0.005,
+    "timeout_sec": 6
+  },
   "notifications": {
     "notify_on_close": true,
     "send_chart_on_sig": true,

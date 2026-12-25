@@ -39,6 +39,8 @@ COLUMNS = [
     "regime_4h", "adx_4h", "er_4h",
     "adv_sel_1b_r", "adv_sel_3b_r",
     "planned_exit", "slip_r",
+    # Shadow AI Risk Governor & BingX microstructure telemetry
+    "ai_mult", "ai_reason", "spread_bps", "funding_rate", "mins_to_funding",
 ]
 
 
@@ -364,6 +366,11 @@ def _build_signal_row(
         "adv_sel_3b_r": "",
         "planned_exit": "",
         "slip_r": "",
+        "ai_mult": f"{float(ctx['ai_mult']):.2f}" if (ctx.get("ai_mult") is not None and ctx.get("ai_mult") != "") else "",
+        "ai_reason": str(ctx.get("ai_reason") or "")[:120],
+        "spread_bps": f"{float(ctx['spread_bps']):.2f}" if (ctx.get("spread_bps") is not None and ctx.get("spread_bps") != "") else "",
+        "funding_rate": f"{float(ctx['funding_rate']):.5f}" if (ctx.get("funding_rate") is not None and ctx.get("funding_rate") != "") else "",
+        "mins_to_funding": f"{float(ctx['mins_to_funding']):.1f}" if (ctx.get("mins_to_funding") is not None and ctx.get("mins_to_funding") != "") else "",
     }
 
 
@@ -1853,7 +1860,12 @@ def _strategy_autopsy_report(closed: list[dict], strat_key: str, mode_lbl: str =
     return "\n".join(lines)
 
 
-def compute_autopsy_report(scope: str | None = None, mode_filter: str | None = None) -> str:
+def compute_autopsy_report(
+    scope: str | None = None,
+    mode_filter: str | None = None,
+    min_shadow_trades: int = 30,
+    initial_capital: float = 50.0,
+) -> str:
     mf = (mode_filter or "all").lower()
     sc = (scope or "all").strip()
     if sc.lower() in ("vst", "paper", "live") and mf == "all":
@@ -2003,6 +2015,59 @@ def compute_autopsy_report(scope: str | None = None, mode_filter: str | None = N
             lines.append("• By Trig: " + ", ".join(trig_parts))
         else:
             lines.append("• No 1b/3b adverse-selection rows yet")
+
+        # 8. AI Risk Governor Shadow Scorecard
+        gov_rows = [r for r in closed if r.get("ai_mult", "") != ""]
+        lines.append("\n<b>8. AI Risk Governor Shadow Scorecard:</b>")
+        if gov_rows:
+            raw_gw = raw_gl = sim_gw = sim_gl = 0.0
+            raw_eq = raw_peak = float(initial_capital)
+            sim_eq = sim_peak = float(initial_capital)
+            raw_dd = sim_dd = 0.0
+            sim_n = vetoed_n = half_n = 0
+            for r in gov_rows:
+                pnl = _f(r.get("pnl_usd"))
+                mult = _f(r.get("ai_mult"), 1.0)
+                if pnl > 0:
+                    raw_gw += pnl
+                elif pnl < 0:
+                    raw_gl += -pnl
+                raw_eq += pnl
+                raw_peak = max(raw_peak, raw_eq)
+                raw_dd = max(raw_dd, (raw_peak - raw_eq) / max(raw_peak, 1.0) * 100.0)
+
+                if mult <= 0.0:
+                    vetoed_n += 1
+                    continue
+                if mult < 1.0:
+                    half_n += 1
+                sim_n += 1
+                spnl = pnl * mult
+                if spnl > 0:
+                    sim_gw += spnl
+                elif spnl < 0:
+                    sim_gl += -spnl
+                sim_eq += spnl
+                sim_peak = max(sim_peak, sim_eq)
+                sim_dd = max(sim_dd, (sim_peak - sim_eq) / max(sim_peak, 1.0) * 100.0)
+
+            raw_pf = raw_gw / raw_gl if raw_gl > 0 else (99.0 if raw_gw > 0 else 0.0)
+            sim_pf = sim_gw / sim_gl if sim_gl > 0 else (99.0 if sim_gw > 0 else 0.0)
+            raw_net = raw_gw - raw_gl
+            sim_net = sim_gw - sim_gl
+            if len(gov_rows) >= min_shadow_trades and sim_pf > raw_pf:
+                badge = "READY FOR LIVE VETO"
+            elif len(gov_rows) < min_shadow_trades:
+                badge = f"SHADOW COLLECTING ({len(gov_rows)}/{min_shadow_trades})"
+            else:
+                badge = "HOLD SHADOW (AI PF <= Raw PF)"
+            lines.append(
+                f"• Raw ({len(gov_rows)}): PF <b>{raw_pf:.2f}</b> | Net <b>${raw_net:+.2f}</b> | DD <b>{raw_dd:.1f}%</b>\n"
+                f"• AI-Gov ({sim_n}, {vetoed_n} veto / {half_n} half): PF <b>{sim_pf:.2f}</b> | Net <b>${sim_net:+.2f}</b> | DD <b>{sim_dd:.1f}%</b>\n"
+                f"• Readiness: <code>{badge}</code>"
+            )
+        else:
+            lines.append(f"• Readiness: <code>SHADOW COLLECTING (0/{min_shadow_trades})</code>")
 
         lines.append("<i>Filter: /autopsy vst | /autopsy manual | /autopsy PB | /autopsy vst RB</i>")
 

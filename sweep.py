@@ -11,6 +11,7 @@ import pandas as pd
 import backtester
 import bingx_api
 import market_specs
+import strategies
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -66,6 +67,28 @@ KEY_SECTION = {
     # regime
     "chop_mode": "regime",
     "chop_risk_mult": "regime",
+    # early_catcher & pluggable strategy
+    "name": "strategy",
+    "early_brain": "early_catcher",
+    "sweep_lookback": "early_catcher",
+    "min_fvg_atr": "early_catcher",
+    "invert_window": "early_catcher",
+    "min_body_ratio": "early_catcher",
+    "sl_buffer_atr": "early_catcher",
+    "squeeze_min_bars": "early_catcher",
+    "squeeze_atr_hi": "early_catcher",
+    "vol_mult": "early_catcher",
+    "sl_mode": "early_catcher",
+    "time_stop_bars": "early_catcher",
+    "entry_mode": "early_catcher",
+    "retest_ttl_bars": "early_catcher",
+    "maker_fill_penetration_pct": "early_catcher",
+    "max_fee_to_r_pct": "early_catcher",
+    "speed_filter_on": "early_catcher",
+    "speed_atr_mult": "early_catcher",
+    "rs_btc_mode": "early_catcher",
+    "rs_lookback": "early_catcher",
+    "regime_filter": "early_catcher",
 }
 
 PRESETS: list[tuple[str, dict]] = [
@@ -152,6 +175,13 @@ def load_dataset(config: dict, days: int, need_btc: bool, refresh: bool):
     return df15, df1h, df4h, df_btc
 
 
+def load_btc_15m(config: dict, days: int, refresh: bool) -> pd.DataFrame:
+    btc_sym = config.get("btc_symbol", "BTC-USDT")
+    api_cfg = config.get("api", {})
+    bars_15m = days * 96 + 250
+    return _load_or_fetch(btc_sym, "15m", bars_15m, days, api_cfg, refresh)
+
+
 def _slice_walk_forward(df15, df1h, df4h, df_btc, split_ratio: float):
     if len(df15) < WARMUP_BARS * 2:
         return None, None
@@ -193,7 +223,17 @@ def _ts_md(ts_ms: int) -> str:
     return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%m-%d")
 
 
-def _build_wf_windows(df15, df1h, df4h, df_btc, n_windows: int, is_oos_ratio: float, wf_type: str, warmup: int = WARMUP_BARS):
+def _build_wf_windows(
+    df15,
+    df1h,
+    df4h,
+    df_btc,
+    n_windows: int,
+    is_oos_ratio: float,
+    wf_type: str,
+    warmup: int = WARMUP_BARS,
+    df_btc_15m: pd.DataFrame | None = None,
+):
     usable = len(df15) - warmup
     oos_len = int(usable / (is_oos_ratio + n_windows))
     is_len = int(round(is_oos_ratio * oos_len))
@@ -211,8 +251,9 @@ def _build_wf_windows(df15, df1h, df4h, df_btc, n_windows: int, is_oos_ratio: fl
         d1h = df1h[df1h["ts"] <= e_ts].reset_index(drop=True)
         d4h = df4h[df4h["ts"] <= e_ts].reset_index(drop=True)
         dbtc = df_btc[df_btc["ts"] <= e_ts].reset_index(drop=True) if df_btc is not None else None
+        dbtc15 = df_btc_15m[df_btc_15m["ts"] <= e_ts].reset_index(drop=True) if df_btc_15m is not None else None
         span_days = max((e_ts - s_ts) / 86_400_000.0, 1.0)
-        return (d15, d1h, d4h, dbtc), s_ts, e_ts, span_days
+        return (d15, d1h, d4h, dbtc, dbtc15), s_ts, e_ts, span_days
 
     windows = []
     for w in range(n_windows):
@@ -256,8 +297,15 @@ def run_walkforward(
     wf_metric: str,
     min_is_trades: int,
     out_path: str,
+    df_btc_15m: pd.DataFrame | None = None,
 ) -> None:
-    windows = _build_wf_windows(*full_data, n_windows=n_windows, is_oos_ratio=is_oos_ratio, wf_type=wf_type)
+    windows = _build_wf_windows(
+        *full_data,
+        n_windows=n_windows,
+        is_oos_ratio=is_oos_ratio,
+        wf_type=wf_type,
+        df_btc_15m=df_btc_15m,
+    )
     if not windows:
         raise SystemExit("No valid walk-forward windows could be built from the dataset.")
 
@@ -270,6 +318,9 @@ def run_walkforward(
     tot_oos_gw = tot_oos_gl = 0.0
     tot_is_n = tot_oos_n = 0
     tot_is_r_sum = tot_oos_r_sum = 0.0
+    tot_oos_fees = 0.0
+    tot_oos_sig = tot_oos_fill = 0
+    brain_agg: dict[str, dict] = {}
     worst_oos_dd = worst_oos_eq_dd = 0.0
     best_win_streak = worst_loss_streak = 0
     prof_windows = 0
@@ -289,14 +340,18 @@ def run_walkforward(
         best_fit = -1e9
         for label, cfg in jobs:
             use_btc = cfg.get("strategy", {}).get("btc_mode", "Off") != "Off"
-            r_is = backtester.run_backtest(is_data[0], is_data[1], is_data[2], cfg, is_data[3] if use_btc else None)
+            r_is = backtester.run_backtest(
+                is_data[0], is_data[1], is_data[2], cfg, is_data[3] if use_btc else None, df_btc_15m=is_data[4]
+            )
             fit = _wf_fitness(r_is, wf_metric) if int(r_is.get("n", 0)) >= min_is_trades else (-100.0 + float(r_is.get("net", 0.0)))
             if best_is is None or fit > best_fit:
                 best_fit = fit
                 best_label, best_cfg, best_is = label, cfg, r_is
 
         use_btc = best_cfg.get("strategy", {}).get("btc_mode", "Off") != "Off"
-        r_oos = backtester.run_backtest(oos_data[0], oos_data[1], oos_data[2], best_cfg, oos_data[3] if use_btc else None)
+        r_oos = backtester.run_backtest(
+            oos_data[0], oos_data[1], oos_data[2], best_cfg, oos_data[3] if use_btc else None, df_btc_15m=oos_data[4]
+        )
 
         is_n = int(best_is.get("n", 0))
         is_pf = float(best_is.get("pf", 0.0))
@@ -312,6 +367,16 @@ def run_walkforward(
         oos_eq_dd = float(r_oos.get("max_eq_dd_pct", oos_dd))
         oos_rate = oos_net / oos_days
         oos_gw, oos_gl = _extract_gross(r_oos)
+        tot_oos_fees += float(r_oos.get("total_fees", 0.0))
+        tot_oos_sig += int(r_oos.get("signals_total", oos_n))
+        tot_oos_fill += int(r_oos.get("signals_filled", oos_n))
+        for bk, bd in (r_oos.get("by_brain") or {}).items():
+            agg = brain_agg.setdefault(bk, {"n": 0, "wins": 0, "gw": 0.0, "gl": 0.0, "r_sum": 0.0})
+            agg["n"] += int(bd.get("n", 0))
+            agg["wins"] += int(bd.get("wins", 0))
+            agg["gw"] += float(bd.get("gw", 0.0))
+            agg["gl"] += float(bd.get("gl", 0.0))
+            agg["r_sum"] += int(bd.get("n", 0)) * float(bd.get("exp_r", 0.0))
         best_win_streak = max(best_win_streak, int(r_oos.get("max_win_streak", 0)))
         worst_loss_streak = max(worst_loss_streak, int(r_oos.get("max_loss_streak", 0)))
 
@@ -372,6 +437,18 @@ def run_walkforward(
     print(f"  Composite WFE     : {comp_wfe:.1f}%  (pass >= 50%, strong >= 70%)")
     print(f"  Profitable Windows: {prof_windows}/{len(windows)} ({win_pct:.0f}% | target >= 60%)")
     print(f"  Worst Window DD   : Closed {worst_oos_dd:.1f}% | Floating EqDD {worst_oos_eq_dd:.1f}% | Window Streaks: +{best_win_streak}W / -{worst_loss_streak}L")
+    fill_pct = (tot_oos_fill / tot_oos_sig * 100.0) if tot_oos_sig > 0 else 100.0
+    fee_gross_pct = (tot_oos_fees / tot_oos_gw * 100.0) if tot_oos_gw > 0 else 0.0
+    print(f"  OOS Fill / Fees   : {fill_pct:.1f}% ({tot_oos_fill}/{tot_oos_sig}) | Fees ${tot_oos_fees:.2f} ({fee_gross_pct:.1f}% of Gross)")
+    if len(brain_agg) > 1:
+        print("  Per-Brain OOS Attribution:")
+        for bk, bd in brain_agg.items():
+            bn = bd["n"]
+            bwr = bd["wins"] / bn * 100.0 if bn else 0.0
+            bpf = bd["gw"] / bd["gl"] if bd["gl"] > 0 else (99.0 if bd["gw"] > 0 else 0.0)
+            bnet = bd["gw"] - bd["gl"]
+            bexp = bd["r_sum"] / bn if bn else 0.0
+            print(f"    • {bk:16s}: {bn:3d} tr | WR {bwr:5.1f}% | PF {bpf:4.2f} | Exp {bexp:+.3f}R | Net ${bnet:+.2f}")
 
     passed = (stitched_oos_pf >= 1.20) and (comp_wfe >= 50.0) and (win_pct >= 60.0)
     print(f"  VERDICT           : {'PASS — Robust across rolling regimes' if passed else 'MIXED/FAIL — Review weak OOS windows before scaling'}")
@@ -538,10 +615,140 @@ def build_jobs(base_cfg: dict, args) -> list[tuple[str, dict]]:
     return jobs
 
 
+def build_ablation_jobs(base_cfg: dict, strategy_name: str, filter_entry_mode: str = "maker_retest") -> list[tuple[str, dict]]:
+    """Builds the 6 orthogonal ablation variants for early_ifvg or squeeze_ignition."""
+    if strategy_name not in ("early_ifvg", "squeeze_ignition"):
+        raise ValueError(f"Ablation supports 'early_ifvg' or 'squeeze_ignition', got '{strategy_name}'")
+
+    def _mk(entry_m: str, speed_on: bool, rs_m: str, reg_f: str) -> dict:
+        c = copy.deepcopy(base_cfg)
+        c.setdefault("strategy", {})["name"] = strategy_name
+        c.setdefault("risk", {})["sizing_mode"] = "percent"
+        c["risk"]["maker_tp"] = True
+        ec = c.setdefault("early_catcher", {})
+        ec["entry_mode"] = entry_m
+        ec["speed_filter_on"] = speed_on
+        ec["rs_btc_mode"] = rs_m
+        ec["regime_filter"] = reg_f
+        return c
+
+    return [
+        ("1. Base (Taker, No Filters)", _mk("taker", False, "off", "all")),
+        ("2. Base (Maker Retest, No Filters)", _mk("maker_retest", False, "off", "all")),
+        ("3. + Speed Filter Solo", _mk(filter_entry_mode, True, "off", "all")),
+        ("4. + ALT/BTC RS Filter Solo", _mk(filter_entry_mode, False, "confirm", "all")),
+        ("5. + 4h CHOP Only (Regime Solo)", _mk(filter_entry_mode, False, "off", "chop_only")),
+        ("6. Combined (All Filters)", _mk(filter_entry_mode, True, "confirm", "chop_only")),
+    ]
+
+
+def run_ablation(
+    base_cfg: dict,
+    strategy_name: str,
+    full_data,
+    df_btc_15m: pd.DataFrame | None,
+    n_windows: int,
+    is_oos_ratio: float,
+    wf_type: str,
+    out_path: str,
+    filter_entry_mode: str = "maker_retest",
+) -> list[dict]:
+    jobs = build_ablation_jobs(base_cfg, strategy_name, filter_entry_mode=filter_entry_mode)
+    windows = _build_wf_windows(
+        *full_data,
+        n_windows=n_windows,
+        is_oos_ratio=is_oos_ratio,
+        wf_type=wf_type,
+        df_btc_15m=df_btc_15m,
+    )
+    sym = base_cfg.get("symbols", ["SOL-USDT"])[0]
+    print(f"\n[ABLATION] {sym} | Strategy={strategy_name} | {len(windows)} rolling OOS windows | FilterEntry={filter_entry_mode}")
+    header = (
+        f"{'Variant':<34} {'OOS_N':>5} {'Fill%':>6} {'PF':>5} {'ExpR':>7} {'Net$':>8} "
+        f"{'Fees$':>7} {'Fee%Gr':>7} {'Win':>5} {'EqDD%':>6} {'Adv1b/3b':>13}"
+    )
+    print(header)
+    print("-" * len(header))
+
+    summary_rows = []
+    for label, cfg in jobs:
+        tot_n = tot_sig = tot_fill = prof_w = 0
+        tot_gw = tot_gl = tot_net = tot_fees = tot_r_sum = 0.0
+        tot_adv1 = tot_adv3 = 0.0
+        worst_eq_dd = 0.0
+        for win in windows:
+            oos_data = win["oos"][0]
+            r = backtester.run_backtest(
+                oos_data[0], oos_data[1], oos_data[2], cfg,
+                oos_data[3] if cfg.get("strategy", {}).get("btc_mode", "Off") != "Off" else None,
+                df_btc_15m=oos_data[4],
+            )
+            on = int(r.get("n", 0))
+            tot_n += on
+            tot_sig += int(r.get("signals_total", on))
+            tot_fill += int(r.get("signals_filled", on))
+            gw, gl = _extract_gross(r)
+            tot_gw += gw
+            tot_gl += gl
+            net_v = float(r.get("net", 0.0))
+            tot_net += net_v
+            tot_fees += float(r.get("total_fees", 0.0))
+            tot_r_sum += on * float(r.get("exp_r", 0.0))
+            tot_adv1 += on * float(r.get("avg_adv_sel_1b_r", 0.0))
+            tot_adv3 += on * float(r.get("avg_adv_sel_3b_r", 0.0))
+            worst_eq_dd = max(worst_eq_dd, float(r.get("max_eq_dd_pct", r.get("max_dd_pct", 0.0))))
+            if net_v > 0:
+                prof_w += 1
+
+        fill_pct = (tot_fill / tot_sig * 100.0) if tot_sig > 0 else 0.0
+        pf = (tot_gw / tot_gl) if tot_gl > 0 else (99.0 if tot_gw > 0 else 0.0)
+        exp_r = (tot_r_sum / tot_n) if tot_n > 0 else 0.0
+        fee_pct_gr = (tot_fees / tot_gw * 100.0) if tot_gw > 0 else (999.0 if tot_fees > 0 else 0.0)
+        adv1 = (tot_adv1 / tot_n) if tot_n > 0 else 0.0
+        adv3 = (tot_adv3 / tot_n) if tot_n > 0 else 0.0
+        win_str = f"{prof_w}/{len(windows)}"
+        adv_str = f"{adv1:+.2f}/{adv3:+.2f}"
+
+        print(
+            f"{label:<34} {tot_n:>5} {fill_pct:>5.1f}% {min(pf, 99.0):>5.2f} {exp_r:>+7.3f} "
+            f"{tot_net:>+8.2f} {tot_fees:>7.2f} {min(fee_pct_gr, 999.0):>6.1f}% {win_str:>5} "
+            f"{worst_eq_dd:>5.1f}% {adv_str:>13}"
+        )
+        summary_rows.append({
+            "symbol": sym,
+            "strategy": strategy_name,
+            "variant": label,
+            "oos_n": tot_n,
+            "signals_total": tot_sig,
+            "signals_filled": tot_fill,
+            "fill_rate_pct": round(fill_pct, 1),
+            "oos_pf": round(pf, 2),
+            "oos_exp_r": round(exp_r, 4),
+            "oos_net": round(tot_net, 2),
+            "oos_fees": round(tot_fees, 2),
+            "fee_pct_gross": round(fee_pct_gr, 1),
+            "prof_windows": win_str,
+            "worst_eq_dd_pct": round(worst_eq_dd, 1),
+            "adv_sel_1b_r": round(adv1, 4),
+            "adv_sel_3b_r": round(adv3, 4),
+        })
+
+    if summary_rows:
+        with open(out_path, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(summary_rows[0].keys()))
+            w.writeheader()
+            w.writerows(summary_rows)
+        print(f"\nAblation CSV exported to: {out_path}")
+    return summary_rows
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="SOL-MTF Multi-Config Backtester & Rolling Walk-Forward Engine")
-    parser.add_argument("--mode", choices=["presets", "grid", "compare", "wf"], default="presets")
+    parser.add_argument("--mode", choices=["presets", "grid", "compare", "wf", "ablation"], default="presets")
     parser.add_argument("--days", type=int, default=90, help="Historical days to fetch/cache (e.g., 60, 90, 150)")
+    parser.add_argument("--strategy", choices=["", "v6.1", "early_ifvg", "squeeze_ignition", "two_brain"], default="")
+    parser.add_argument("--early-brain", choices=["early_ifvg", "squeeze_ignition"], default="early_ifvg")
+    parser.add_argument("--entry-mode", choices=["", "taker", "maker_retest"], default="")
     parser.add_argument("--split", type=float, default=0.7, help="Single IS split ratio for presets/grid/compare")
     parser.add_argument("--wf-windows", type=int, default=5, help="Sequential OOS windows for --mode wf")
     parser.add_argument("--wf-ratio", type=float, default=3.0, help="IS:OOS length ratio for --mode wf (default 3.0)")
@@ -565,20 +772,57 @@ def main() -> None:
         base_cfg = json.load(f)
     if args.symbol:
         base_cfg["symbols"] = [args.symbol.upper()]
-
-    jobs = build_jobs(base_cfg, args)
+    if args.strategy:
+        base_cfg.setdefault("strategy", {})["name"] = args.strategy
+    if args.early_brain:
+        base_cfg.setdefault("early_catcher", {})["early_brain"] = args.early_brain
+    if args.entry_mode:
+        base_cfg.setdefault("early_catcher", {})["entry_mode"] = args.entry_mode
 
     sym = base_cfg.get("symbols", ["SOL-USDT"])[0]
     spec = market_specs.get_contract_spec(sym, refresh=args.refresh)
     comm = market_specs.get_live_commission_rates(base_cfg.get("execution", {}).get("mode", "live"), refresh=args.refresh)
     print(f"[SPEC] {sym} | mintick={spec['mintick']} | min_qty={spec['min_qty']} | fees ({comm['source']}): taker {comm['taker_pct']:.4f}% / maker {comm['maker_pct']:.4f}%")
 
+    out_path = os.path.join(BASE_DIR, args.out)
+    if args.mode == "ablation":
+        strat_target = args.strategy or "early_ifvg"
+        inline_ov = _parse_inline_overrides(args.override) if args.override else {}
+        if inline_ov:
+            base_cfg = apply_overrides(base_cfg, inline_ov)
+        t0 = time.time()
+        full_data = load_dataset(base_cfg, args.days, need_btc=False, refresh=args.refresh)
+        df_btc_15m = load_btc_15m(base_cfg, args.days, refresh=args.refresh) if sym.upper() != base_cfg.get("btc_symbol", "BTC-USDT").upper() else full_data[0]
+        print(f"[DATA] Loaded {len(full_data[0])} 15m bars ({args.days}d) in {time.time() - t0:.1f}s")
+        run_ablation(
+            base_cfg=base_cfg,
+            strategy_name=strat_target,
+            full_data=full_data,
+            df_btc_15m=df_btc_15m,
+            n_windows=args.wf_windows,
+            is_oos_ratio=args.wf_ratio,
+            wf_type=args.wf_type,
+            out_path=out_path,
+            filter_entry_mode=args.entry_mode or "maker_retest",
+        )
+        return
+
+    jobs = build_jobs(base_cfg, args)
+
     need_btc = any(c.get("strategy", {}).get("btc_mode", "Off") != "Off" for _, c in jobs)
+    need_btc_15m = any(
+        strategies.get_early_cfg(c).get("rs_btc_mode", "off") == "confirm"
+        and strategies.resolve_strategy_name(c) != "v6.1"
+        for _, c in jobs
+    )
     t0 = time.time()
     full_data = load_dataset(base_cfg, args.days, need_btc=need_btc, refresh=args.refresh)
+    df_btc_15m = (
+        (full_data[0] if sym.upper() == base_cfg.get("btc_symbol", "BTC-USDT").upper() else load_btc_15m(base_cfg, args.days, refresh=args.refresh))
+        if need_btc_15m else None
+    )
     print(f"[DATA] Loaded {len(full_data[0])} 15m bars ({args.days}d) in {time.time() - t0:.1f}s")
 
-    out_path = os.path.join(BASE_DIR, args.out)
     if args.mode == "wf":
         run_walkforward(
             jobs=jobs,
@@ -589,6 +833,7 @@ def main() -> None:
             wf_metric=args.wf_metric,
             min_is_trades=args.min_is_trades,
             out_path=out_path,
+            df_btc_15m=df_btc_15m,
         )
         return
 

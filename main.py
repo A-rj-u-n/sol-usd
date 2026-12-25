@@ -14,6 +14,7 @@ import bingx_api
 import charting
 import execution
 import indicators
+import intel_feed
 import market_specs
 import regime
 import state_io
@@ -360,6 +361,43 @@ def _sync_primary_state(state: dict, ps: dict, symbol: str, primary_symbol: str)
             state[k] = ps[k]
 
 
+def _attach_ai_governor_telemetry(
+    symbol: str,
+    sig: dict,
+    ctx: dict,
+    pair_exec: dict,
+    config: dict,
+) -> dict | None:
+    """Evaluates Shadow/Live AI Risk Governor after deterministic signal formation without blocking."""
+    gov_cfg = config.get("ai_governor", {})
+    if not gov_cfg.get("enabled", True):
+        return None
+    try:
+        deriv = bingx_api.fetch_symbol_derivatives_snapshot(symbol, exec_cfg=pair_exec)
+    except Exception:
+        deriv = {}
+    intel = intel_feed.load_cached_intel()
+    gov = ai_analyst.evaluate_risk_governor(
+        symbol=symbol,
+        side=sig["side"],
+        trigger=sig["triggers"],
+        signal_ctx=ctx,
+        intel_snapshot=intel,
+        deriv_snapshot=deriv,
+        cfg=config,
+    )
+    ctx["ai_mult"] = gov.get("ai_mult", 1.0)
+    ctx["ai_reason"] = gov.get("ai_reason", "")
+    if deriv.get("spread_bps") is not None:
+        ctx["spread_bps"] = deriv["spread_bps"]
+    if deriv.get("funding_rate") is not None:
+        ctx["funding_rate"] = deriv["funding_rate"]
+    if deriv.get("mins_to_funding") is not None:
+        ctx["mins_to_funding"] = deriv["mins_to_funding"]
+    # Shadow mode strictly preserves 1.0x live position sizing
+    return gov
+
+
 def run_once() -> None:
     now_str = datetime.now(timezone.utc).strftime("%H:%M")
     config = load_json(CONFIG_FILE, {})
@@ -420,6 +458,7 @@ def run_once() -> None:
 
     pairs = tracker.get_configured_pairs(config)
     primary_symbol = next(iter(pairs), "SOL-USDT")
+    intel_feed.maybe_refresh_intel_async(list(pairs.keys()), config)
 
     for symbol, pair_info in pairs.items():
         pair_mode = str(pair_info.get("mode", "shadow")).lower()
@@ -637,6 +676,8 @@ def run_once() -> None:
         if not sig:
             print(f"[{now_str}] {symbol} ({pair_mode}) | {res['reason']}")
             continue
+
+        _attach_ai_governor_telemetry(symbol, sig, ctx, pair_exec, config)
 
         if is_shadow_pair:
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)

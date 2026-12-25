@@ -18,7 +18,9 @@ import backtester
 import bingx_api
 import charting
 import execution
+import intel_feed
 import market_specs
+import pair_radar
 import sweep
 import tracker
 
@@ -107,7 +109,8 @@ SETTINGS_SCHEMA = {
 BOT_COMMANDS = [
     {"command": "status", "description": "Live perp price, funding, positions & controls"},
     {"command": "pairs", "description": "Multi-pair dashboard, modes, regimes & quick toggles"},
-    {"command": "pair", "description": "Manage pairs (/pair add | test | mode)"},
+    {"command": "pair", "description": "Manage pairs (/pair add | test | research | mode)"},
+    {"command": "radar", "description": "Two-tier BingX pair radar (Hot Now & Evergreen)"},
     {"command": "balance", "description": "BingX VST/USDT balance & live exchange positions"},
     {"command": "live", "description": "Toggle BingX execution (on | off | vst | live)"},
     {"command": "panic", "description": "Emergency cancel all orders & close BingX positions"},
@@ -672,6 +675,212 @@ def _start_pair_test_worker(
     return True, f"⏳ Started {days}d backtest for <b>{html.escape(sym_u)}</b> in background (risk={risk_pct}%, rr={rr_fixed}, mem={mem_bars})."
 
 
+_RADAR_LOCK = threading.Lock()
+_RADAR_STATE: dict = {"running": False, "thread": None}
+
+_RESEARCH_LOCK = threading.Lock()
+_RESEARCH_STATE: dict = {"running": False, "symbol": "", "thread": None}
+
+
+def _register_pair_shadow(symbol: str, config: dict, strategy: str = "v6.1") -> tuple[bool, bool, str, dict | None]:
+    """Validate symbol on BingX and register it in SHADOW mode without duplicates."""
+    sym_req = (symbol or "").upper().strip()
+    if not sym_req:
+        return False, False, "❌ Symbol is required.", None
+    base_u = config.get("api", {}).get("bingx_base_url", "https://open-api.bingx.com")
+    vres = market_specs.validate_bingx_contract(sym_req, base_url=base_u)
+    if not vres.get("ok"):
+        msg = (
+            f"❌ <b>Rejected {html.escape(sym_req)}</b> (code {html.escape(str(vres.get('code', '')))}):\n"
+            f"<code>{html.escape(str(vres.get('msg', 'Unsupported symbol')))}</code>"
+        )
+        return False, False, msg, None
+
+    spec = vres["spec"]
+    pairs_map = tracker.get_configured_pairs(config)
+    pairs_sec = config.setdefault("pairs", {k: dict(v) for k, v in pairs_map.items()})
+    if sym_req in pairs_sec:
+        cur_mode = pairs_sec[sym_req].get("mode", "shadow")
+        return True, False, f"ℹ️ <b>{html.escape(sym_req)}</b> is already registered in mode {_pair_mode_badge(cur_mode)}.", None
+
+    pairs_sec[sym_req] = {"mode": "shadow", "strategy": strategy, "confirmed_exec": False}
+    msg = (
+        f"✅ <b>Added {html.escape(sym_req)}</b> in {_pair_mode_badge('shadow')} mode\n"
+        f"• Contract cached: mintick=<code>{spec['mintick']}</code> | min_qty=<code>{spec['min_qty']}</code> | min_usdt=<code>${spec['min_usdt']}</code>\n"
+        f"<i>Signals will log to shadow_signals.csv until you test &amp; promote it.</i>"
+    )
+    mk = {
+        "inline_keyboard": [[
+            {"text": "📊 Test 150d", "callback_data": f"pair:test:{sym_req}"},
+            {"text": "🧪 Promote → VST", "callback_data": f"pair:req_mode:{sym_req}:vst"},
+            {"text": "🌐 Pairs", "callback_data": "view:pairs"},
+        ]]
+    }
+    return True, True, msg, mk
+
+
+def _format_radar_digest(res: dict) -> tuple[str, dict]:
+    if not res or not res.get("ok"):
+        err = html.escape(str((res or {}).get("error", "scan_failed")))
+        return f"❌ <b>Radar scan failed:</b> <code>{err}</code>", {
+            "inline_keyboard": [[{"text": "🔄 Retry Radar", "callback_data": "view:radar"}]]
+        }
+
+    fg = res.get("fear_greed", {}) or {}
+    fg_val = fg.get("value", "?")
+    fg_cls = html.escape(str(fg.get("classification", "N/A")))
+    lines = [
+        "📡 <b>Two-Tier Pair Discovery Radar</b>",
+        f"Universe: <b>{res.get('universe_count', 0)}</b> | F&amp;G: <b>{fg_val}</b> ({fg_cls})",
+        "",
+        "🔥 <b>Tier 1 — Hot Now (Rotational)</b>",
+    ]
+    hot = res.get("hot_now", []) or []
+    if not hot:
+        lines.append("• <i>No non-major pairs met $15M vol, &lt;8 bps &amp; ATR/Fee&gt;=4 criteria</i>")
+    for idx, r in enumerate(hot[:5], 1):
+        lines.append(
+            f"{idx}. <b>{html.escape(r['symbol'])}</b> | Vol ${r['quote_volume_m']:.0f}M | "
+            f"Spr {r['spread_bps']:.1f}bp | ATR {r['atr_pct_7d']:.2f}% | "
+            f"RS {r['alt_btc_rs_7d']:+.1f}% | 4h {html.escape(str(r.get('regime_4h', '?')))} ({r['adx_4h']:.0f})"
+        )
+
+    lines.extend(["", "🏛️ <b>Tier 2 — Evergreen Core (Structural)</b>"])
+    ever = res.get("evergreen_core", []) or []
+    if not ever:
+        lines.append("• <i>No pairs met $50M vol, &lt;4 bps &amp; ATR/Fee&gt;=4 criteria</i>")
+    for idx, r in enumerate(ever[:5], 1):
+        lines.append(
+            f"{idx}. <b>{html.escape(r['symbol'])}</b> | Vol ${r['quote_volume_m']:.0f}M | "
+            f"Spr {r['spread_bps']:.1f}bp | ATR/Fee {r['atr_to_fee_ratio']:.1f}x | "
+            f"Stab {r['stability_score']:.2f}"
+        )
+
+    seen_syms: list[str] = []
+    for item in hot[:3] + ever[:3]:
+        s = item.get("symbol", "")
+        if s and s not in seen_syms:
+            seen_syms.append(s)
+
+    kb: list[list[dict]] = []
+    for s in seen_syms[:5]:
+        kb.append([
+            {"text": f"🔬 Research {s}", "callback_data": f"radar:research:{s}"},
+            {"text": f"👁️ Add {s} SHADOW", "callback_data": f"radar:add_shadow:{s}"},
+        ])
+    kb.append([
+        {"text": "🔄 Refresh Radar", "callback_data": "view:radar"},
+        {"text": "🌐 Pairs", "callback_data": "view:pairs"},
+    ])
+    return "\n".join(lines), {"inline_keyboard": kb}
+
+
+def _start_radar_worker(config: dict, state: dict | None = None) -> tuple[bool, str]:
+    """Run universe radar scan + intel refresh in a non-blocking daemon thread."""
+    with _RADAR_LOCK:
+        if _RADAR_STATE["running"]:
+            return False, "⏳ A radar scan is already running. Please wait."
+        _RADAR_STATE["running"] = True
+
+    def _worker():
+        try:
+            active_syms = list(tracker.get_configured_pairs(config).keys())
+            intel_snap = intel_feed.refresh_intel_cache(active_symbols=active_syms, config=config)
+            res = pair_radar.scan_universe(config=config, intel_snapshot=intel_snap)
+            txt, mk = _format_radar_digest(res)
+            send_telegram(txt, reply_markup=mk, state=state)
+        except Exception as exc:
+            send_telegram(f"❌ <b>Radar worker failed:</b> <code>{html.escape(str(exc))}</code>", state=state)
+        finally:
+            with _RADAR_LOCK:
+                _RADAR_STATE["running"] = False
+
+    t = threading.Thread(target=_worker, daemon=True)
+    _RADAR_STATE["thread"] = t
+    t.start()
+    return True, "📡 Scanning BingX perpetual universe + live intel feeds in background..."
+
+
+def _format_research_scorecard(symbol: str, fp: dict, prop: dict, eval_res: dict) -> tuple[str, dict]:
+    sym_u = html.escape(symbol.upper().strip())
+    if not eval_res.get("ok"):
+        err = html.escape(str(eval_res.get("error", "evaluation_failed")))
+        return f"❌ <b>Research failed for {sym_u}:</b> <code>{err}</code>", {
+            "inline_keyboard": [[{"text": "📡 Radar", "callback_data": "view:radar"}]]
+        }
+
+    m = eval_res.get("metrics", {})
+    passed = bool(eval_res.get("passed"))
+    badge = "✅ <b>PASS ALL 5 GATES</b>" if passed else "❌ <b>REJECTED BY GATES</b>"
+    strat = html.escape(str(m.get("strategy", prop.get("strategy", "?"))))
+    src = html.escape(str(prop.get("source", "heuristic")))
+    lines = [
+        f"🔬 <b>AI Research &amp; WF Disposal: {sym_u}</b>",
+        f"Status: {badge}",
+        f"Strategy: <code>{strat}</code> ({src}) | Label: <code>{html.escape(str(m.get('selected_label', '')))}</code>",
+        f"• OOS PF: <b>{m.get('stitched_oos_pf', 0):.2f}</b> | Trades: <b>{m.get('oos_trades', 0)}</b> | Net: <b>${m.get('oos_net', 0):+.2f}</b>",
+        f"• Windows: <b>{m.get('profitable_windows', 0)}/{m.get('n_windows', 0)}</b> (min PF {m.get('min_window_pf', 0):.2f})",
+        f"• Worst EqDD: <b>{m.get('worst_eq_dd_pct', 0):.1f}%</b> | Fees/Gross: <b>{m.get('fee_pct_gross', 0):.1f}%</b>",
+        f"• Fingerprint: ATR%={fp.get('atr_pct_median', 0):.2f}% | Chop={fp.get('chop_4h_pct', 0):.0f}% | SweepRev={float(fp.get('sweep_reversal_rate', 0)) * 100:.0f}%",
+    ]
+    failed = eval_res.get("failed_gates", []) or []
+    if failed:
+        lines.append("• Failed: <code>" + html.escape(", ".join(failed)) + "</code>")
+    elif eval_res.get("config_path"):
+        lines.append(f"• Saved: <code>{html.escape(os.path.basename(eval_res['config_path']))}</code>")
+
+    kb: list[list[dict]] = []
+    if passed:
+        kb.append([{"text": f"👁️ Promote {sym_u} to SHADOW", "callback_data": f"radar:add_shadow:{symbol.upper().strip()}"}])
+    else:
+        kb.append([{"text": f"👁️ Add {sym_u} to SHADOW anyway", "callback_data": f"radar:add_shadow:{symbol.upper().strip()}"}])
+    kb.append([
+        {"text": "📊 Quick Test 150d", "callback_data": f"pair:test:{symbol.upper().strip()}"},
+        {"text": "📡 Radar", "callback_data": "view:radar"},
+    ])
+    return "\n".join(lines), {"inline_keyboard": kb}
+
+
+def _start_pair_research_worker(
+    symbol: str, config: dict, days: int = 180, state: dict | None = None
+) -> tuple[bool, str]:
+    """Run Fingerprint -> AI Proposal -> sweep.py Gate Disposal in a daemon thread."""
+    sym_u = (symbol or "").upper().strip()
+    if not sym_u:
+        return False, "❌ Symbol is required."
+
+    with _RESEARCH_LOCK:
+        if _RESEARCH_STATE["running"]:
+            return False, f"⏳ Research already running for <b>{html.escape(_RESEARCH_STATE['symbol'])}</b>. Wait for it to finish."
+        _RESEARCH_STATE["running"] = True
+        _RESEARCH_STATE["symbol"] = sym_u
+
+    def _worker():
+        try:
+            fp = pair_radar.compute_pair_fingerprint(sym_u, days=days, config=config)
+            if not fp.get("ok"):
+                send_telegram(
+                    f"❌ <b>Fingerprint failed for {html.escape(sym_u)}:</b> <code>{html.escape(str(fp.get('error', 'unknown')))}</code>",
+                    state=state,
+                )
+                return
+            prop = pair_radar.propose_pair_grid(sym_u, fp, cfg=config)
+            eval_res = pair_radar.evaluate_proposal_gates(sym_u, prop, cfg=config, days=days)
+            txt, mk = _format_research_scorecard(sym_u, fp, prop, eval_res)
+            send_telegram(txt, reply_markup=mk, state=state)
+        except Exception as exc:
+            send_telegram(f"❌ <b>Research crashed for {html.escape(sym_u)}:</b> <code>{html.escape(str(exc))}</code>", state=state)
+        finally:
+            with _RESEARCH_LOCK:
+                _RESEARCH_STATE["running"] = False
+                _RESEARCH_STATE["symbol"] = ""
+
+    t = threading.Thread(target=_worker, daemon=True)
+    _RESEARCH_STATE["thread"] = t
+    t.start()
+    return True, f"🔬 Started {days}d AI Research &amp; WF Disposal for <b>{html.escape(sym_u)}</b> in background."
+
+
 def _apply_pair_mode_change(
     sym_u: str,
     new_mode: str,
@@ -1174,6 +1383,22 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 txt, mk = _pairs_view(config, state)
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id, "Refreshed pairs")
+            elif data == "view:radar":
+                _, info_msg = _start_radar_worker(config, state=state)
+                send_telegram(info_msg, state=state)
+                answer_callback(cb_id, "Radar started")
+            elif data.startswith("radar:research:"):
+                sym_r = data.split(":", 2)[2]
+                _, info_msg = _start_pair_research_worker(sym_r, config, state=state)
+                send_telegram(info_msg, state=state)
+                answer_callback(cb_id, f"Research {sym_r}")
+            elif data.startswith("radar:add_shadow:"):
+                sym_a = data.split(":", 2)[2]
+                _, chg_a, msg_a, mk_a = _register_pair_shadow(sym_a, config)
+                if chg_a:
+                    config_changed = True
+                send_telegram(msg_a, reply_markup=mk_a, state=state)
+                answer_callback(cb_id, f"Shadow {sym_a}")
             elif data.startswith("pair:test:"):
                 sym_t = data.split(":", 2)[2]
                 _, info_msg = _start_pair_test_worker(sym_t, config, state=state)
@@ -1235,43 +1460,30 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
         if cmd == "/status":
             txt, mk = _status_view(config, state)
             send_telegram(txt, mk, state=state)
+        elif cmd == "/radar":
+            _, info_msg = _start_radar_worker(config, state=state)
+            send_telegram(info_msg, state=state)
         elif cmd == "/pairs":
             txt, mk = _pairs_view(config, state)
             send_telegram(txt, mk, state=state)
         elif cmd == "/pair":
             sub = parts[1].lower() if len(parts) >= 2 else ""
             if sub == "add" and len(parts) >= 3:
-                sym_req = parts[2].upper().strip()
-                base_u = config.get("api", {}).get("bingx_base_url", "https://open-api.bingx.com")
-                vres = market_specs.validate_bingx_contract(sym_req, base_url=base_u)
-                if not vres.get("ok"):
-                    send_telegram(
-                        f"❌ <b>Rejected {html.escape(sym_req)}</b> (code {html.escape(str(vres.get('code', '')))}):\n"
-                        f"<code>{html.escape(str(vres.get('msg', 'Unsupported symbol')))}</code>",
-                        state=state,
-                    )
-                else:
-                    spec = vres["spec"]
-                    pairs_map = tracker.get_configured_pairs(config)
-                    pairs_sec = config.setdefault("pairs", {k: dict(v) for k, v in pairs_map.items()})
-                    if sym_req in pairs_sec:
-                        send_telegram(f"ℹ️ <b>{html.escape(sym_req)}</b> is already registered in mode {_pair_mode_badge(pairs_sec[sym_req].get('mode', 'shadow'))}.", state=state)
-                    else:
-                        pairs_sec[sym_req] = {"mode": "shadow", "strategy": "v6.1", "confirmed_exec": False}
-                        config_changed = True
-                        send_telegram(
-                            f"✅ <b>Added {html.escape(sym_req)}</b> in {_pair_mode_badge('shadow')} mode\n"
-                            f"• Contract cached: mintick=<code>{spec['mintick']}</code> | min_qty=<code>{spec['min_qty']}</code> | min_usdt=<code>${spec['min_usdt']}</code>\n"
-                            f"<i>Signals will log to shadow_signals.csv until you test &amp; promote it.</i>",
-                            reply_markup={
-                                "inline_keyboard": [[
-                                    {"text": "📊 Test 150d", "callback_data": f"pair:test:{sym_req}"},
-                                    {"text": "🧪 Promote → VST", "callback_data": f"pair:req_mode:{sym_req}:vst"},
-                                    {"text": "🌐 Pairs", "callback_data": "view:pairs"},
-                                ]]
-                            },
-                            state=state,
-                        )
+                _, chg_a, msg_a, mk_a = _register_pair_shadow(parts[2], config)
+                if chg_a:
+                    config_changed = True
+                send_telegram(msg_a, reply_markup=mk_a, state=state)
+            elif sub == "research" and len(parts) >= 3:
+                sym_r = parts[2].upper().strip()
+                r_days = 180
+                for tok in parts[3:]:
+                    if "=" in tok and tok.lower().startswith("days="):
+                        try:
+                            r_days = max(30, min(730, int(tok.split("=", 1)[1])))
+                        except ValueError:
+                            pass
+                _, info_msg = _start_pair_research_worker(sym_r, config, days=r_days, state=state)
+                send_telegram(info_msg, state=state)
             elif sub == "test" and len(parts) >= 3:
                 sym_t = parts[2].upper().strip()
                 t_days, t_risk, t_rr, t_mem = 150, 3.0, 2.0, 0
@@ -1307,7 +1519,9 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 send_telegram(
                     "🌐 <b>Pair Commands:</b>\n"
                     "• <code>/pairs</code> — Multi-pair inline dashboard\n"
+                    "• <code>/radar</code> — Two-tier universe discovery radar\n"
                     "• <code>/pair add &lt;SYMBOL&gt;</code> — Validate &amp; register in SHADOW\n"
+                    "• <code>/pair research &lt;SYMBOL&gt; [days=180]</code> — Fingerprint + AI grid + WF gates\n"
                     "• <code>/pair test &lt;SYMBOL&gt; [days=150] [risk=3.0] [rr=2.0] [mem=0]</code>\n"
                     "• <code>/pair mode &lt;SYMBOL&gt; &lt;off|shadow|vst|live&gt;</code>",
                     state=state,

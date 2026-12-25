@@ -6,3 +6,6 @@ __pycache__/
 bt_cache/
 sweep_results.csv
 .bot.lock
+intel_cache.json
+macro_cache.json
+radar_cache.json
