@@ -6,6 +6,8 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 import requests
 
+import state_io
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MACRO_CACHE_FILE = os.path.join(BASE_DIR, "macro_cache.json")
 MACRO_FEED_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
@@ -85,8 +87,7 @@ def fetch_auto_macro_events(force: bool = False) -> list[dict]:
                     events.append({"utc": ts_str, "title": title, "label": f"{ts_str} UTC — {title}"})
                 except Exception:
                     continue
-            with open(MACRO_CACHE_FILE, "w", encoding="utf-8") as f:
-                json.dump({"ts": now_ts, "events": events}, f, indent=2)
+            state_io.atomic_write_json(MACRO_CACHE_FILE, {"ts": now_ts, "events": events})
             return events
     except Exception as e:
         print(f"[MACRO FEED ERR] {e}")

@@ -24,11 +24,16 @@ def fetch_klines(
         try:
             r = requests.get(url, params=params, timeout=timeout_sec)
             r.raise_for_status()
-            raw = r.json().get("data", [])
-            if raw:
+            j = r.json()
+            if int(j.get("code", 0) or 0) != 0:
+                print(f"[BINGX KLINES ERR] {symbol} {interval} code={j.get('code')} msg={j.get('msg')}")
+                time.sleep(2 * (attempt + 1))
+                continue
+            raw = j.get("data", [])
+            if isinstance(raw, list) and raw:
                 break
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[BINGX KLINES ERR] {symbol} {interval} attempt {attempt + 1}: {e}")
         time.sleep(2 * (attempt + 1))
 
     if not raw:
@@ -44,15 +49,20 @@ def fetch_klines(
     for col in ["open", "high", "low", "close", "volume"]:
         df[col] = df[col].astype(float)
     df["ts"] = df["ts"].astype(np.int64)
-    df = df.sort_values("ts").reset_index(drop=True)
+    df = df.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
 
-    # Drop the currently forming candle so signals only evaluate on CLOSED bars
-    return df.iloc[:-1].reset_index(drop=True)
+    # Drop the currently forming candle only if its bar window has not elapsed yet
+    bar_ms = _INTERVAL_MS.get(interval, 900_000)
+    now_ms = int(time.time() * 1000)
+    if not df.empty and (now_ms - int(df["ts"].iloc[-1])) < bar_ms:
+        df = df.iloc[:-1].reset_index(drop=True)
+    return df
 
-def fetch_live_ticker(symbol: str = "SOL-USDT", timeout: int = 8) -> dict:
+def fetch_live_ticker(symbol: str = "SOL-USDT", timeout: int = 8, exec_cfg: dict | None = None) -> dict:
     """Fetches live perp last price, 24h % change, mark price, and funding rate."""
     out = {"price": None, "change_pct": None, "mark_price": None, "funding_rate": None}
-    base = "https://open-api.bingx.com"
+    mode = (exec_cfg or {}).get("mode", "live").lower()
+    base = "https://open-api-vst.bingx.com" if mode == "vst" else "https://open-api.bingx.com"
     try:
         r1 = requests.get(f"{base}/openApi/swap/v2/quote/ticker", params={"symbol": symbol}, timeout=timeout)
         if r1.ok:

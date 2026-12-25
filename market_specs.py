@@ -6,6 +6,8 @@ import time
 from urllib.parse import urlencode
 import requests
 
+import state_io
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(BASE_DIR, "bt_cache")
 LIVE_BASE = "https://open-api.bingx.com"
@@ -95,8 +97,7 @@ def get_live_commission_rates(mode: str = "live", refresh: bool = False) -> dict
             "maker_pct": maker_pct,
             "source": f"bingx_api_{m}",
         }
-        with open(cache_path, "w", encoding="utf-8") as f:
-            json.dump(out, f, indent=2)
+        state_io.atomic_write_json(cache_path, out)
         return out
 
     return {
@@ -145,8 +146,7 @@ def get_contract_spec(symbol: str, refresh: bool = False) -> dict:
                         "min_qty": float(item.get("tradeMinQuantity") or 0.01),
                         "min_usdt": float(item.get("tradeMinUSDT") or 2.0),
                     }
-                with open(cache_path, "w", encoding="utf-8") as f:
-                    json.dump({"ts": time.time(), "contracts": contracts}, f, indent=2)
+                state_io.atomic_write_json(cache_path, {"ts": time.time(), "contracts": contracts})
         except Exception as e:
             print(f"[SPECS WARN] BingX contracts fetch failed ({e}); using default.")
 

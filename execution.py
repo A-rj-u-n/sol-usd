@@ -1,13 +1,15 @@
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 import hashlib
 import hmac
 import json
-import math
 import os
+import re
 import time
 from urllib.parse import urlencode
 import requests
 
 import ai_analyst
+import bingx_api
 
 ai_analyst.load_dotenv()
 
@@ -15,6 +17,9 @@ VST_BASE_URL = "https://open-api-vst.bingx.com"
 LIVE_BASE_URL = "https://open-api.bingx.com"
 
 _PRECISION_CACHE: dict[str, dict] = {}
+_TRANSIENT_CODES = {109500, 109421, 100410, 100413, 100421, -2}
+_TRANSIENT_HTTP = {429, 500, 502, 503, 504}
+_OPEN_ORDER_STATUSES = {"NEW", "PARTIALLY_FILLED", "OPEN", "PENDING", ""}
 
 
 def _base_url(exec_cfg: dict | None = None) -> str:
@@ -34,64 +39,160 @@ def _credentials(exec_cfg: dict | None = None) -> tuple[str, str]:
     return k.strip(), s.strip()
 
 
+def make_client_order_id(signal_id: str, suffix: str = "") -> str:
+    """Builds a deterministic BingX clientOrderID: strictly [A-Za-z0-9_], max 32 chars."""
+    raw = f"{signal_id}_{suffix}" if suffix else str(signal_id)
+    cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", raw).strip("_")
+    if not cleaned:
+        cleaned = "ORD"
+    if len(cleaned) <= 32:
+        return cleaned
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+    if suffix:
+        suf_c = re.sub(r"[^A-Za-z0-9_]+", "", suffix)[:4]
+        head_len = 32 - 1 - len(digest) - (len(suf_c) + 1 if suf_c else 0)
+        head = cleaned[: max(1, head_len)].rstrip("_")
+        cid = f"{head}_{digest}_{suf_c}" if suf_c else f"{head}_{digest}"
+    else:
+        head = cleaned[: 32 - 1 - len(digest)].rstrip("_")
+        cid = f"{head}_{digest}"
+    return cid[:32]
+
+
 def _signed_request(
     method: str,
     path: str,
     params: dict | None = None,
     exec_cfg: dict | None = None,
     timeout: int = 12,
+    retry_safe: bool | None = None,
+    max_retries: int = 3,
 ) -> dict:
     api_key, secret = _credentials(exec_cfg)
     if not api_key or not secret:
         return {"ok": False, "code": -1, "msg": "Missing BINGX_API_KEY / BINGX_SECRET_KEY in .env", "data": None}
 
-    p = {k: v for k, v in (params or {}).items() if v is not None}
-    p["recvWindow"] = 5000
-    p["timestamp"] = int(time.time() * 1000)
+    method_u = method.upper()
+    allow_retry = (method_u == "GET") if retry_safe is None else bool(retry_safe)
+    attempts = max(1, int(max_retries)) if allow_retry else 1
 
-    sorted_items = sorted(p.items(), key=lambda x: x[0])
-    raw_query = "&".join(f"{k}={v}" for k, v in sorted_items)
-    encoded_query = urlencode(sorted_items)
-    sig = hmac.new(secret.encode("utf-8"), raw_query.encode("utf-8"), hashlib.sha256).hexdigest()
+    last_out = {"ok": False, "code": -2, "msg": "No attempt made", "data": None}
+    for attempt in range(attempts):
+        p = {k: v for k, v in (params or {}).items() if v is not None}
+        p["recvWindow"] = 5000
+        p["timestamp"] = int(time.time() * 1000)
 
-    url = f"{_base_url(exec_cfg)}{path}?{encoded_query}&signature={sig}"
-    headers = {"X-BX-APIKEY": api_key}
+        sorted_items = sorted(p.items(), key=lambda x: x[0])
+        raw_query = "&".join(f"{k}={v}" for k, v in sorted_items)
+        encoded_query = urlencode(sorted_items)
+        sig = hmac.new(secret.encode("utf-8"), raw_query.encode("utf-8"), hashlib.sha256).hexdigest()
 
-    try:
-        r = requests.request(method.upper(), url, headers=headers, timeout=timeout)
-        j = r.json()
-        ok = r.ok and j.get("code", -1) == 0
-        return {"ok": ok, "code": j.get("code", r.status_code), "msg": j.get("msg", ""), "data": j.get("data")}
-    except Exception as e:
-        return {"ok": False, "code": -2, "msg": str(e), "data": None}
+        url = f"{_base_url(exec_cfg)}{path}?{encoded_query}&signature={sig}"
+        headers = {"X-BX-APIKEY": api_key}
+
+        try:
+            r = requests.request(method_u, url, headers=headers, timeout=timeout)
+            try:
+                j = r.json()
+                if not isinstance(j, dict):
+                    j = {"code": r.status_code if not r.ok else -2, "msg": f"Non-dict JSON payload: {str(j)[:120]}", "data": None}
+            except Exception:
+                j = {"code": r.status_code if not r.ok else -2, "msg": f"Non-JSON HTTP {r.status_code}: {r.text[:160]}", "data": None}
+
+            code = j.get("code", -1 if not r.ok else 0)
+            try:
+                code_int = int(code)
+            except Exception:
+                code_int = -1
+            ok = r.ok and code_int == 0
+            last_out = {"ok": ok, "code": code_int, "msg": j.get("msg", ""), "data": j.get("data")}
+            if ok:
+                return last_out
+
+            is_transient = (r.status_code in _TRANSIENT_HTTP) or (code_int in _TRANSIENT_CODES)
+            if not (allow_retry and is_transient and attempt < attempts - 1):
+                return last_out
+        except Exception as e:
+            last_out = {"ok": False, "code": -2, "msg": str(e), "data": None}
+            if not (allow_retry and attempt < attempts - 1):
+                return last_out
+
+        time.sleep(0.5 * (2 ** attempt))
+
+    return last_out
 
 
-def get_contract_precision(symbol: str = "SOL-USDT", exec_cfg: dict | None = None) -> dict:
-    """Fetches and caches quantityPrecision, pricePrecision, and tradeMinQuantity."""
-    if symbol in _PRECISION_CACHE:
-        return _PRECISION_CACHE[symbol]
+def get_contract_precision(symbol: str = "SOL-USDT", exec_cfg: dict | None = None, ttl_sec: int = 3600) -> dict:
+    """Fetches and caches (with TTL) quantityPrecision, pricePrecision, tradeMinQuantity, and tradeMinUSDT."""
+    mode = (exec_cfg or {}).get("mode", "vst").lower()
+    cache_key = f"{mode}:{symbol.upper()}"
+    cached = _PRECISION_CACHE.get(cache_key)
+    if cached and (time.time() - float(cached.get("ts", 0))) < ttl_sec:
+        return cached
 
-    default = {"price_prec": 3, "qty_prec": 2, "min_qty": 0.04}
+    default = {"price_prec": 3, "qty_prec": 2, "min_qty": 0.04, "min_usdt": 2.0, "ts": 0.0}
     try:
         r = requests.get(f"{_base_url(exec_cfg)}/openApi/swap/v2/quote/contracts", timeout=10)
-        if r.ok and r.json().get("code") == 0:
-            for c in r.json().get("data", []):
-                if c.get("symbol") == symbol:
+        j = r.json() if r.ok else {}
+        if r.ok and int(j.get("code", -1)) == 0:
+            for c in (j.get("data") or []):
+                if str(c.get("symbol", "")).upper() == symbol.upper():
                     info = {
                         "price_prec": int(c.get("pricePrecision", 3)),
                         "qty_prec": int(c.get("quantityPrecision", 2)),
                         "min_qty": float(c.get("tradeMinQuantity", 0.04)),
+                        "min_usdt": float(c.get("tradeMinUSDT", 2.0) or 2.0),
+                        "ts": time.time(),
                     }
-                    _PRECISION_CACHE[symbol] = info
+                    _PRECISION_CACHE[cache_key] = info
                     return info
     except Exception as e:
         print(f"[EXEC PRECISION ERR] {e}")
-    return default
+    return cached or default
 
 
 def _round_floor(val: float, prec: int) -> float:
-    factor = 10 ** prec
-    return math.floor(val * factor) / factor
+    q = Decimal(10) ** (-max(0, int(prec)))
+    return float(Decimal(str(val)).quantize(q, rounding=ROUND_DOWN))
+
+
+def _round_price(val: float, prec: int) -> float:
+    q = Decimal(10) ** (-max(0, int(prec)))
+    return float(Decimal(str(val)).quantize(q, rounding=ROUND_HALF_UP))
+
+
+def extract_orders_list(res: dict | None) -> list[dict]:
+    """Normalizes BingX openOrders / allOrders response data into a list of order dicts."""
+    if not isinstance(res, dict) or not res.get("ok"):
+        return []
+    raw = res.get("data")
+    if isinstance(raw, dict):
+        items = raw.get("orders", [])
+        return [o for o in items if isinstance(o, dict)] if isinstance(items, list) else []
+    if isinstance(raw, list):
+        return [o for o in raw if isinstance(o, dict)]
+    return []
+
+
+def find_bracket_orders(orders: list[dict], pos_side: str) -> dict:
+    """Finds active SL and TP conditional orders for a single Hedge Mode positionSide."""
+    side_u = pos_side.upper()
+    sl_orders: list[dict] = []
+    tp_orders: list[dict] = []
+    for o in orders:
+        if not isinstance(o, dict):
+            continue
+        if str(o.get("positionSide", "")).upper() != side_u:
+            continue
+        st = str(o.get("status", "")).upper()
+        if st not in _OPEN_ORDER_STATUSES:
+            continue
+        otype = str(o.get("type") or o.get("origType") or "").upper()
+        if "STOP" in otype and "TAKE_PROFIT" not in otype:
+            sl_orders.append(o)
+        elif "TAKE_PROFIT" in otype:
+            tp_orders.append(o)
+    return {"sl_orders": sl_orders, "tp_orders": tp_orders}
 
 
 def get_balance(exec_cfg: dict | None = None) -> dict:
@@ -168,49 +269,97 @@ def get_position_history(symbol: str, limit: int = 15, exec_cfg: dict | None = N
     )
 
 
+def cancel_order_by_id(symbol: str, order_id: str | int, exec_cfg: dict | None = None) -> dict:
+    """Cancels a single specific order by orderId."""
+    oid = str(order_id or "").strip()
+    if not oid:
+        return {"ok": False, "code": -3, "msg": "Empty orderId", "data": None}
+    return _signed_request(
+        "DELETE",
+        "/openApi/swap/v2/trade/order",
+        {"symbol": symbol, "orderId": oid},
+        exec_cfg,
+        retry_safe=True,
+    )
+
+
+def cancel_tracked_orders(symbol: str, order_ids: list[str] | tuple[str, ...], exec_cfg: dict | None = None) -> list[dict]:
+    """Cancels only the specified tracked order IDs (never touches unrelated orders)."""
+    seen: set[str] = set()
+    results: list[dict] = []
+    for raw_id in order_ids:
+        oid = str(raw_id or "").strip()
+        if not oid or oid in seen:
+            continue
+        seen.add(oid)
+        results.append(cancel_order_by_id(symbol, oid, exec_cfg))
+    return results
+
+
 def cancel_side_orders(symbol: str, pos_side: str, exec_cfg: dict | None = None) -> list[dict]:
-    """Cancels leftover open orders (e.g., orphan SL/TP) for one Hedge Mode side only."""
+    """Cancels leftover open orders for one Hedge Mode side only (explicit cleanup/panic helper)."""
     side_u = pos_side.upper()
     open_res = get_open_orders(symbol, exec_cfg)
     if not open_res.get("ok"):
         return [open_res]
-    raw = open_res.get("data")
-    orders = raw.get("orders", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    orders = extract_orders_list(open_res)
     results = []
     for o in orders:
-        if isinstance(o, dict) and str(o.get("positionSide", "")).upper() == side_u and o.get("orderId"):
-            results.append(
-                _signed_request(
-                    "DELETE",
-                    "/openApi/swap/v2/trade/order",
-                    {"symbol": symbol, "orderId": str(o["orderId"])},
-                    exec_cfg,
-                )
-            )
+        if str(o.get("positionSide", "")).upper() == side_u and o.get("orderId"):
+            results.append(cancel_order_by_id(symbol, o["orderId"], exec_cfg))
     return results
 
 
-def close_position_side(symbol: str, pos_side: str, qty: float, exec_cfg: dict | None = None) -> dict:
-    """Closes a single Hedge Mode side (LONG or SHORT) at market and clears its open orders."""
+def close_position_side(
+    symbol: str,
+    pos_side: str,
+    qty: float,
+    exec_cfg: dict | None = None,
+    tracked_order_ids: list[str] | None = None,
+    client_order_id: str | None = None,
+) -> dict:
+    """
+    Safely closes a single Hedge Mode side (LONG or SHORT) at market.
+    Submits MARKET close FIRST (no reduceOnly in Hedge Mode). Only cancels tracked
+    leftover orders AFTER the close succeeds, so a failed close never leaves a position naked.
+    """
     side_u = pos_side.upper()
     close_side = "SELL" if side_u == "LONG" else "BUY"
     prec = get_contract_precision(symbol, exec_cfg)
     q = _round_floor(float(qty), prec["qty_prec"])
     if q < prec["min_qty"]:
         return {"ok": False, "code": -3, "msg": f"Close qty {q} below min {prec['min_qty']}", "data": None}
-    cancel_side_orders(symbol, side_u, exec_cfg)
-    return _signed_request(
+
+    params = {
+        "symbol": symbol,
+        "side": close_side,
+        "positionSide": side_u,
+        "type": "MARKET",
+        "quantity": q,
+    }
+    if client_order_id:
+        params["clientOrderID"] = make_client_order_id(client_order_id)
+
+    close_res = _signed_request(
         "POST",
         "/openApi/swap/v2/trade/order",
-        {
-            "symbol": symbol,
-            "side": close_side,
-            "positionSide": side_u,
-            "type": "MARKET",
-            "quantity": q,
-        },
+        params,
         exec_cfg,
+        retry_safe=bool(client_order_id),
     )
+    if close_res.get("ok") and tracked_order_ids:
+        close_res["cancelled_orders"] = cancel_tracked_orders(symbol, tracked_order_ids, exec_cfg)
+    return close_res
+
+
+def _is_noop_margin_or_lev(res: dict) -> bool:
+    if res.get("ok"):
+        return True
+    code = res.get("code")
+    msg = str(res.get("msg", "")).lower()
+    if code in (80012, 100412):
+        return True
+    return any(tok in msg for tok in ("already", "no need", "not modified", "same margin", "unchanged"))
 
 
 def ensure_margin_and_leverage(symbol: str, leverage: int, side: str, exec_cfg: dict | None = None) -> dict:
@@ -220,14 +369,121 @@ def ensure_margin_and_leverage(symbol: str, leverage: int, side: str, exec_cfg: 
         "/openApi/swap/v2/trade/marginType",
         {"symbol": symbol, "marginType": "ISOLATED"},
         exec_cfg,
+        retry_safe=True,
     )
     l_res = _signed_request(
         "POST",
         "/openApi/swap/v2/trade/leverage",
         {"symbol": symbol, "side": side.upper(), "leverage": int(leverage)},
         exec_cfg,
+        retry_safe=True,
     )
-    return {"margin": m_res, "leverage": l_res}
+    ok = _is_noop_margin_or_lev(m_res) and _is_noop_margin_or_lev(l_res)
+    return {"ok": ok, "margin": m_res, "leverage": l_res}
+
+
+def place_standalone_sl(
+    symbol: str,
+    pos_side: str,
+    qty: float,
+    sl_px: float,
+    exec_cfg: dict | None = None,
+    working_type: str = "CONTRACT_PRICE",
+    client_order_id: str | None = None,
+) -> dict:
+    """
+    Places a standalone Hedge Mode STOP_MARKET SL order (no reduceOnly in Hedge Mode,
+    no 'price' field on STOP_MARKET).
+    """
+    side_u = pos_side.upper()
+    close_side = "SELL" if side_u == "LONG" else "BUY"
+    prec = get_contract_precision(symbol, exec_cfg)
+    q = _round_floor(float(qty), prec["qty_prec"])
+    stop_p = _round_price(float(sl_px), prec["price_prec"])
+    if q < prec["min_qty"]:
+        return {"ok": False, "code": -3, "msg": f"SL qty {q} below min {prec['min_qty']}", "data": None}
+
+    params = {
+        "symbol": symbol,
+        "side": close_side,
+        "positionSide": side_u,
+        "type": "STOP_MARKET",
+        "stopPrice": stop_p,
+        "quantity": q,
+        "workingType": working_type or "CONTRACT_PRICE",
+    }
+    if client_order_id:
+        params["clientOrderID"] = make_client_order_id(client_order_id)
+
+    res = _signed_request(
+        "POST",
+        "/openApi/swap/v2/trade/order",
+        params,
+        exec_cfg,
+        retry_safe=bool(client_order_id),
+    )
+    res["submitted"] = params
+    return res
+
+
+def place_standalone_tp(
+    symbol: str,
+    pos_side: str,
+    qty: float,
+    tp_px: float,
+    maker_tp: bool = True,
+    exec_cfg: dict | None = None,
+    working_type: str = "CONTRACT_PRICE",
+    client_order_id: str | None = None,
+) -> dict:
+    """
+    Places a standalone Hedge Mode TAKE_PROFIT / TAKE_PROFIT_MARKET TP order
+    (no reduceOnly in Hedge Mode; 'price' sent only for limit TAKE_PROFIT).
+    """
+    side_u = pos_side.upper()
+    close_side = "SELL" if side_u == "LONG" else "BUY"
+    prec = get_contract_precision(symbol, exec_cfg)
+    q = _round_floor(float(qty), prec["qty_prec"])
+    tp_p = _round_price(float(tp_px), prec["price_prec"])
+    if q < prec["min_qty"]:
+        return {"ok": False, "code": -3, "msg": f"TP qty {q} below min {prec['min_qty']}", "data": None}
+
+    params = {
+        "symbol": symbol,
+        "side": close_side,
+        "positionSide": side_u,
+        "type": "TAKE_PROFIT" if maker_tp else "TAKE_PROFIT_MARKET",
+        "stopPrice": tp_p,
+        "quantity": q,
+        "workingType": working_type or "CONTRACT_PRICE",
+    }
+    if maker_tp:
+        params["price"] = tp_p
+    if client_order_id:
+        params["clientOrderID"] = make_client_order_id(client_order_id)
+
+    res = _signed_request(
+        "POST",
+        "/openApi/swap/v2/trade/order",
+        params,
+        exec_cfg,
+        retry_safe=bool(client_order_id),
+    )
+    res["submitted"] = params
+    return res
+
+
+def _extract_active_side_positions(pos_res: dict, symbol: str) -> dict[str, dict]:
+    active: dict[str, dict] = {}
+    data = pos_res.get("data")
+    if not isinstance(data, list):
+        return active
+    for p in data:
+        if isinstance(p, dict) and str(p.get("symbol", "")).upper() == symbol.upper():
+            amt = abs(float(p.get("positionAmt") or 0))
+            if amt > 0:
+                active[str(p.get("positionSide", "")).upper()] = p
+    return active
 
 
 def place_bracket_order(
@@ -235,16 +491,20 @@ def place_bracket_order(
     sig: dict,
     config: dict,
     test_only: bool = False,
+    client_order_id: str | None = None,
 ) -> dict:
     """
-    Places a Hedge Mode MARKET entry with attached STOP_MARKET (SL) and TAKE_PROFIT_MARKET (TP).
+    Places a Hedge Mode MARKET entry with atomic inline STOP_MARKET (SL) and
+    TAKE_PROFIT / TAKE_PROFIT_MARKET (TP).
     Uses /order/test when test_only=True to validate payload & signature without executing.
     """
     exec_cfg = config.get("execution", {})
     risk_cfg = config.get("risk", {})
     leverage = int(risk_cfg.get("leverage", 10))
-
     maker_tp = bool(risk_cfg.get("maker_tp", False))
+    sl_working_type = str(exec_cfg.get("sl_working_type", "CONTRACT_PRICE") or "CONTRACT_PRICE")
+    tp_working_type = str(exec_cfg.get("tp_working_type", "CONTRACT_PRICE") or "CONTRACT_PRICE")
+
     pos_side = sig["side"].upper()  # "LONG" or "SHORT"
     order_side = "BUY" if pos_side == "LONG" else "SELL"
 
@@ -253,24 +513,79 @@ def place_bracket_order(
     if qty < prec["min_qty"]:
         return {"ok": False, "code": -3, "msg": f"Qty {qty} below BingX min {prec['min_qty']}", "data": None}
 
-    sl_px = round(float(sig["sl"]), prec["price_prec"])
-    tp_px = round(float(sig["tp2"] if sig.get("exit_mode") == "Fixed R:R" else sig["tp1"]), prec["price_prec"])
+    entry_ref = float(sig.get("entry") or 0.0)
+    min_usdt = float(prec.get("min_usdt", 2.0))
+    if entry_ref > 0 and (qty * entry_ref) < min_usdt:
+        return {"ok": False, "code": -3, "msg": f"Notional ${qty * entry_ref:.2f} below BingX min ${min_usdt:.2f}", "data": None}
+
+    sl_px = _round_price(float(sig["sl"]), prec["price_prec"])
+    tp_raw = float(sig["tp2"] if sig.get("exit_mode", "Fixed R:R") == "Fixed R:R" else sig["tp1"])
+    tp_px = _round_price(tp_raw, prec["price_prec"])
 
     if not test_only:
-        ensure_margin_and_leverage(symbol, leverage, pos_side, exec_cfg)
+        ml_res = ensure_margin_and_leverage(symbol, leverage, pos_side, exec_cfg)
+        if not ml_res.get("ok"):
+            return {
+                "ok": False,
+                "code": -5,
+                "msg": f"Margin/leverage setup failed: margin={ml_res['margin'].get('msg')} lev={ml_res['leverage'].get('msg')}",
+                "data": ml_res,
+            }
 
+        # Pre-flight live position check prevents duplicate same-side Hedge Mode entries
+        pos_res = get_open_positions(symbol, exec_cfg)
+        if not pos_res.get("ok") or not isinstance(pos_res.get("data"), list):
+            return {
+                "ok": False,
+                "code": pos_res.get("code", -6),
+                "msg": f"Pre-flight positions check failed: {pos_res.get('msg')}",
+                "data": pos_res,
+            }
+        active_sides = _extract_active_side_positions(pos_res, symbol)
+        if pos_side in active_sides:
+            return {
+                "ok": False,
+                "code": -10,
+                "msg": f"Same-side {pos_side} position already open on BingX ({active_sides[pos_side].get('positionAmt')})",
+                "data": active_sides[pos_side],
+            }
+
+        # Pre-flight validate SL/TP against live ticker to avoid immediate-trigger rejection
+        tk = bingx_api.fetch_live_ticker(symbol, exec_cfg=exec_cfg)
+        ref_px = float(tk.get("price") or entry_ref or 0.0)
+        if ref_px > 0:
+            if pos_side == "LONG" and not (sl_px < ref_px < tp_px):
+                return {
+                    "ok": False,
+                    "code": -7,
+                    "msg": f"Invalid LONG bracket vs live {ref_px}: SL={sl_px}, TP={tp_px}",
+                    "data": None,
+                }
+            if pos_side == "SHORT" and not (tp_px < ref_px < sl_px):
+                return {
+                    "ok": False,
+                    "code": -7,
+                    "msg": f"Invalid SHORT bracket vs live {ref_px}: SL={sl_px}, TP={tp_px}",
+                    "data": None,
+                }
+
+    # STOP_MARKET must NOT include 'price'; TAKE_PROFIT limit includes 'price' only when maker_tp=True
     sl_obj = {
         "type": "STOP_MARKET",
         "stopPrice": sl_px,
-        "price": sl_px,
-        "workingType": "MARK_PRICE",
+        "workingType": sl_working_type,
     }
     tp_obj = {
         "type": "TAKE_PROFIT" if maker_tp else "TAKE_PROFIT_MARKET",
         "stopPrice": tp_px,
-        "price": tp_px,
-        "workingType": "MARK_PRICE",
+        "workingType": tp_working_type,
     }
+    if maker_tp:
+        tp_obj["price"] = tp_px
+
+    cid = make_client_order_id(client_order_id) if client_order_id else (
+        make_client_order_id(sig["signal_id"]) if sig.get("signal_id") else None
+    )
 
     params = {
         "symbol": symbol,
@@ -281,9 +596,11 @@ def place_bracket_order(
         "stopLoss": json.dumps(sl_obj, separators=(",", ":")),
         "takeProfit": json.dumps(tp_obj, separators=(",", ":")),
     }
+    if cid:
+        params["clientOrderID"] = cid
 
     endpoint = "/openApi/swap/v2/trade/order/test" if test_only else "/openApi/swap/v2/trade/order"
-    res = _signed_request("POST", endpoint, params, exec_cfg)
+    res = _signed_request("POST", endpoint, params, exec_cfg, retry_safe=bool(cid))
     res["submitted"] = {
         "symbol": symbol,
         "side": order_side,
@@ -291,37 +608,58 @@ def place_bracket_order(
         "qty": qty,
         "sl": sl_px,
         "tp": tp_px,
+        "sl_obj": sl_obj,
+        "tp_obj": tp_obj,
+        "sl_working_type": sl_working_type,
+        "tp_working_type": tp_working_type,
+        "maker_tp": maker_tp,
+        "clientOrderID": cid,
     }
     return res
 
 
 def panic_close_all(symbol: str = "SOL-USDT", exec_cfg: dict | None = None) -> dict:
     """Cancels all open orders and market-closes all open positions on symbol."""
-    cancel_res = _signed_request("DELETE", "/openApi/swap/v2/trade/allOpenOrders", {"symbol": symbol}, exec_cfg)
+    cancel_res = _signed_request("DELETE", "/openApi/swap/v2/trade/allOpenOrders", {"symbol": symbol}, exec_cfg, retry_safe=True)
     close_res = _signed_request("POST", "/openApi/swap/v2/trade/closeAllPositions", {"symbol": symbol}, exec_cfg)
     return {"cancel": cancel_res, "close": close_res}
 
 
 if __name__ == "__main__":
-    print("=== BingX VST Execution Self-Test (Hedge Mode) ===")
-    cfg = {"execution": {"mode": "vst"}, "risk": {"leverage": 10}}
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    cfg_path = os.path.join(base_dir, "config.json")
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
 
-    prec = get_contract_precision("SOL-USDT", cfg["execution"])
+    sym = cfg.get("symbols", ["SOL-USDT"])[0]
+    exec_cfg = cfg.get("execution", {})
+    risk_cfg = cfg.get("risk", {})
+    print(f"=== BingX Execution Self-Test (config.json | mode={exec_cfg.get('mode')} | maker_tp={risk_cfg.get('maker_tp')}) ===")
+
+    prec = get_contract_precision(sym, exec_cfg)
     print("1. Contract Precision:", prec)
 
-    bal = get_balance_summary(cfg["execution"])
-    print("2. VST Balance:", bal)
+    bal = get_balance_summary(exec_cfg)
+    print("2. Balance Summary:", bal)
 
-    pos = get_open_positions("SOL-USDT", cfg["execution"])
+    pos = get_open_positions(sym, exec_cfg)
     print("3. Open Positions:", pos)
 
+    tk = bingx_api.fetch_live_ticker(sym, exec_cfg=exec_cfg)
+    ref_px = float(tk.get("price") or 60.0)
     sample_sig = {
+        "signal_id": f"{sym}_{int(time.time() * 1000)}_SELFTEST",
         "side": "LONG",
-        "qty": 1.0,
-        "sl": 50.0,
-        "tp1": 70.0,
-        "tp2": 70.0,
-        "exit_mode": "Fixed R:R",
+        "qty": max(float(prec.get("min_qty", 0.04)), round(10.0 / ref_px, prec.get("qty_prec", 2))),
+        "entry": ref_px,
+        "sl": round(ref_px * 0.95, prec.get("price_prec", 3)),
+        "tp1": round(ref_px * 1.10, prec.get("price_prec", 3)),
+        "tp2": round(ref_px * 1.10, prec.get("price_prec", 3)),
+        "exit_mode": risk_cfg.get("exit_mode", "Fixed R:R"),
     }
-    test_res = place_bracket_order("SOL-USDT", sample_sig, cfg, test_only=True)
-    print("4. Bracket Order Dry-Run (/order/test):", test_res)
+    test_res = place_bracket_order(sym, sample_sig, cfg, test_only=True)
+    print("4. Bracket Order Dry-Run (/order/test) [exact config.json payload]:", test_res)
+    sub = test_res.get("submitted", {})
+    print("   - sl_obj (must omit 'price'):", sub.get("sl_obj"))
+    print("   - tp_obj (maker_tp=" + str(sub.get("maker_tp")) + "):", sub.get("tp_obj"))
+    print("   - clientOrderID:", sub.get("clientOrderID"), f"(len={len(sub.get('clientOrderID') or '')})")

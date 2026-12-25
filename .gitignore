@@ -5,3 +5,4 @@ __pycache__/
 #trades.csv
 bt_cache/
 sweep_results.csv
+.bot.lock

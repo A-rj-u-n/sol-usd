@@ -1,5 +1,7 @@
 {
-  "symbols": ["SOL-USDT"],
+  "symbols": [
+    "SOL-USDT"
+  ],
   "btc_symbol": "BTC-USDT",
   "timeframes": {
     "entry": "15m",
@@ -23,7 +25,7 @@
     "max_open_trades": 2,
     "allow_pyramid": true,
     "pyramid_min_r": 0.8,
-    "allow_opp_rb": true,
+    "allow_opp_rb": false,
     "allow_long": true,
     "allow_short": true,
     "anti_tilt": true,
@@ -51,18 +53,25 @@
     "be_buf": 0.1,
     "trail_mult": 2.0,
     "sizing_mode": "percent",
-    "risk_pct": 5.0,
+    "risk_pct": 3.0,
     "margin_pct": 60.0,
     "maker_tp": true,
     "maker_fee_pct": 0.02,
     "use_live_commission_rate": true
   },
   "strategy": {
-    "enabled_triggers": ["PB", "BO", "ST", "MC", "RB", "SW"],
+    "enabled_triggers": [
+      "PB",
+      "BO",
+      "ST",
+      "MC",
+      "RB",
+      "SW"
+    ],
     "min_score": 6,
     "mtf_mode": "Strict",
     "btc_mode": "Off",
-    "mem_bars": 2,
+    "mem_bars": 0,
     "max_chase_atr": 1.0,
     "htf_fast": 20,
     "htf_slow": 50,
@@ -108,14 +117,16 @@
     "proximity_alert_pct": 0.2,
     "alert_fmt": "Text"
   },
-
   "execution": {
-    "enabled": false,
+    "enabled": true,
     "mode": "vst",
-    "test_only": false
+    "test_only": false,
+    "sl_working_type": "CONTRACT_PRICE",
+    "tp_working_type": "CONTRACT_PRICE",
+    "verify_bracket_retries": 3,
+    "emergency_close_on_unprotected": true
   },
-  
- "regime": {
+  "regime": {
     "chop_mode": "half_size",
     "adx_len": 14,
     "er_len": 12,
@@ -128,10 +139,14 @@
     "chop_overrides": {
       "rr_fixed": 1.25,
       "atr_rank_hi": 75.0,
-      "enabled_triggers": ["PB", "BO", "MC", "SW"]
+      "enabled_triggers": [
+        "PB",
+        "BO",
+        "MC",
+        "SW"
+      ]
     }
-  }, 
-
+  },
   "api": {
     "bingx_base_url": "https://open-api.bingx.com",
     "max_retries": 4,

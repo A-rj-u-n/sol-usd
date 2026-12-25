@@ -9,10 +9,13 @@ import bingx_api
 import execution
 import indicators
 import market_specs
+import state_io
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TRADES_FILE = os.path.join(BASE_DIR, "trades.csv")
 SHADOW_FILE = os.path.join(BASE_DIR, "shadow_signals.csv")
+
+_MISSING_POS_CONFIRM: dict[str, int] = {}
 
 COLUMNS = [
     "signal_id", "timestamp_utc", "symbol", "side", "trigger", "score",
@@ -22,6 +25,8 @@ COLUMNS = [
     "bars_held", "mfe_r", "mae_r", "post_bars_tracked", "post_tp_max_r",
     "wick_out_to_tp", "sl_overshoot_atr", "autopsy_tag", "atr_at_entry",
     "exec_mode", "order_id",
+    # Exchange bracket tracking & exact wall-clock entry timestamp
+    "sl_order_id", "tp_order_id", "entry_wall_ts_ms",
     # Entry market context snapshot
     "entry_adx15", "entry_rsi15", "entry_chop15", "entry_atr_rank", "entry_htf",
     # Post-exit & efficiency telemetry
@@ -34,8 +39,7 @@ COLUMNS = [
 
 def _ensure_file(path: str = TRADES_FILE) -> None:
     if not os.path.exists(path):
-        with open(path, "w", newline="", encoding="utf-8") as f:
-            csv.writer(f).writerow(COLUMNS)
+        state_io.atomic_write_csv(path, COLUMNS, [])
 
 
 def _read_rows(path: str = TRADES_FILE) -> list[dict]:
@@ -53,11 +57,7 @@ def _read_rows(path: str = TRADES_FILE) -> list[dict]:
 
 
 def _write_rows(rows: list[dict], path: str = TRADES_FILE) -> None:
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=COLUMNS, extrasaction="ignore")
-        writer.writeheader()
-        for r in rows:
-            writer.writerow({k: r.get(k, "") for k in COLUMNS})
+    state_io.atomic_write_csv(path, COLUMNS, [{k: r.get(k, "") for k in COLUMNS} for r in rows])
 
 
 def _parse_ts_ms(ts_str: str) -> int:
@@ -90,6 +90,72 @@ def get_open_trade(symbol: str) -> dict | None:
     return opens[-1] if opens else None
 
 
+def can_stack_trade(
+    sig: dict,
+    open_trades: list[dict],
+    live_px: float,
+    risk_cfg: dict,
+    exec_enabled: bool = False,
+    live_positions: list[dict] | None = None,
+) -> tuple[bool, str]:
+    """Shared stacking/Hedge-Mode guard used by main.py (regular + AI auto) and telegram_bot.py (ai_take)."""
+    side_u = str(sig["side"]).upper()
+    max_open = int(risk_cfg.get("max_open_trades", 2))
+
+    # Live exchange position guard blocks duplicate entries even if trades.csv is out of sync
+    if exec_enabled and live_positions:
+        active_ex_sides = {
+            str(p.get("positionSide", "")).upper()
+            for p in live_positions
+            if isinstance(p, dict) and abs(float(p.get("positionAmt") or 0)) > 0
+        }
+        if side_u in active_ex_sides:
+            return False, f"Hedge Mode: {side_u} already open on BingX"
+        if len(active_ex_sides) >= max_open:
+            return False, f"Max open BingX positions ({max_open}) reached"
+        opp_ex = [s for s in active_ex_sides if s != side_u]
+        first_trig_raw = str(sig.get("triggers", "")).split()[0] if sig.get("triggers") else ""
+        first_trig_norm = "SW" if first_trig_raw.startswith("SW_") else first_trig_raw
+        if opp_ex and not (risk_cfg.get("allow_opp_rb", True) and first_trig_norm in ("RB", "SW")):
+            return False, "Opposite trend trade blocked while BingX position open"
+
+    if not open_trades:
+        return True, "OK"
+    if len(open_trades) >= max_open:
+        return False, f"Max open trades ({max_open}) reached"
+
+    first_trig = str(sig.get("triggers", "")).split()[0] if sig.get("triggers") else ""
+    first_trig_norm = "SW" if first_trig.startswith("SW_") else first_trig
+    same_side = [t for t in open_trades if str(t.get("side", "")).upper() == side_u]
+    opp_side = [t for t in open_trades if str(t.get("side", "")).upper() != side_u]
+
+    if same_side:
+        if exec_enabled:
+            return False, f"Hedge Mode: {side_u} already open on BingX"
+        if not risk_cfg.get("allow_pyramid", True):
+            return False, "Same-side pyramiding disabled"
+        t0 = same_side[0]
+        entry0, qty0 = float(t0["entry"]), float(t0["qty"])
+        risk0 = max(float(t0.get("risk_usd") or 1.0), 0.01)
+        sgn = 1 if str(t0["side"]).upper() == "LONG" else -1
+        cur_r = sgn * (live_px - entry0) * qty0 / risk0
+        diff_family = first_trig_norm != (t0.get("trigger") or "").split()[0]
+        if cur_r >= float(risk_cfg.get("pyramid_min_r", 0.8)) or diff_family:
+            return True, "PYRAMID_OK"
+        return False, f"Pyramid blocked (Trade #1 at {cur_r:+.2f}R, same family)"
+
+    if opp_side:
+        if risk_cfg.get("allow_opp_rb", True) and first_trig_norm in ("RB", "SW"):
+            return True, "OPP_REV_OK"
+        return False, "Opposite trend trade blocked while open"
+
+    return True, "OK"
+
+
+def _build_signal_id(symbol: str, bar_ts_ms: int, triggers: str) -> str:
+    return f"{symbol}_{bar_ts_ms}_{str(triggers or 'SIG').replace(' ', '_')}"
+
+
 def _build_signal_row(
     sig: dict,
     symbol: str,
@@ -97,10 +163,13 @@ def _build_signal_row(
     exec_mode: str = "paper",
     order_id: str = "",
     ctx: dict | None = None,
+    sl_order_id: str = "",
+    tp_order_id: str = "",
+    entry_wall_ts_ms: int = 0,
 ) -> dict:
     ctx = ctx or {}
     dt = datetime.fromtimestamp(bar_ts_ms / 1000, tz=timezone.utc)
-    signal_id = f"{symbol}_{bar_ts_ms}_{sig.get('triggers', 'SIG').replace(' ', '_')}"
+    signal_id = sig.get("signal_id") or _build_signal_id(symbol, bar_ts_ms, sig.get("triggers", "SIG"))
     htf_str = f"{ctx.get('trend15', 0)}/{ctx.get('dir1', 0)}/{ctx.get('dir2', 0)}" if ctx else ""
     return {
         "signal_id": signal_id,
@@ -130,6 +199,9 @@ def _build_signal_row(
         "autopsy_tag": "", "atr_at_entry": f"{sig.get('atr', 0.5):.4f}",
         "exec_mode": exec_mode,
         "order_id": str(order_id or ""),
+        "sl_order_id": str(sl_order_id or ""),
+        "tp_order_id": str(tp_order_id or ""),
+        "entry_wall_ts_ms": str(int(entry_wall_ts_ms or 0)) if entry_wall_ts_ms else "",
         "entry_adx15": f"{ctx['adx15']:.1f}" if "adx15" in ctx else "",
         "entry_rsi15": f"{ctx['rsi15']:.1f}" if "rsi15" in ctx else "",
         "entry_chop15": f"{ctx['chop']:.1f}" if "chop" in ctx else "",
@@ -148,9 +220,16 @@ def log_signal(
     exec_mode: str = "paper",
     order_id: str = "",
     ctx: dict | None = None,
+    sl_order_id: str = "",
+    tp_order_id: str = "",
+    entry_wall_ts_ms: int = 0,
 ) -> str:
     _ensure_file(TRADES_FILE)
-    row = _build_signal_row(sig, symbol, bar_ts_ms, exec_mode=exec_mode, order_id=order_id, ctx=ctx)
+    row = _build_signal_row(
+        sig, symbol, bar_ts_ms,
+        exec_mode=exec_mode, order_id=order_id, ctx=ctx,
+        sl_order_id=sl_order_id, tp_order_id=tp_order_id, entry_wall_ts_ms=entry_wall_ts_ms,
+    )
     rows = _read_rows(TRADES_FILE)
     if any(r.get("signal_id") == row["signal_id"] for r in rows):
         return row["signal_id"]
@@ -259,9 +338,15 @@ def _classify_exit_verdict(row: dict) -> str:
     if "TP" in st:
         return "BOT_TP_EARLY" if post_tp_max >= 1.0 else "BOT_TP_CLEAN"
 
+    if "EMERGENCY" in st:
+        return "BOT_EMERGENCY_UNPROTECTED"
+
     if "SL" in st:
+        ov_atr = _f(row.get("sl_overshoot_atr"))
         if wick_tp:
             return "BOT_SL_TIGHT"
+        if actual_r < -1.25 or ov_atr > 0.5:
+            return "BOT_SL_SLIPPAGE"
         if mfe >= 1.2:
             return "BOT_SL_NO_TRAIL"
         return "BOT_SL_GOOD"
@@ -296,6 +381,151 @@ def _apply_verdicts(row: dict, orig_first_hit: str | None = None) -> None:
     row["autopsy_tag"] = sv
 
 
+def _extract_order_id(res: dict | None) -> str:
+    if not isinstance(res, dict):
+        return ""
+    raw = res.get("data") or {}
+    if isinstance(raw, dict):
+        od = raw.get("order", raw)
+        if isinstance(od, dict):
+            return str(od.get("orderId") or od.get("orderID") or "")
+    return ""
+
+
+def _order_covers_qty(order: dict, target_qty: float, min_qty: float) -> bool:
+    if str(order.get("closePosition", "")).lower() == "true":
+        return True
+    orig_q = _f(order.get("origQty") or order.get("quantity"))
+    exec_q = _f(order.get("executedQty"))
+    rem_q = max(0.0, orig_q - exec_q)
+    return rem_q >= max(0.0, target_qty - max(min_qty * 0.5, 1e-6))
+
+
+def _verify_or_repair_bracket(
+    symbol: str,
+    pos_side: str,
+    filled_qty: float,
+    sl_px: float,
+    tp_px: float,
+    signal_id: str,
+    config: dict,
+) -> dict:
+    """
+    Mandatory post-entry openOrders verification.
+    - Never declares SL missing on ok=False openOrders responses.
+    - If ok=True and SL is missing: places standalone Hedge Mode STOP_MARKET fallback,
+      re-verifies via openOrders, and emergency-closes ONLY if both inline SL and fallback fail.
+    """
+    exec_cfg = config.get("execution", {})
+    risk_cfg = config.get("risk", {})
+    retries = max(1, int(exec_cfg.get("verify_bracket_retries", 3)))
+    sl_wt = str(exec_cfg.get("sl_working_type", "CONTRACT_PRICE") or "CONTRACT_PRICE")
+    tp_wt = str(exec_cfg.get("tp_working_type", "CONTRACT_PRICE") or "CONTRACT_PRICE")
+    maker_tp = bool(risk_cfg.get("maker_tp", False))
+    prec = execution.get_contract_precision(symbol, exec_cfg)
+    min_qty = float(prec.get("min_qty", 0.04))
+
+    sl_order_id = ""
+    tp_order_id = ""
+    ever_ok = False
+    for attempt in range(retries):
+        if attempt > 0:
+            time.sleep(0.4 * attempt)
+        open_res = execution.get_open_orders(symbol, exec_cfg)
+        if not open_res.get("ok"):
+            continue
+        ever_ok = True
+        found = execution.find_bracket_orders(execution.extract_orders_list(open_res), pos_side)
+        cov_sl = [o for o in found["sl_orders"] if _order_covers_qty(o, filled_qty, min_qty)]
+        if cov_sl:
+            sl_order_id = str(cov_sl[0].get("orderId") or "")
+        if found["tp_orders"]:
+            tp_order_id = str(found["tp_orders"][0].get("orderId") or "")
+        if sl_order_id and tp_order_id:
+            break
+        if sl_order_id and attempt >= 1:
+            break
+
+    if not ever_ok:
+        return {
+            "sl_verified": False,
+            "sl_order_id": "",
+            "tp_order_id": "",
+            "fallback_used": False,
+            "emergency_needed": False,
+            "warning": "openOrders unreachable after entry; watchdog will re-verify",
+        }
+
+    fallback_used = False
+    warning = ""
+    # Standalone TP fallback (best-effort; never triggers emergency close on its own)
+    if not tp_order_id and tp_px > 0:
+        tp_res = execution.place_standalone_tp(
+            symbol, pos_side, filled_qty, tp_px,
+            maker_tp=maker_tp, exec_cfg=exec_cfg, working_type=tp_wt,
+            client_order_id=execution.make_client_order_id(signal_id, "TP"),
+        )
+        if tp_res.get("ok"):
+            tp_order_id = _extract_order_id(tp_res)
+        else:
+            warning = f"TP missing & fallback failed: {tp_res.get('msg')}"
+
+    if sl_order_id:
+        return {
+            "sl_verified": True,
+            "sl_order_id": sl_order_id,
+            "tp_order_id": tp_order_id,
+            "fallback_used": False,
+            "emergency_needed": False,
+            "warning": warning,
+        }
+
+    # SL confirmed missing (openOrders ok=True) -> standalone SL fallback
+    fallback_used = True
+    sl_res = execution.place_standalone_sl(
+        symbol, pos_side, filled_qty, sl_px,
+        exec_cfg=exec_cfg, working_type=sl_wt,
+        client_order_id=execution.make_client_order_id(signal_id, "SL"),
+    )
+    if sl_res.get("ok"):
+        fb_oid = _extract_order_id(sl_res)
+        # Re-verify via openOrders
+        verify_ok = False
+        for v_att in range(2):
+            if v_att > 0:
+                time.sleep(0.4)
+            v_res = execution.get_open_orders(symbol, exec_cfg)
+            if v_res.get("ok"):
+                found_v = execution.find_bracket_orders(execution.extract_orders_list(v_res), pos_side)
+                cov_v = [o for o in found_v["sl_orders"] if _order_covers_qty(o, filled_qty, min_qty)]
+                if cov_v:
+                    sl_order_id = str(cov_v[0].get("orderId") or fb_oid)
+                    verify_ok = True
+                    break
+            elif fb_oid:
+                sl_order_id = fb_oid
+                verify_ok = True
+                break
+        if verify_ok:
+            return {
+                "sl_verified": True,
+                "sl_order_id": sl_order_id,
+                "tp_order_id": tp_order_id,
+                "fallback_used": True,
+                "emergency_needed": False,
+                "warning": "Inline SL missing; standalone SL fallback succeeded",
+            }
+
+    return {
+        "sl_verified": False,
+        "sl_order_id": "",
+        "tp_order_id": tp_order_id,
+        "fallback_used": fallback_used,
+        "emergency_needed": True,
+        "warning": f"Inline SL missing & standalone SL fallback failed: {sl_res.get('msg')}",
+    }
+
+
 def open_trade_with_execution(
     sig: dict,
     symbol: str,
@@ -305,19 +535,24 @@ def open_trade_with_execution(
 ) -> dict:
     """
     Executes on BingX (VST or Live) when execution.enabled is True, fetches the actual fill,
-    and logs to trades.csv with exec_mode + order_id + entry context.
+    verifies SL/TP orders via openOrders (with standalone SL fallback or emergency close),
+    and logs to trades.csv with exec_mode + order_id + sl_order_id + tp_order_id + entry context.
     """
     exec_cfg = config.get("execution", {})
+    risk_cfg = config.get("risk", {})
+    signal_id = sig.get("signal_id") or _build_signal_id(symbol, bar_ts_ms, sig.get("triggers", "SIG"))
+
     if not exec_cfg.get("enabled", False):
         sig_id = log_signal(sig, symbol, bar_ts_ms, exec_mode="paper", order_id="", ctx=ctx)
         return {"ok": True, "mode": "paper", "order_id": "", "signal_id": sig_id, "sig": sig, "msg": "Paper logged"}
 
     mode = exec_cfg.get("mode", "vst").lower()
     test_only = bool(exec_cfg.get("test_only", False))
+    pos_side = sig["side"].upper()
 
     open_ex = [
         t for t in get_open_trades(symbol)
-        if t.get("exec_mode") in ("vst", "live") and t.get("side", "").upper() == sig["side"].upper()
+        if t.get("exec_mode") in ("vst", "live") and t.get("side", "").upper() == pos_side
     ]
     if open_ex:
         return {
@@ -327,7 +562,10 @@ def open_trade_with_execution(
             "msg": f"Same-side {sig['side']} already open on BingX ({open_ex[0]['signal_id']})",
         }
 
-    res = execution.place_bracket_order(symbol, sig, config, test_only=test_only)
+    req_sig = dict(sig)
+    req_sig["signal_id"] = signal_id
+    cid = execution.make_client_order_id(signal_id)
+    res = execution.place_bracket_order(symbol, req_sig, config, test_only=test_only, client_order_id=cid)
     if not res.get("ok"):
         return {
             "ok": False,
@@ -340,22 +578,27 @@ def open_trade_with_execution(
     order_data = raw_data.get("order", raw_data) if isinstance(raw_data, dict) else {}
     order_id = str(order_data.get("orderId") or order_data.get("orderID") or "")
     sub = res.get("submitted", {})
+    entry_wall_ts_ms = int(time.time() * 1000)
 
     filled_qty = float(sub.get("qty") or sig["qty"])
     fill_px = float(order_data.get("avgPrice") or 0)
 
     if not test_only and order_id and fill_px <= 0:
-        time.sleep(0.4)
-        q_res = execution.get_order(symbol, order_id, exec_cfg)
-        if q_res.get("ok"):
-            q_raw = q_res.get("data") or {}
-            od = q_raw.get("order", q_raw) if isinstance(q_raw, dict) else {}
-            if float(od.get("avgPrice") or 0) > 0:
-                fill_px = float(od["avgPrice"])
-            if float(od.get("executedQty") or 0) > 0:
-                filled_qty = float(od["executedQty"])
+        for att in range(3):
+            time.sleep(0.4 * (att + 1))
+            q_res = execution.get_order(symbol, order_id, exec_cfg)
+            if q_res.get("ok"):
+                q_raw = q_res.get("data") or {}
+                od = q_raw.get("order", q_raw) if isinstance(q_raw, dict) else {}
+                if float(od.get("avgPrice") or 0) > 0:
+                    fill_px = float(od["avgPrice"])
+                if float(od.get("executedQty") or 0) > 0:
+                    filled_qty = float(od["executedQty"])
+                if fill_px > 0 and filled_qty > 0:
+                    break
 
     actual_sig = dict(sig)
+    actual_sig["signal_id"] = signal_id
     actual_sig["qty"] = filled_qty
     if fill_px > 0:
         actual_sig["entry"] = fill_px
@@ -367,12 +610,93 @@ def open_trade_with_execution(
             actual_sig["tp1"] = float(sub["tp"])
     actual_sig["risk_usd"] = round(filled_qty * abs(actual_sig["entry"] - actual_sig["sl"]), 2)
 
+    sl_order_id = ""
+    tp_order_id = ""
+    sl_verified = True
+    warning = ""
+    fallback_used = False
+
+    if not test_only:
+        ver = _verify_or_repair_bracket(
+            symbol=symbol,
+            pos_side=pos_side,
+            filled_qty=filled_qty,
+            sl_px=float(actual_sig["sl"]),
+            tp_px=float(actual_sig["tp2"] if actual_sig.get("exit_mode") == "Fixed R:R" else actual_sig["tp1"]),
+            signal_id=signal_id,
+            config=config,
+        )
+        sl_order_id = ver["sl_order_id"]
+        tp_order_id = ver["tp_order_id"]
+        sl_verified = ver["sl_verified"]
+        warning = ver["warning"]
+        fallback_used = ver["fallback_used"]
+
+        if ver["emergency_needed"] and bool(exec_cfg.get("emergency_close_on_unprotected", True)):
+            em_res = execution.close_position_side(
+                symbol, pos_side, filled_qty, exec_cfg,
+                tracked_order_ids=[tp_order_id] if tp_order_id else None,
+                client_order_id=execution.make_client_order_id(signal_id, "EM"),
+            )
+            em_px = 0.0
+            if em_res.get("ok"):
+                em_raw = em_res.get("data") or {}
+                em_od = em_raw.get("order", em_raw) if isinstance(em_raw, dict) else {}
+                em_px = float(em_od.get("avgPrice") or 0.0)
+            if em_px <= 0:
+                em_px = float(bingx_api.fetch_live_ticker(symbol, exec_cfg=exec_cfg).get("price") or actual_sig["entry"])
+            sgn = 1 if pos_side == "LONG" else -1
+            fee_pct = risk_cfg.get("fee_pct_side", 0.05) / 100.0
+            fee_usd = risk_cfg.get("fee_usd_side", 0.0)
+            gross = sgn * (em_px - actual_sig["entry"]) * filled_qty
+            fees = (filled_qty * actual_sig["entry"] + filled_qty * em_px) * fee_pct + 2 * fee_usd
+            net_pnl = gross - fees
+            risk_u = max(float(actual_sig["risk_usd"]), 0.01)
+
+            _ensure_file(TRADES_FILE)
+            row = _build_signal_row(
+                actual_sig, symbol, bar_ts_ms,
+                exec_mode=mode, order_id=order_id, ctx=ctx,
+                sl_order_id="", tp_order_id=tp_order_id, entry_wall_ts_ms=entry_wall_ts_ms,
+            )
+            row["status"] = "EMERGENCY_UNPROTECTED_CLOSE"
+            row["exit_price"] = f"{em_px:.4f}"
+            row["exit_time_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            row["pnl_usd"] = f"{net_pnl:.2f}"
+            row["r_multiple"] = f"{net_pnl / risk_u:.2f}"
+            _apply_verdicts(row)
+            rows = _read_rows(TRADES_FILE)
+            if not any(r.get("signal_id") == row["signal_id"] for r in rows):
+                rows.append(row)
+                _write_rows(rows, TRADES_FILE)
+
+            return {
+                "ok": False,
+                "emergency_closed": True,
+                "close_ok": bool(em_res.get("ok")),
+                "mode": mode,
+                "order_id": order_id,
+                "signal_id": signal_id,
+                "sig": actual_sig,
+                "closed_row": row,
+                "msg": f"EMERGENCY_UNPROTECTED_CLOSE: {warning} (close_ok={em_res.get('ok')})",
+            }
+
     logged_mode = "paper" if test_only else mode
-    sig_id = log_signal(actual_sig, symbol, bar_ts_ms, exec_mode=logged_mode, order_id=order_id, ctx=ctx)
+    sig_id = log_signal(
+        actual_sig, symbol, bar_ts_ms,
+        exec_mode=logged_mode, order_id=order_id, ctx=ctx,
+        sl_order_id=sl_order_id, tp_order_id=tp_order_id, entry_wall_ts_ms=entry_wall_ts_ms,
+    )
     return {
         "ok": True,
         "mode": f"{mode}_test" if test_only else mode,
         "order_id": order_id,
+        "sl_order_id": sl_order_id,
+        "tp_order_id": tp_order_id,
+        "sl_verified": sl_verified,
+        "fallback_used": fallback_used,
+        "warning": warning,
         "signal_id": sig_id,
         "sig": actual_sig,
         "msg": "Executed",
@@ -383,11 +707,16 @@ def reconcile_exchange_trades(
     symbol: str,
     config: dict,
     status_override: dict[str, str] | None = None,
+    confirm_missing: bool = True,
 ) -> list[dict]:
     """
     Syncs OPEN vst/live rows in trades.csv with BingX positions.
-    When an exchange position closes (SL, TP, TIME_STOP, or manual close), pulls exact fill & PnL
-    from positionHistory / allOrders, cancels leftover orders, and closes the CSV row.
+    Safety invariants:
+    - Never closes or cancels on failed/non-list get_open_positions() responses (e.g., 109500).
+    - Requires 2 consecutive ok=True missing checks OR positionHistory confirmation before closing.
+    - Aborts cleanly if get_position_history() or get_all_orders() fails (never fabricates tp2/sl).
+    - Cancels ONLY tracked order IDs (sl_order_id, tp_order_id).
+    - Never uses one-sided price proximity to overwrite MANUAL_EXCHANGE into SL_HIT/TP_HIT.
     """
     exec_cfg = config.get("execution", {})
     risk_cfg = config.get("risk", {})
@@ -401,41 +730,51 @@ def reconcile_exchange_trades(
         return []
 
     pos_res = execution.get_open_positions(symbol, exec_cfg)
-    if not pos_res.get("ok"):
+    if not pos_res.get("ok") or not isinstance(pos_res.get("data"), list):
         return []
 
     active_sides: dict[str, dict] = {}
-    for p in (pos_res.get("data") or []):
-        if isinstance(p, dict) and p.get("symbol") == symbol:
+    for p in pos_res["data"]:
+        if isinstance(p, dict) and str(p.get("symbol", "")).upper() == symbol.upper():
             amt = abs(float(p.get("positionAmt") or 0))
             if amt > 0:
                 active_sides[str(p.get("positionSide", "")).upper()] = p
+
+    for r in ex_open:
+        if r.get("side", "").upper() in active_sides:
+            _MISSING_POS_CONFIRM.pop(r["signal_id"], None)
 
     need_close = [r for r in ex_open if r.get("side", "").upper() not in active_sides]
     if not need_close:
         return []
 
     hist_res = execution.get_position_history(symbol, limit=15, exec_cfg=exec_cfg)
-    hist_raw = hist_res.get("data") if (hist_res.get("ok") and isinstance(hist_res.get("data"), list)) else []
+    ord_res = execution.get_all_orders(symbol, limit=25, exec_cfg=exec_cfg)
+    # Never fabricate exit prices or close rows on API failures (e.g., 109500 / 109421 / timeout)
+    if not hist_res.get("ok") or not ord_res.get("ok"):
+        return []
+
+    hist_raw = hist_res.get("data") if isinstance(hist_res.get("data"), list) else []
     hist_list = sorted(
         [h for h in hist_raw if isinstance(h, dict)],
         key=lambda x: int(x.get("closeTime") or x.get("updateTime") or 0),
         reverse=True,
     )
+    ord_list = execution.extract_orders_list(ord_res)
 
-    ord_res = execution.get_all_orders(symbol, limit=25, exec_cfg=exec_cfg)
-    ord_raw = ord_res.get("data") if ord_res.get("ok") else {}
-    ord_list = ord_raw.get("orders", []) if isinstance(ord_raw, dict) else (ord_raw if isinstance(ord_raw, list) else [])
-
-    fee_pct = risk_cfg.get("fee_pct_side", 0.05) / 100.0
-    fee_usd = risk_cfg.get("fee_usd_side", 0.0)
+    taker_fee_pct = float(risk_cfg.get("fee_pct_side", 0.05)) / 100.0
+    maker_fee_pct = float(risk_cfg.get("maker_fee_pct", 0.02)) / 100.0
+    maker_tp = bool(risk_cfg.get("maker_tp", False))
+    fee_usd = float(risk_cfg.get("fee_usd_side", 0.0))
     closed_now: list[dict] = []
     modified = False
     now_ms = int(time.time() * 1000)
 
     for row in need_close:
-        entry_ts_ms = _parse_ts_ms(row["timestamp_utc"])
-        if (now_ms - entry_ts_ms) < 5000:
+        sig_id = row["signal_id"]
+        wall_ms = int(row.get("entry_wall_ts_ms") or 0)
+        entry_ts_ms = wall_ms if wall_ms > 0 else _parse_ts_ms(row["timestamp_utc"])
+        if wall_ms > 0 and (now_ms - wall_ms) < 5000:
             continue
 
         side_u = row["side"].upper()
@@ -444,77 +783,90 @@ def reconcile_exchange_trades(
         qty = float(row["qty"])
         risk_usd = _f(row.get("risk_usd"))
         is_long = side_u == "LONG"
+        sl_oid = str(row.get("sl_order_id") or "").strip()
+        tp_oid = str(row.get("tp_order_id") or "").strip()
 
-        execution.cancel_side_orders(symbol, side_u, exec_cfg)
-
-        exit_status = overrides.get(row["signal_id"], "MANUAL_EXCHANGE")
-        order_exit_px = 0.0
-        exit_ts_ms = now_ms
-        for o in sorted(ord_list, key=lambda x: int(x.get("updateTime") or x.get("time") or 0), reverse=True):
-            if not isinstance(o, dict):
-                continue
-            if (
-                str(o.get("positionSide", "")).upper() == side_u
-                and str(o.get("side", "")).upper() == close_order_side
-                and str(o.get("status", "")).upper() == "FILLED"
-                and int(o.get("updateTime") or o.get("time") or 0) >= (entry_ts_ms - 5000)
-            ):
-                if row["signal_id"] not in overrides:
-                    otype = str(o.get("type", "")).upper()
-                    if "STOP" in otype and "TAKE_PROFIT" not in otype:
-                        exit_status = "SL_HIT"
-                    elif "TAKE_PROFIT" in otype:
-                        exit_status = "TP_HIT"
-                order_exit_px = float(o.get("avgPrice") or o.get("price") or 0)
-                exit_ts_ms = int(o.get("updateTime") or o.get("time") or now_ms)
-                break
-
+        # Find matching closed position in positionHistory first
+        hist_match = None
         hist_exit_px = 0.0
         hist_pnl = None
+        hist_close_ms = 0
         for h in hist_list:
             h_close_ms = int(h.get("closeTime") or h.get("updateTime") or 0)
-            if str(h.get("positionSide", "")).upper() == side_u and h_close_ms >= (entry_ts_ms - 5000):
+            if str(h.get("positionSide", "")).upper() == side_u and h_close_ms >= (entry_ts_ms - 2000):
+                hist_match = h
                 hist_exit_px = float(h.get("avgClosePrice") or h.get("closePrice") or 0)
                 raw_pnl = h.get("realisedProfit") if h.get("realisedProfit") is not None else h.get("positionProfit")
                 if raw_pnl is not None:
                     hist_pnl = float(raw_pnl)
-                if h_close_ms > 0:
-                    exit_ts_ms = h_close_ms
+                hist_close_ms = h_close_ms
                 break
+
+        # Require 2 consecutive ok=True missing checks OR confirmed positionHistory entry
+        if confirm_missing and sig_id not in overrides and hist_match is None:
+            cnt = _MISSING_POS_CONFIRM.get(sig_id, 0) + 1
+            _MISSING_POS_CONFIRM[sig_id] = cnt
+            if cnt < 2:
+                continue
+
+        # Match closing order strictly by tracked SL/TP order ID first, then time-filtered filled close
+        exit_status = overrides.get(sig_id, "MANUAL_EXCHANGE")
+        order_exit_px = 0.0
+        exit_ts_ms = hist_close_ms or now_ms
+        matched_order = None
+        for o in ord_list:
+            oid = str(o.get("orderId") or "").strip()
+            if oid and oid in (sl_oid, tp_oid) and str(o.get("status", "")).upper() == "FILLED":
+                matched_order = o
+                if sig_id not in overrides:
+                    exit_status = "SL_HIT" if oid == sl_oid else "TP_HIT"
+                break
+
+        if matched_order is None:
+            for o in sorted(ord_list, key=lambda x: int(x.get("updateTime") or x.get("time") or 0), reverse=True):
+                if (
+                    str(o.get("positionSide", "")).upper() == side_u
+                    and str(o.get("side", "")).upper() == close_order_side
+                    and str(o.get("status", "")).upper() == "FILLED"
+                    and int(o.get("updateTime") or o.get("time") or 0) >= (entry_ts_ms - 2000)
+                ):
+                    matched_order = o
+                    if sig_id not in overrides:
+                        otype = str(o.get("type") or o.get("origType") or "").upper()
+                        if "STOP" in otype and "TAKE_PROFIT" not in otype:
+                            exit_status = "SL_HIT"
+                        elif "TAKE_PROFIT" in otype:
+                            exit_status = "TP_HIT"
+                    break
+
+        if matched_order is not None:
+            order_exit_px = float(matched_order.get("avgPrice") or matched_order.get("price") or 0)
+            ord_ts = int(matched_order.get("updateTime") or matched_order.get("time") or 0)
+            if ord_ts > 0 and hist_close_ms <= 0:
+                exit_ts_ms = ord_ts
 
         exit_price = hist_exit_px or order_exit_px
         if exit_price <= 0:
-            tk_px = bingx_api.fetch_live_ticker(symbol).get("price")
-            exit_price = float(tk_px) if tk_px else (float(row["sl"]) if exit_status == "SL_HIT" else float(row["tp2"]))
+            # Never fabricate tp2/sl as exit_price — keep OPEN and retry next cycle
+            continue
 
-        # Price-proximity fallback if BingX allOrders lagged or returned MARKET/LIMIT
-        if row["signal_id"] not in overrides and exit_status == "MANUAL_EXCHANGE":
-            sl_px = _f(row.get("sl"))
-            tp_px = _f(row.get("tp2") or row.get("tp1"))
-            tol = 0.0025  # 0.25% tolerance for stop slippage / ticker lag
-            if is_long:
-                if tp_px > 0 and exit_price >= tp_px * (1 - tol):
-                    exit_status = "TP_HIT"
-                elif sl_px > 0 and exit_price <= sl_px * (1 + tol):
-                    exit_status = "SL_HIT"
-            else:
-                if tp_px > 0 and exit_price <= tp_px * (1 + tol):
-                    exit_status = "TP_HIT"
-                elif sl_px > 0 and exit_price >= sl_px * (1 - tol):
-                    exit_status = "SL_HIT"
+        # Cancel ONLY this trade's tracked leftover orders (never blind side-wide cancel)
+        tracked_ids = [oid for oid in (sl_oid, tp_oid) if oid]
+        if tracked_ids:
+            execution.cancel_tracked_orders(symbol, tracked_ids, exec_cfg)
+        _MISSING_POS_CONFIRM.pop(sig_id, None)
 
-        # Side-specific PnL (never let symbol-wide /user/income bleed opposite-side Hedge Mode PnL)
+        # Side-specific PnL (exact exit fee leg honors maker_tp when TP_HIT)
         sgn = 1 if is_long else -1
         est_gross = sgn * (exit_price - entry) * qty
-        est_fees = 2 * (qty * entry * fee_pct + fee_usd)
+        ex_fee_pct = maker_fee_pct if (exit_status == "TP_HIT" and maker_tp) else taker_fee_pct
+        est_fees = (qty * entry * taker_fee_pct) + (qty * exit_price * ex_fee_pct) + (2 * fee_usd)
 
         if hist_pnl is not None:
-            # hist_pnl is already filtered by positionSide == side_u
             net_pnl = hist_pnl - est_fees
         else:
             net_pnl = est_gross - est_fees
 
-        # Only use /user/income when no opposite-side trade overlapped and sign agrees with price direction
         inc = market_specs.fetch_trade_realized_fees(
             symbol,
             max(0, exit_ts_ms - 15000),
@@ -540,6 +892,253 @@ def reconcile_exchange_trades(
     if modified:
         _write_rows(rows, TRADES_FILE)
     return closed_now
+
+
+def watchdog_check_exchange_protection(
+    symbol: str,
+    config: dict,
+    confirm_sleep_sec: float = 2.0,
+) -> list[dict]:
+    """
+    Polling watchdog ensuring:
+    1. Every open BingX position has a matching OPEN row in trades.csv (restart recovery / adoption).
+    2. Every open BingX position has an active SL order covering its size.
+    Safety: NEVER repairs or emergency-closes on ok=False API responses; requires 2 ok=True
+    confirmations (~2s apart) before declaring an SL missing.
+    """
+    exec_cfg = config.get("execution", {})
+    risk_cfg = config.get("risk", {})
+    if not exec_cfg.get("enabled", False):
+        return []
+
+    pos_res = execution.get_open_positions(symbol, exec_cfg)
+    ord_res = execution.get_open_orders(symbol, exec_cfg)
+    if not pos_res.get("ok") or not isinstance(pos_res.get("data"), list) or not ord_res.get("ok"):
+        return []
+
+    active_sides: dict[str, dict] = {}
+    for p in pos_res["data"]:
+        if isinstance(p, dict) and str(p.get("symbol", "")).upper() == symbol.upper():
+            amt = abs(float(p.get("positionAmt") or 0))
+            if amt > 0:
+                active_sides[str(p.get("positionSide", "")).upper()] = p
+    if not active_sides:
+        return []
+
+    orders = execution.extract_orders_list(ord_res)
+    rows = _read_rows(TRADES_FILE)
+    ex_open_by_side = {
+        r.get("side", "").upper(): r
+        for r in rows
+        if r.get("symbol") == symbol and r.get("status") == "OPEN" and r.get("exec_mode") in ("vst", "live")
+    }
+    mode = exec_cfg.get("mode", "vst").lower()
+    sl_wt = str(exec_cfg.get("sl_working_type", "CONTRACT_PRICE") or "CONTRACT_PRICE")
+    em_close = bool(exec_cfg.get("emergency_close_on_unprotected", True))
+    prec = execution.get_contract_precision(symbol, exec_cfg)
+    min_qty = float(prec.get("min_qty", 0.04))
+
+    events: list[dict] = []
+    modified = False
+    now_ms = int(time.time() * 1000)
+
+    for side_u, pos in active_sides.items():
+        pos_amt = abs(float(pos.get("positionAmt") or 0))
+        avg_px = float(pos.get("avgPrice") or pos.get("entryPrice") or 0)
+        found = execution.find_bracket_orders(orders, side_u)
+        cov_sl = [o for o in found["sl_orders"] if _order_covers_qty(o, pos_amt, min_qty)]
+        sl_oid = str(cov_sl[0].get("orderId") or "") if cov_sl else ""
+        tp_oid = str(found["tp_orders"][0].get("orderId") or "") if found["tp_orders"] else ""
+        row = ex_open_by_side.get(side_u)
+
+        # 1. Adopt orphaned BingX position (crash recovery / manual open)
+        if row is None:
+            sl_px_est = float(cov_sl[0].get("stopPrice") or 0) if cov_sl else 0.0
+            tp_px_est = float(found["tp_orders"][0].get("stopPrice") or found["tp_orders"][0].get("price") or 0) if found["tp_orders"] else 0.0
+            bar_ts_ms = (now_ms // 900_000) * 900_000
+            adopted_sig = {
+                "signal_id": f"{symbol}_{now_ms}_ADOPT_{side_u}",
+                "side": side_u,
+                "triggers": "ADOPTED",
+                "score": 0,
+                "entry": avg_px,
+                "sl": sl_px_est,
+                "tp1": tp_px_est or avg_px,
+                "tp2": tp_px_est or avg_px,
+                "sl_pct": (abs(avg_px - sl_px_est) / avg_px * 100.0) if (avg_px > 0 and sl_px_est > 0) else 0.0,
+                "tp_pct": (abs(tp_px_est - avg_px) / avg_px * 100.0) if (avg_px > 0 and tp_px_est > 0) else 0.0,
+                "qty": pos_amt,
+                "risk_usd": (pos_amt * abs(avg_px - sl_px_est)) if (avg_px > 0 and sl_px_est > 0) else 0.0,
+                "exit_mode": risk_cfg.get("exit_mode", "Fixed R:R"),
+            }
+            _ensure_file(TRADES_FILE)
+            row = _build_signal_row(
+                adopted_sig, symbol, bar_ts_ms,
+                exec_mode=mode, order_id="", ctx={},
+                sl_order_id=sl_oid, tp_order_id=tp_oid, entry_wall_ts_ms=now_ms,
+            )
+            rows.append(row)
+            ex_open_by_side[side_u] = row
+            modified = True
+            events.append({
+                "type": "ADOPTED_POSITION",
+                "symbol": symbol,
+                "side": side_u,
+                "qty": pos_amt,
+                "entry": avg_px,
+                "sl_order_id": sl_oid,
+                "tp_order_id": tp_oid,
+            })
+
+        # Sync tracked order IDs if present
+        if sl_oid and row.get("sl_order_id") != sl_oid:
+            row["sl_order_id"] = sl_oid
+            modified = True
+        if tp_oid and row.get("tp_order_id") != tp_oid:
+            row["tp_order_id"] = tp_oid
+            modified = True
+        if sl_oid:
+            continue
+
+        # 2. Missing SL detected on check #1 -> confirm on check #2 (~2s later) with ok=True
+        if confirm_sleep_sec > 0:
+            time.sleep(confirm_sleep_sec)
+        pos_res2 = execution.get_open_positions(symbol, exec_cfg)
+        ord_res2 = execution.get_open_orders(symbol, exec_cfg)
+        if not pos_res2.get("ok") or not isinstance(pos_res2.get("data"), list) or not ord_res2.get("ok"):
+            # Never repair or close on a failed confirmation call
+            continue
+        still_active = any(
+            isinstance(p, dict)
+            and str(p.get("symbol", "")).upper() == symbol.upper()
+            and str(p.get("positionSide", "")).upper() == side_u
+            and abs(float(p.get("positionAmt") or 0)) > 0
+            for p in pos_res2["data"]
+        )
+        if not still_active:
+            continue
+        found2 = execution.find_bracket_orders(execution.extract_orders_list(ord_res2), side_u)
+        cov_sl2 = [o for o in found2["sl_orders"] if _order_covers_qty(o, pos_amt, min_qty)]
+        if cov_sl2:
+            row["sl_order_id"] = str(cov_sl2[0].get("orderId") or "")
+            modified = True
+            continue
+
+        # Confirmed missing across 2 ok=True checks
+        tracked_sl = _f(row.get("sl"))
+        if tracked_sl <= 0:
+            events.append({
+                "type": "WATCHDOG_ORPHAN_NO_SL",
+                "symbol": symbol,
+                "side": side_u,
+                "qty": pos_amt,
+                "entry": avg_px,
+            })
+            continue
+
+        live_px = float(bingx_api.fetch_live_ticker(symbol, exec_cfg=exec_cfg).get("price") or 0.0)
+        breached = (side_u == "LONG" and live_px > 0 and live_px <= tracked_sl) or (
+            side_u == "SHORT" and live_px > 0 and live_px >= tracked_sl
+        )
+        if breached and em_close:
+            em_res = execution.close_position_side(
+                symbol, side_u, pos_amt, exec_cfg,
+                tracked_order_ids=[row.get("tp_order_id", "")] if row.get("tp_order_id") else None,
+                client_order_id=execution.make_client_order_id(row["signal_id"], "WEM"),
+            )
+            events.append({
+                "type": "WATCHDOG_EMERGENCY_CLOSE",
+                "symbol": symbol,
+                "side": side_u,
+                "qty": pos_amt,
+                "sl": tracked_sl,
+                "live_px": live_px,
+                "close_ok": bool(em_res.get("ok")),
+                "reason": "SL missing & price breached SL",
+            })
+            if em_res.get("ok"):
+                ex_px = live_px
+                sgn = 1 if side_u == "LONG" else -1
+                fee_pct = float(risk_cfg.get("fee_pct_side", 0.05)) / 100.0
+                fee_usd = float(risk_cfg.get("fee_usd_side", 0.0))
+                entry_p = _f(row.get("entry"), avg_px)
+                gross = sgn * (ex_px - entry_p) * pos_amt
+                fees = (pos_amt * entry_p + pos_amt * ex_px) * fee_pct + 2 * fee_usd
+                net_pnl = gross - fees
+                risk_u = max(_f(row.get("risk_usd")), 0.01)
+                row["status"] = "EMERGENCY_UNPROTECTED_CLOSE"
+                row["exit_price"] = f"{ex_px:.4f}"
+                row["exit_time_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                row["pnl_usd"] = f"{net_pnl:.2f}"
+                row["r_multiple"] = f"{net_pnl / risk_u:.2f}"
+                _apply_verdicts(row)
+                modified = True
+            continue
+
+        # Attempt standalone SL repair
+        rep = execution.place_standalone_sl(
+            symbol, side_u, pos_amt, tracked_sl,
+            exec_cfg=exec_cfg, working_type=sl_wt,
+            client_order_id=execution.make_client_order_id(row["signal_id"], "WRS"),
+        )
+        if rep.get("ok"):
+            rep_oid = _extract_order_id(rep)
+            row["sl_order_id"] = rep_oid
+            modified = True
+            events.append({
+                "type": "WATCHDOG_SL_REPAIRED",
+                "symbol": symbol,
+                "side": side_u,
+                "qty": pos_amt,
+                "sl": tracked_sl,
+                "sl_order_id": rep_oid,
+            })
+        elif em_close:
+            em_res = execution.close_position_side(
+                symbol, side_u, pos_amt, exec_cfg,
+                tracked_order_ids=[row.get("tp_order_id", "")] if row.get("tp_order_id") else None,
+                client_order_id=execution.make_client_order_id(row["signal_id"], "WEM"),
+            )
+            events.append({
+                "type": "WATCHDOG_EMERGENCY_CLOSE",
+                "symbol": symbol,
+                "side": side_u,
+                "qty": pos_amt,
+                "sl": tracked_sl,
+                "live_px": live_px,
+                "close_ok": bool(em_res.get("ok")),
+                "reason": f"SL repair failed: {rep.get('msg')}",
+            })
+            if em_res.get("ok"):
+                ex_px = live_px or avg_px
+                sgn = 1 if side_u == "LONG" else -1
+                fee_pct = float(risk_cfg.get("fee_pct_side", 0.05)) / 100.0
+                fee_usd = float(risk_cfg.get("fee_usd_side", 0.0))
+                entry_p = _f(row.get("entry"), avg_px)
+                gross = sgn * (ex_px - entry_p) * pos_amt
+                fees = (pos_amt * entry_p + pos_amt * ex_px) * fee_pct + 2 * fee_usd
+                net_pnl = gross - fees
+                risk_u = max(_f(row.get("risk_usd")), 0.01)
+                row["status"] = "EMERGENCY_UNPROTECTED_CLOSE"
+                row["exit_price"] = f"{ex_px:.4f}"
+                row["exit_time_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                row["pnl_usd"] = f"{net_pnl:.2f}"
+                row["r_multiple"] = f"{net_pnl / risk_u:.2f}"
+                _apply_verdicts(row)
+                modified = True
+        else:
+            events.append({
+                "type": "WATCHDOG_SL_MISSING_CRITICAL",
+                "symbol": symbol,
+                "side": side_u,
+                "qty": pos_amt,
+                "sl": tracked_sl,
+                "reason": f"SL repair failed: {rep.get('msg')}",
+            })
+
+    if modified:
+        _write_rows(rows, TRADES_FILE)
+    return events
 
 
 def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) -> tuple[list[dict], list[dict]]:
@@ -613,6 +1212,9 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
                             "symbol": symbol,
                             "side": side,
                             "qty": qty,
+                            "tracked_order_ids": [
+                                oid for oid in (row.get("sl_order_id", ""), row.get("tp_order_id", "")) if oid
+                            ],
                         })
                     continue
 
@@ -883,14 +1485,6 @@ def compute_stats(initial_capital: float = 50.0, mode_filter: str | None = None)
         r for r in _read_rows(TRADES_FILE)
         if r.get("status") != "OPEN" and _match_mode(r, mode_filter)
     ]
-    overall = {
-        "n": 0, "wins": 0, "losses": 0, "be": 0, "gw": 0.0, "gl": 0.0,
-        "max_streak": 0, "tp": 0, "sl": 0, "other": 0, "total_r": 0.0, "net": 0.0,
-    }
-    trig_keys = ["PB", "BO", "ST", "MC", "RV", "SQ", "AV", "RB", "SW", "NC_LONG", "NC_SHORT", "SW_LONG", "SW_SHORT"]
-    by_trig = {k: {"n": 0, "wins": 0, "gw": 0.0, "gl": 0.0} for k in trig_keys}
-    cur_streak = 0
-
     overall = {
         "n": 0, "wins": 0, "losses": 0, "be": 0, "gw": 0.0, "gl": 0.0,
         "max_streak": 0, "max_win_streak": 0, "tp": 0, "sl": 0, "other": 0, "total_r": 0.0, "net": 0.0,

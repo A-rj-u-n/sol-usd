@@ -193,6 +193,7 @@ def evaluate_bar(
     strat = config.get("strategy", {})
     risk = config.get("risk", {})
     shock_cfg = config.get("shock_and_ai", {})
+    reg_cfg = config.get("regime", {})
 
     enabled = set(strat.get("enabled_triggers", ["PB", "BO", "ST", "MC", "RB", "SW"]))
     min_score = strat.get("min_score", 6)
@@ -220,6 +221,9 @@ def evaluate_bar(
     fixed_mode = exit_mode == "Fixed R:R"
     rr_fixed = risk.get("rr_fixed", 2.0)
     tp1_r, tp2_r, tp1_pct = risk.get("tp1_r", 1.0), risk.get("tp2_r", 2.5), risk.get("tp1_pct", 60)
+    sizing_mode = risk.get("sizing_mode", "fixed")
+    risk_pct = float(risk.get("risk_pct", 3.0))
+    margin_pct = float(risk.get("margin_pct", 60.0))
     risk_usd_target, margin_usd = risk.get("risk_usd", 3.0), risk.get("margin_usd", 30.0)
     rev_size_mult = risk.get("rev_size_mult", 0.5)
     max_stop_pct, liq_safety = risk.get("max_stop_pct", 2.0), risk.get("liq_safety", 0.5)
@@ -227,6 +231,23 @@ def evaluate_bar(
     fee_pct_side, fee_usd_side = risk.get("fee_pct_side", 0.05), risk.get("fee_usd_side", 0.0)
     slip_ticks, mintick = risk.get("slip_ticks", 3), risk.get("mintick", 0.001)
     use_cost_filter, max_cost_pct = risk.get("use_cost_filter", True), risk.get("max_cost_pct", 40.0)
+
+    # Apply 4h regime multiplier & chop_overrides (parity with backtester.py)
+    chop_mode = reg_cfg.get("chop_mode", "off")
+    cur_regime = (state or {}).get("regime_state", "TREND")
+    is_chop = (chop_mode != "off") and (cur_regime == "CHOP")
+    regime_risk_mult = 1.0
+    if is_chop and chop_mode in ("half_size", "profile"):
+        default_cm = float(reg_cfg.get("chop_risk_mult", 0.75))
+        regime_risk_mult = float((state or {}).get("regime_risk_mult", default_cm))
+    if is_chop and chop_mode == "profile":
+        ov = reg_cfg.get("chop_overrides", {}) or {}
+        if "enabled_triggers" in ov:
+            enabled = set(ov["enabled_triggers"])
+        if "rr_fixed" in ov:
+            rr_fixed = float(ov["rr_fixed"])
+        if "atr_rank_hi" in ov:
+            atr_rank_hi = float(ov["atr_rank_hi"])
 
     tilt_mult = 1.0
     if state is not None and risk.get("anti_tilt", True):
@@ -429,8 +450,14 @@ def evaluate_bar(
     if sl_pct > stop_limit_pct:
         return {"signal": None, "context": context, "reason": f"{side} skipped: SL {sl_pct:.2f}% > max {stop_limit_pct:.2f}%"}
 
-    margin_avail = min(margin_usd, max(equity, 1.0))
-    qty = min(risk_usd_target / dist, margin_avail * leverage / c) * (rev_size_mult if is_rev else 1.0) * tilt_mult
+    if sizing_mode == "percent":
+        eff_risk_usd = max(float(equity), 1.0) * (risk_pct / 100.0)
+        eff_margin_usd = max(float(equity), 1.0) * (margin_pct / 100.0)
+    else:
+        eff_risk_usd = float(risk_usd_target)
+        eff_margin_usd = min(float(margin_usd), max(float(equity), 1.0))
+
+    qty = min(eff_risk_usd / dist, eff_margin_usd * leverage / c) * (rev_size_mult if is_rev else 1.0) * tilt_mult * regime_risk_mult
     cost = 2 * (qty * c * fee_pct_side / 100 + fee_usd_side + slip_ticks * mintick * qty)
     risk_usd = qty * dist
     cost_pct = (cost / risk_usd) * 100 if risk_usd > 0 else 999.0
@@ -446,6 +473,7 @@ def evaluate_bar(
             "sl_pct": sl_pct, "tp_pct": tp_pct, "qty": qty, "risk_usd": risk_usd,
             "reward_usd": risk_usd * reward_mult, "cost_pct": cost_pct,
             "exit_mode": exit_mode, "atr": a, "tilt_mult": tilt_mult,
+            "regime_risk_mult": regime_risk_mult, "sizing_mode": sizing_mode,
         },
         "context": context,
         "reason": "SIGNAL",

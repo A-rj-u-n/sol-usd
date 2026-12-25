@@ -806,34 +806,71 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id, "Execution updated")
             elif data == "exec:confirm_live":
-                ex = config.setdefault("execution", {"enabled": False, "mode": "vst", "test_only": False})
-                ex["mode"] = "live"
-                ex["enabled"] = True
-                config_changed = True
-                txt, mk = _live_control_view(config, "💸 <b>LIVE USDT EXECUTION ENABLED!</b>")
-                edit_telegram(msg_id, txt, mk)
-                answer_callback(cb_id, "LIVE USDT active")
+                open_vst = [t for t in tracker.get_open_trades() if t.get("exec_mode") == "vst"]
+                if open_vst:
+                    ids_txt = ", ".join(html.escape(str(t.get("signal_id", ""))) for t in open_vst[:3])
+                    edit_telegram(
+                        msg_id,
+                        f"🛡️ <b>Cannot switch to LIVE USDT yet!</b>\n"
+                        f"Found <b>{len(open_vst)}</b> open VST trade(s) in <code>trades.csv</code>:\n"
+                        f"<code>{ids_txt}</code>\n"
+                        f"Close/reconcile them on VST first so they don't reconcile against the LIVE endpoint.",
+                        reply_markup={"inline_keyboard": [[{"text": "💼 Balance", "callback_data": "view:balance"}, {"text": "🤖 Status", "callback_data": "view:status"}]]},
+                    )
+                    answer_callback(cb_id, "Close open VST trades first")
+                else:
+                    live_probe = execution.get_balance_summary({"mode": "live"})
+                    if not live_probe.get("ok"):
+                        edit_telegram(
+                            msg_id,
+                            f"⚠️ <b>LIVE USDT Check Failed</b>\n<code>{html.escape(str(live_probe.get('msg')))}</code>\nStaying on current mode.",
+                            reply_markup={"inline_keyboard": [[{"text": "🤖 Status", "callback_data": "view:status"}]]},
+                        )
+                        answer_callback(cb_id, "Live balance check failed")
+                    else:
+                        ex = config.setdefault("execution", {"enabled": False, "mode": "vst", "test_only": False})
+                        ex["mode"] = "live"
+                        ex["enabled"] = True
+                        config_changed = True
+                        txt, mk = _live_control_view(config, "💸 <b>LIVE USDT EXECUTION ENABLED!</b>")
+                        edit_telegram(msg_id, txt, mk)
+                        answer_callback(cb_id, "LIVE USDT active")
             elif data == "act:panic_confirm":
                 sym = config.get("symbols", ["SOL-USDT"])[0]
                 exec_cfg = config.get("execution", {})
                 p_res = execution.panic_close_all(sym, exec_cfg)
-                tk = bingx_api.fetch_live_ticker(sym)
+                tk = bingx_api.fetch_live_ticker(sym, exec_cfg=exec_cfg)
                 px = tk.get("price") or state.get("last_context", {}).get("price", 0.0)
-                n_closed, est_pnl = tracker.mark_exchange_trades_panicked(sym, float(px), config.get("risk", {}))
-                if n_closed:
-                    state["equity"] = round(state.get("equity", 50.0) + est_pnl, 2)
-                    state_changed = True
-                c_ok = p_res.get("cancel", {}).get("ok")
-                x_ok = p_res.get("close", {}).get("ok")
+                c_ok = bool(p_res.get("cancel", {}).get("ok"))
+                x_ok = bool(p_res.get("close", {}).get("ok"))
+                n_closed = 0
+                if x_ok:
+                    n_closed, est_pnl = tracker.mark_exchange_trades_panicked(sym, float(px), config.get("risk", {}))
+                    if n_closed:
+                        state["equity"] = round(state.get("equity", 50.0) + est_pnl, 2)
+                        state["last_exit_ts"] = (int(time.time()) // 900 - 1) * 900_000
+                        state["last_was_loss"] = est_pnl < 0
+                        if est_pnl < 0:
+                            state["losses_today"] = state.get("losses_today", 0) + n_closed
+                            state["consecutive_losses"] = state.get("consecutive_losses", 0) + n_closed
+                        elif est_pnl > 0:
+                            state["consecutive_losses"] = 0
+                        state_changed = True
+                c_lbl = "OK" if c_ok else html.escape(str(p_res.get("cancel", {}).get("msg")))
+                x_lbl = "OK" if x_ok else html.escape(str(p_res.get("close", {}).get("msg")))
+                warn_line = (
+                    "\n⚠️ <b>CSV rows kept OPEN because exchange close failed — check BingX immediately!</b>"
+                    if not x_ok
+                    else f"\n• Synced {n_closed} CSV row(s) @ <code>{float(px):.3f}</code>"
+                )
                 edit_telegram(
                     msg_id,
                     f"🚨 <b>PANIC FLATTEN EXECUTED ({sym})</b>\n"
-                    f"• Cancel All Orders: <b>{'OK' if c_ok else p_res.get('cancel', {}).get('msg')}</b>\n"
-                    f"• Close All Positions: <b>{'OK' if x_ok else p_res.get('close', {}).get('msg')}</b>\n"
-                    f"• Synced {n_closed} CSV row(s) @ <code>{px:.3f}</code>",
+                    f"• Cancel All Orders: <b>{c_lbl}</b>\n"
+                    f"• Close All Positions: <b>{x_lbl}</b>{warn_line}",
                     reply_markup={"inline_keyboard": [[{"text": "💼 Check Balance", "callback_data": "view:balance"}, {"text": "🤖 Status", "callback_data": "view:status"}]]},
                 )
-                answer_callback(cb_id, "Panic flatten sent!")
+                answer_callback(cb_id, "Panic flatten sent!" if x_ok else "Close FAILED — check BingX!")
             elif data.startswith("ai_take:") or data.startswith("ai_skip:"):
                 action, pid = data.split(":", 1)
                 pending = state.setdefault("pending_ai_signals", {})
@@ -847,20 +884,54 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     edit_telegram(msg_id, orig_txt + "\n\n⏱ <b>Expired (>30m) — Shadow Tracked</b>", reply_markup={"inline_keyboard": []})
                     answer_callback(cb_id, "Expired (>30m old)")
                 elif action == "ai_take":
-                    ex_out = tracker.open_trade_with_execution(item["sig"], item["symbol"], item["bar_ts"], config, ctx=item.get("ctx"))
-                    if ex_out.get("ok"):
-                        taken_sig = ex_out["sig"]
-                        state["alerts_today"] = state.get("alerts_today", 0) + 1
-                        tag_lbl = (
-                            f"✅ <b>Executed ({ex_out['mode'].upper()}) — Order {ex_out['order_id']}</b>"
-                            if ex_out["mode"] != "paper"
-                            else "✅ <b>Paper-Trade Taken</b>"
-                        )
-                        edit_telegram(msg_id, orig_txt + f"\n\n{tag_lbl}", reply_markup=signal_keyboard(taken_sig))
-                        answer_callback(cb_id, "Trade logged & submitted!")
+                    exec_cfg = config.get("execution", {})
+                    risk_cfg = config.get("risk", {})
+                    macro = ai_analyst.check_macro_defense(config)
+                    live_px = float(bingx_api.fetch_live_ticker(item["symbol"], exec_cfg=exec_cfg).get("price") or item["sig"]["entry"])
+                    live_pos = None
+                    if exec_cfg.get("enabled", False):
+                        lp_res = execution.get_open_positions(item["symbol"], exec_cfg)
+                        live_pos = lp_res.get("data") if (lp_res.get("ok") and isinstance(lp_res.get("data"), list)) else None
+                    can_open, stack_reason = tracker.can_stack_trade(
+                        item["sig"], tracker.get_open_trades(item["symbol"]), live_px, risk_cfg,
+                        exec_enabled=bool(exec_cfg.get("enabled", False)),
+                        live_positions=live_pos,
+                    )
+                    sl_px = float(item["sig"]["sl"])
+                    tp_px = float(item["sig"].get("tp2") or item["sig"].get("tp1"))
+                    side_u = str(item["sig"]["side"]).upper()
+                    bracket_ok = (sl_px < live_px < tp_px) if side_u == "LONG" else (tp_px < live_px < sl_px)
+                    if state.get("paused", False):
+                        block_msg = "Scanner is paused"
+                    elif macro["active"]:
+                        block_msg = f"Macro Shield active ({macro['event']})"
+                    elif not can_open:
+                        block_msg = stack_reason
+                    elif not bracket_ok:
+                        block_msg = f"Stale bracket vs live {live_px:.3f} (SL {sl_px:.3f} / TP {tp_px:.3f})"
                     else:
-                        edit_telegram(msg_id, orig_txt + f"\n\n⚠️ <b>Rejected:</b> <code>{html.escape(str(ex_out.get('msg')))}</code>", reply_markup={"inline_keyboard": []})
-                        answer_callback(cb_id, "BingX rejected order")
+                        block_msg = ""
+
+                    if block_msg:
+                        tracker.log_shadow_signal(item["sig"], item["symbol"], item["bar_ts"], ctx=item.get("ctx"))
+                        edit_telegram(msg_id, orig_txt + f"\n\n🛡️ <b>Blocked (Shadow):</b> <code>{html.escape(block_msg)}</code>", reply_markup={"inline_keyboard": []})
+                        answer_callback(cb_id, "Blocked by safety guard")
+                    else:
+                        ex_out = tracker.open_trade_with_execution(item["sig"], item["symbol"], item["bar_ts"], config, ctx=item.get("ctx"))
+                        if ex_out.get("ok"):
+                            taken_sig = ex_out["sig"]
+                            state["alerts_today"] = state.get("alerts_today", 0) + 1
+                            warn_s = f"\n⚠️ <code>{html.escape(str(ex_out['warning']))}</code>" if ex_out.get("warning") else ""
+                            tag_lbl = (
+                                f"✅ <b>Executed ({ex_out['mode'].upper()}) — Order {ex_out['order_id']}</b>{warn_s}"
+                                if ex_out["mode"] != "paper"
+                                else "✅ <b>Paper-Trade Taken</b>"
+                            )
+                            edit_telegram(msg_id, orig_txt + f"\n\n{tag_lbl}", reply_markup=signal_keyboard(taken_sig))
+                            answer_callback(cb_id, "Trade logged & submitted!")
+                        else:
+                            edit_telegram(msg_id, orig_txt + f"\n\n⚠️ <b>Rejected:</b> <code>{html.escape(str(ex_out.get('msg')))}</code>", reply_markup={"inline_keyboard": []})
+                            answer_callback(cb_id, "BingX rejected order")
                 else:
                     tracker.log_shadow_signal(item["sig"], item["symbol"], item["bar_ts"], ctx=item.get("ctx"))
                     edit_telegram(msg_id, orig_txt + "\n\n❌ <b>Skipped (Shadow Tracked)</b>", reply_markup={"inline_keyboard": []})
@@ -988,12 +1059,15 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
             send_telegram(_blocked_view(config), state=state)
         elif cmd == "/close_paper":
             sym = config.get("symbols", ["SOL-USDT"])[0]
-            tk = bingx_api.fetch_live_ticker(sym)
+            tk = bingx_api.fetch_live_ticker(sym, exec_cfg=config.get("execution", {}))
             px = tk.get("price") or state.get("last_context", {}).get("price", 0.0)
             n, pnl = tracker.force_close_all_open(sym, float(px), config.get("risk", {}))
             if n:
                 state["equity"] = round(state.get("equity", 50.0) + pnl, 2)
-                state["proximity_alerted"] = []
+                open_ids = {t["signal_id"] for t in tracker.get_open_trades()}
+                state["proximity_alerted"] = [
+                    k for k in state.get("proximity_alerted", []) if k.rsplit(":", 1)[0] in open_ids
+                ]
             send_telegram(f"🧹 Closed <b>{n}</b> open paper trade(s) for {sym} @ <code>{px:.3f}</code> (Net: <b>${pnl:+.2f}</b> | Eq: <b>${state['equity']:.2f}</b>).", state=state)
         elif cmd == "/clear":
             clear_chat_messages(state)

@@ -16,50 +16,46 @@ import execution
 import indicators
 import market_specs
 import regime
+import state_io
 import telegram_bot
 import tracker
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
+LOCK_FILE = os.path.join(BASE_DIR, ".bot.lock")
 
 
 def load_json(path: str, default: dict) -> dict:
-    if os.path.exists(path):
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return dict(default)
+    return state_io.load_json_safe(path, default)
 
 
 def save_json(path: str, data: dict) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    state_io.atomic_write_json(path, data)
 
 
 def load_state(initial_capital: float = 50.0, notify_heartbeat: bool = True) -> dict:
     now = datetime.now(timezone.utc)
     today, week = now.strftime("%Y-%m-%d"), now.strftime("%Y-W%W")
-    st = load_json(
-        STATE_FILE,
-        {
-            "day": today, "week": week, "alerts_today": 0, "losses_today": 0,
-            "consecutive_losses": 0, "equity": initial_capital,
-            "day_start_equity": initial_capital, "week_start_equity": initial_capital,
-            "last_exit_ts": 0, "last_exit_side": None, "last_was_loss": False,
-            "paused": False, "last_update_id": 0, "last_context": {},
-            "trigger_mem": {"LONG": None, "SHORT": None},
-            "shock_pause_until_ts": 0, "shock_allow_sw": False, "last_shock_bar_ts": 0,
-            "macro_warned_event": None, "tracked_msg_ids": [],
-            "pending_ai_signals": {}, "proximity_alerted": [],
-            "regime_state": "TREND", "regime_risk_mult": 1.0,
-        },
-    )
-    for k, dv in [
-        ("consecutive_losses", 0), ("shock_pause_until_ts", 0), ("shock_allow_sw", False),
-        ("last_shock_bar_ts", 0), ("tracked_msg_ids", []), ("pending_ai_signals", {}),
-        ("proximity_alerted", []), ("regime_state", "TREND"), ("regime_risk_mult", 1.0),
-    ]:
-        st.setdefault(k, dv)
+    defaults = {
+        "day": today, "week": week, "alerts_today": 0, "losses_today": 0,
+        "consecutive_losses": 0, "equity": initial_capital,
+        "day_start_equity": initial_capital, "week_start_equity": initial_capital,
+        "last_exit_ts": 0, "last_exit_side": None, "last_was_loss": False,
+        "paused": False, "last_update_id": 0, "last_context": {},
+        "trigger_mem": {"LONG": None, "SHORT": None},
+        "shock_pause_until_ts": 0, "shock_allow_sw": False, "last_shock_bar_ts": 0,
+        "macro_warned_event": None, "tracked_msg_ids": [],
+        "pending_ai_signals": {}, "proximity_alerted": [],
+        "regime_state": "TREND", "regime_risk_mult": 1.0,
+        "last_scanned_bar_ts": {},
+    }
+    st = load_json(STATE_FILE, defaults)
+    for k, dv in defaults.items():
+        if k not in st:
+            st[k] = dict(dv) if isinstance(dv, dict) else (list(dv) if isinstance(dv, list) else dv)
+    if not isinstance(st.get("last_scanned_bar_ts"), dict):
+        st["last_scanned_bar_ts"] = {}
 
     if st.get("day") != today:
         if notify_heartbeat and st.get("day"):
@@ -122,7 +118,8 @@ def _handle_closed_trades(
         print(f"[CLOSED] {tr['signal_id']}{mode_tag}: {tr['status']} (${pnl:.2f} / {tr['r_multiple']}R) [{sv} / {ev}]")
 
         if notif_cfg.get("notify_on_close", True):
-            icon = "✅" if pnl > 0 else ("🛑" if pnl < 0 else "⏱")
+            is_em = "EMERGENCY" in str(tr.get("status", ""))
+            icon = "🚨" if is_em else ("✅" if pnl > 0 else ("🛑" if pnl < 0 else "⏱"))
             trig_esc = html.escape(str(tr["trigger"]))
             telegram_bot.send_telegram(
                 f"{icon} <b>TRADE CLOSED{mode_tag} — {tr['symbol']}</b>\n"
@@ -168,8 +165,9 @@ def check_live_proximity(config: dict, state: dict) -> bool:
     for t in open_trades:
         by_sym.setdefault(t["symbol"], []).append(t)
 
+    exec_cfg = config.get("execution", {})
     for sym, trades in by_sym.items():
-        live_px = bingx_api.fetch_live_ticker(sym).get("price")
+        live_px = bingx_api.fetch_live_ticker(sym, exec_cfg=exec_cfg).get("price")
         if not live_px:
             continue
         for t in trades:
@@ -205,7 +203,15 @@ def check_live_proximity(config: dict, state: dict) -> bool:
     return False
 
 
-def _build_ai_event_signal(symbol: str, trig: str, ctx: dict, risk_cfg: dict, equity: float) -> dict | None:
+def _build_ai_event_signal(
+    symbol: str,
+    trig: str,
+    ctx: dict,
+    risk_cfg: dict,
+    equity: float,
+    state: dict | None = None,
+    config: dict | None = None,
+) -> dict | None:
     c, h, l, a = ctx["price"], ctx["high"], ctx["low"], max(ctx["atr"], 1e-4)
     side = "LONG" if trig.endswith("_LONG") else "SHORT"
     is_fade = trig.startswith("SW_")
@@ -230,14 +236,36 @@ def _build_ai_event_signal(symbol: str, trig: str, ctx: dict, risk_cfg: dict, eq
     if sl_pct > max_sl:
         return None
 
-    margin_avail = min(risk_cfg.get("margin_usd", 30.0), max(equity, 1.0))
-    qty = min(risk_cfg.get("risk_usd", 3.0) / dist, margin_avail * leverage / c) * risk_cfg.get("rev_size_mult", 0.5)
+    sizing_mode = risk_cfg.get("sizing_mode", "fixed")
+    if sizing_mode == "percent":
+        eff_risk_usd = max(float(equity), 1.0) * (float(risk_cfg.get("risk_pct", 3.0)) / 100.0)
+        eff_margin_usd = max(float(equity), 1.0) * (float(risk_cfg.get("margin_pct", 60.0)) / 100.0)
+    else:
+        eff_risk_usd = float(risk_cfg.get("risk_usd", 3.0))
+        eff_margin_usd = min(float(risk_cfg.get("margin_usd", 30.0)), max(float(equity), 1.0))
+
+    tilt_mult = 1.0
+    if state is not None and risk_cfg.get("anti_tilt", True):
+        if state.get("consecutive_losses", 0) >= risk_cfg.get("anti_tilt_losses", 2):
+            tilt_mult = float(risk_cfg.get("anti_tilt_mult", 0.5))
+
+    reg_cfg = (config or {}).get("regime", {})
+    chop_mode = reg_cfg.get("chop_mode", "off")
+    cur_regime = (state or {}).get("regime_state", "TREND")
+    regime_risk_mult = (
+        float((state or {}).get("regime_risk_mult", reg_cfg.get("chop_risk_mult", 0.75)))
+        if (chop_mode in ("half_size", "profile") and cur_regime == "CHOP")
+        else 1.0
+    )
+
+    qty = min(eff_risk_usd / dist, eff_margin_usd * leverage / c) * float(risk_cfg.get("rev_size_mult", 0.5)) * tilt_mult * regime_risk_mult
     risk_usd = qty * dist
     return {
         "side": side, "score": 7, "triggers": trig, "entry": c, "sl": sl, "tp1": tp, "tp2": tp,
         "sl_pct": sl_pct, "tp_pct": abs(tp - c) / c * 100, "qty": qty,
         "risk_usd": risk_usd, "reward_usd": risk_usd * rr,
         "cost_pct": 10.0, "exit_mode": "Fixed R:R", "atr": a,
+        "tilt_mult": tilt_mult, "regime_risk_mult": regime_risk_mult, "sizing_mode": sizing_mode,
     }
 
 
@@ -247,38 +275,49 @@ def _can_stack_trade(
     live_px: float,
     risk_cfg: dict,
     exec_enabled: bool = False,
+    live_positions: list[dict] | None = None,
 ) -> tuple[bool, str]:
-    max_open = int(risk_cfg.get("max_open_trades", 2))
-    if not open_trades:
-        return True, "OK"
-    if len(open_trades) >= max_open:
-        return False, f"Max open trades ({max_open}) reached"
+    return tracker.can_stack_trade(
+        sig, open_trades, live_px, risk_cfg,
+        exec_enabled=exec_enabled, live_positions=live_positions,
+    )
 
-    first_trig = sig["triggers"].split()[0]
-    same_side = [t for t in open_trades if t["side"] == sig["side"]]
-    opp_side = [t for t in open_trades if t["side"] != sig["side"]]
 
-    if same_side:
-        if exec_enabled:
-            return False, f"Hedge Mode: {sig['side']} already open on BingX"
-        if not risk_cfg.get("allow_pyramid", True):
-            return False, "Same-side pyramiding disabled"
-        t0 = same_side[0]
-        entry0, qty0 = float(t0["entry"]), float(t0["qty"])
-        risk0 = max(float(t0.get("risk_usd") or 1.0), 0.01)
-        sgn = 1 if t0["side"] == "LONG" else -1
-        cur_r = sgn * (live_px - entry0) * qty0 / risk0
-        diff_family = first_trig != (t0.get("trigger") or "").split()[0]
-        if cur_r >= float(risk_cfg.get("pyramid_min_r", 0.8)) or diff_family:
-            return True, "PYRAMID_OK"
-        return False, f"Pyramid blocked (Trade #1 at {cur_r:+.2f}R, same family)"
-
-    if opp_side:
-        if risk_cfg.get("allow_opp_rb", True) and first_trig in ("RB", "SW"):
-            return True, "OPP_REV_OK"
-        return False, "Opposite trend trade blocked while open"
-
-    return True, "OK"
+def _handle_watchdog_events(events: list[dict], config: dict, state: dict) -> None:
+    if not events:
+        return
+    for ev in events:
+        etype = ev.get("type", "")
+        sym = ev.get("symbol", "")
+        side = ev.get("side", "")
+        if etype == "ADOPTED_POSITION":
+            telegram_bot.send_telegram(
+                f"🛟 <b>ORPHAN POSITION ADOPTED — {sym}</b>\n"
+                f"Side: <b>{side}</b> Qty: <code>{ev.get('qty')}</code> @ <code>{ev.get('entry')}</code>\n"
+                f"SL ID: <code>{ev.get('sl_order_id') or 'MISSING'}</code> | TP ID: <code>{ev.get('tp_order_id') or 'NONE'}</code>",
+                state=state,
+            )
+        elif etype == "WATCHDOG_SL_REPAIRED":
+            telegram_bot.send_telegram(
+                f"🛠️ <b>WATCHDOG REPAIRED MISSING SL — {sym}</b>\n"
+                f"Side: <b>{side}</b> Qty: <code>{ev.get('qty')}</code> | SL: <code>{ev.get('sl')}</code>\n"
+                f"New SL Order: <code>{ev.get('sl_order_id')}</code>",
+                state=state,
+            )
+        elif etype == "WATCHDOG_EMERGENCY_CLOSE":
+            telegram_bot.send_telegram(
+                f"🚨 <b>WATCHDOG EMERGENCY CLOSE — {sym}</b>\n"
+                f"Side: <b>{side}</b> Qty: <code>{ev.get('qty')}</code> | Close OK: <b>{ev.get('close_ok')}</b>\n"
+                f"Reason: <code>{html.escape(str(ev.get('reason', '')))}</code>",
+                state=state,
+            )
+        elif etype in ("WATCHDOG_SL_MISSING_CRITICAL", "WATCHDOG_ORPHAN_NO_SL"):
+            telegram_bot.send_telegram(
+                f"🚨 <b>UNPROTECTED POSITION — {sym}</b>\n"
+                f"Event: <code>{etype}</code> | Side: <b>{side}</b> Qty: <code>{ev.get('qty')}</code>\n"
+                f"Reason: <code>{html.escape(str(ev.get('reason', 'No tracked SL available')))}</code>",
+                state=state,
+            )
 
 
 def run_once() -> None:
@@ -351,13 +390,23 @@ def run_once() -> None:
         closed, events = tracker.grade_open_trades(symbol, df_15m, risk_cfg)
         for ev in events:
             if ev["type"] == "TIME_STOP_REQ":
-                c_res = execution.close_position_side(ev["symbol"], ev["side"], ev["qty"], exec_cfg)
+                c_res = execution.close_position_side(
+                    ev["symbol"], ev["side"], ev["qty"], exec_cfg,
+                    tracked_order_ids=ev.get("tracked_order_ids") or None,
+                )
                 if c_res.get("ok"):
                     time.sleep(0.5)
                     ts_closed = tracker.reconcile_exchange_trades(
                         ev["symbol"], config, status_override={ev["signal_id"]: "TIME_STOP"}
                     )
                     _handle_closed_trades(ts_closed, config, state, bar_ts, df_15m=df_15m)
+                else:
+                    telegram_bot.send_telegram(
+                        f"⚠️ <b>TIME STOP CLOSE FAILED — {ev['symbol']}</b>\n"
+                        f"Side: <b>{ev['side']}</b> | SL/TP left intact!\n"
+                        f"Reason: <code>{html.escape(str(c_res.get('msg', 'Unknown error')))}</code>",
+                        state=state,
+                    )
             elif notif_cfg.get("notify_on_close", True):
                 if ev["type"] == "TP1":
                     telegram_bot.send_telegram(f"🎯 <b>TP1 HIT — {ev['symbol']}</b>\nMove SL to <code>{ev['sl']:.3f}</code> (breakeven)", state=state)
@@ -399,9 +448,18 @@ def run_once() -> None:
             )
 
         if chop_mode == "pause" and cur_regime == "CHOP":
+            state["trigger_mem"] = {"LONG": None, "SHORT": None}
             print(f"[{now_str}] {symbol} | 4h Regime CHOP pause active (ADX4={cur_adx4:.1f}, ER4={cur_er4:.2f}).")
             save_json(STATE_FILE, state)
             continue
+
+        # Deduplicate repeated scans of the exact same closed bar (e.g., restart or double --once)
+        scanned_map = state.setdefault("last_scanned_bar_ts", {})
+        if scanned_map.get(symbol) == bar_ts:
+            print(f"[{now_str}] {symbol} | Bar {bar_ts} already scanned — skipping duplicate entry check.")
+            continue
+        scanned_map[symbol] = bar_ts
+        save_json(STATE_FILE, state)
 
         res = indicators.evaluate_bar(df_15m, ctx1, ctx2, btc_dir, config, state["equity"], state)
         ctx = res["context"]
@@ -418,7 +476,7 @@ def run_once() -> None:
             pause_bars = int(shock_cfg.get("shock_pause_bars", 2))
             state["shock_pause_until_ts"] = bar_ts + pause_bars * 900_000
 
-            tk = bingx_api.fetch_live_ticker(symbol)
+            tk = bingx_api.fetch_live_ticker(symbol, exec_cfg=exec_cfg)
             ai_res = ai_analyst.analyze_market_with_gemini(symbol, ctx, tk.get("funding_rate"), config, is_shock=True)
             trig = ai_res.get("trigger", "STAND_DOWN")
             state["shock_allow_sw"] = (ai_res.get("classification") == "LIQUIDATION_SWEEP")
@@ -431,23 +489,54 @@ def run_once() -> None:
                 f"🧠 <b>AI Verdict:</b> <code>{ai_res.get('classification')}</code> → <b>{trig}</b> ({ai_res.get('confidence', 0)}%)\n"
                 f"📝 {ai_summary}\n\n<b>Headlines:</b>\n{hl_txt}"
             )
-            ai_sig = _build_ai_event_signal(symbol, trig, ctx, risk_cfg, state["equity"]) if trig in ("NC_LONG", "NC_SHORT", "SW_LONG", "SW_SHORT") else None
+            ai_sig = (
+                _build_ai_event_signal(symbol, trig, ctx, risk_cfg, state["equity"], state=state, config=config)
+                if trig in ("NC_LONG", "NC_SHORT", "SW_LONG", "SW_SHORT")
+                else None
+            )
 
             if ai_sig:
                 ai_fired_bar = True
                 if shock_cfg.get("ai_auto_paper", False):
-                    ex_out = tracker.open_trade_with_execution(ai_sig, symbol, bar_ts, config, ctx=ctx)
-                    if ex_out.get("ok"):
-                        ai_sig = ex_out["sig"]
-                        state["alerts_today"] += 1
-                        ex_note = (
-                            f"\n\n✅ <b>Auto Executed ({ex_out['mode'].upper()})!</b> Order <code>{ex_out['order_id']}</code>"
-                            if ex_out["mode"] != "paper"
-                            else "\n\n✅ <b>Auto Paper-Trade Logged!</b>"
-                        )
-                        telegram_bot.send_telegram(brief + ex_note, reply_markup=telegram_bot.signal_keyboard(ai_sig), state=state)
+                    ai_open_trades = tracker.get_open_trades(symbol)
+                    ai_live_pos = None
+                    if exec_cfg.get("enabled", False):
+                        lp_res = execution.get_open_positions(symbol, exec_cfg)
+                        ai_live_pos = lp_res.get("data") if (lp_res.get("ok") and isinstance(lp_res.get("data"), list)) else None
+                    ai_can_open, ai_stack_reason = _can_stack_trade(
+                        ai_sig, ai_open_trades, ctx["price"], risk_cfg,
+                        exec_enabled=bool(exec_cfg.get("enabled", False)),
+                        live_positions=ai_live_pos,
+                    )
+                    day_pnl_pct_ai = (state["equity"] / max(state.get("day_start_equity", 50.0), 1.0) - 1) * 100
+                    wk_pnl_pct_ai = (state["equity"] / max(state.get("week_start_equity", 50.0), 1.0) - 1) * 100
+                    max_wk_ai = risk_cfg.get("max_weekly_loss_pct", 0.0)
+                    daily_locked_ai = (
+                        state["alerts_today"] >= risk_cfg.get("max_trades_day", 5)
+                        or state["losses_today"] >= risk_cfg.get("max_losses_day", 3)
+                        or day_pnl_pct_ai <= -risk_cfg.get("max_daily_loss_pct", 7.0)
+                        or (max_wk_ai > 0 and wk_pnl_pct_ai <= -max_wk_ai)
+                    )
+                    if macro["active"] or daily_locked_ai or not ai_can_open:
+                        reason_blk = "Macro Shield active" if macro["active"] else ("Daily/weekly lock active" if daily_locked_ai else ai_stack_reason)
+                        tracker.log_shadow_signal(ai_sig, symbol, bar_ts, ctx=ctx)
+                        telegram_bot.send_telegram(brief + f"\n\n🛡️ <b>Auto Entry Blocked (Shadow):</b> <code>{html.escape(str(reason_blk))}</code>", state=state)
                     else:
-                        telegram_bot.send_telegram(brief + f"\n\n⚠️ <b>Execution Rejected:</b> <code>{html.escape(str(ex_out.get('msg')))}</code>", state=state)
+                        ex_out = tracker.open_trade_with_execution(ai_sig, symbol, bar_ts, config, ctx=ctx)
+                        if ex_out.get("ok"):
+                            ai_sig = ex_out["sig"]
+                            state["alerts_today"] += 1
+                            warn_txt = f"\n⚠️ <code>{html.escape(str(ex_out['warning']))}</code>" if ex_out.get("warning") else ""
+                            ex_note = (
+                                f"\n\n✅ <b>Auto Executed ({ex_out['mode'].upper()})!</b> Order <code>{ex_out['order_id']}</code>{warn_txt}"
+                                if ex_out["mode"] != "paper"
+                                else "\n\n✅ <b>Auto Paper-Trade Logged!</b>"
+                            )
+                            telegram_bot.send_telegram(brief + ex_note, reply_markup=telegram_bot.signal_keyboard(ai_sig), state=state)
+                        else:
+                            if ex_out.get("closed_row"):
+                                _handle_closed_trades([ex_out["closed_row"]], config, state, bar_ts, df_15m=df_15m)
+                            telegram_bot.send_telegram(brief + f"\n\n⚠️ <b>Execution Rejected:</b> <code>{html.escape(str(ex_out.get('msg')))}</code>", state=state)
                 else:
                     pid = uuid.uuid4().hex[:6]
                     state.setdefault("pending_ai_signals", {})[pid] = {
@@ -502,8 +591,14 @@ def run_once() -> None:
             continue
 
         open_trades = tracker.get_open_trades(symbol)
+        live_pos = None
+        if exec_cfg.get("enabled", False):
+            lp_res = execution.get_open_positions(symbol, exec_cfg)
+            live_pos = lp_res.get("data") if (lp_res.get("ok") and isinstance(lp_res.get("data"), list)) else None
         can_open, stack_reason = _can_stack_trade(
-            sig, open_trades, ctx["price"], risk_cfg, exec_enabled=bool(exec_cfg.get("enabled", False))
+            sig, open_trades, ctx["price"], risk_cfg,
+            exec_enabled=bool(exec_cfg.get("enabled", False)),
+            live_positions=live_pos,
         )
         if not can_open:
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
@@ -522,6 +617,8 @@ def run_once() -> None:
         # 5. Execute on BingX (if enabled) + log, alert & chart
         ex_out = tracker.open_trade_with_execution(sig, symbol, bar_ts, config, ctx=ctx)
         if not ex_out.get("ok"):
+            if ex_out.get("closed_row"):
+                _handle_closed_trades([ex_out["closed_row"]], config, state, bar_ts, df_15m=df_15m)
             err_txt = html.escape(str(ex_out.get("msg", "Unknown error")))
             print(f"[{now_str}] {symbol} | BingX execution rejected: {err_txt}")
             telegram_bot.send_telegram(
@@ -545,6 +642,10 @@ def run_once() -> None:
         if ex_out["mode"] != "paper":
             badge = "🧪 VST DEMO" if "vst" in ex_out["mode"] else "💸 LIVE USDT"
             msg += f"\n🔗 <b>{badge} Filled</b> • Order <code>{ex_out['order_id']}</code>"
+            if ex_out.get("sl_order_id"):
+                msg += f" | SL <code>{ex_out['sl_order_id']}</code>"
+            if ex_out.get("warning"):
+                msg += f"\n⚠️ <code>{html.escape(str(ex_out['warning']))}</code>"
 
         print(msg)
         telegram_bot.send_telegram(msg, reply_markup=telegram_bot.signal_keyboard(sig), state=state)
@@ -554,39 +655,55 @@ def run_once() -> None:
 
 
 if __name__ == "__main__":
-    if "--once" in sys.argv:
-        run_once()
-    else:
-        print("Started SOL-MTF v5.3 Scanner + Execution...")
-        telegram_bot.register_commands()
-        next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
-        next_prox = time.time() + 30
-        while True:
-            try:
-                config = load_json(CONFIG_FILE, {})
-                state = load_state(
-                    config.get("risk", {}).get("initial_capital", 50.0),
-                    config.get("notifications", {}).get("daily_heartbeat", True),
-                )
-                cfg_changed, state_changed = telegram_bot.process_commands(config, state)
-                if cfg_changed:
-                    save_json(CONFIG_FILE, config)
-                if state_changed:
-                    save_json(STATE_FILE, state)
+    with state_io.ProcessLock(LOCK_FILE) as proc_lock:
+        if not proc_lock.acquired:
+            print("[LOCK] Another sol-usd bot instance is already running (.bot.lock). Exiting cleanly.")
+            sys.exit(0)
 
-                if time.time() >= next_prox:
-                    now_bar_ts = (math.floor(time.time() / 900)) * 900_000
-                    for sym in config.get("symbols", ["SOL-USDT"]):
-                        ex_closed = tracker.reconcile_exchange_trades(sym, config)
-                        _handle_closed_trades(ex_closed, config, state, now_bar_ts)
-
-                    if not state.get("paused", False) and check_live_proximity(config, state):
+        if "--once" in sys.argv:
+            run_once()
+        else:
+            print("Started SOL-MTF v6.0 Scanner + Execution + Watchdog...")
+            telegram_bot.register_commands()
+            next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
+            next_prox = time.time() + 30
+            while True:
+                try:
+                    config = load_json(CONFIG_FILE, {})
+                    state = load_state(
+                        config.get("risk", {}).get("initial_capital", 50.0),
+                        config.get("notifications", {}).get("daily_heartbeat", True),
+                    )
+                    cfg_changed, state_changed = telegram_bot.process_commands(config, state)
+                    if cfg_changed:
+                        save_json(CONFIG_FILE, config)
+                    if state_changed:
                         save_json(STATE_FILE, state)
-                    next_prox = time.time() + 30
 
-                if time.time() >= next_scan:
-                    run_once()
-                    next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
-            except Exception as e:
-                print(f"[ERROR] {e}")
-            time.sleep(3)
+                    if time.time() >= next_prox:
+                        # Use last CLOSED 15m bar open timestamp (consistent with run_once())
+                        closed_bar_ts = (math.floor(time.time() / 900) - 1) * 900_000
+                        exec_cfg = config.get("execution", {})
+                        risk_cfg = config.get("risk", {})
+                        if risk_cfg.get("use_live_commission_rate", True):
+                            live_comm = market_specs.get_live_commission_rates(exec_cfg.get("mode", "live"))
+                            risk_cfg["fee_pct_side"] = float(live_comm["taker_pct"])
+                            risk_cfg["maker_fee_pct"] = float(live_comm["maker_pct"])
+
+                        for sym in config.get("symbols", ["SOL-USDT"]):
+                            ex_closed = tracker.reconcile_exchange_trades(sym, config)
+                            _handle_closed_trades(ex_closed, config, state, closed_bar_ts)
+                            if exec_cfg.get("enabled", False):
+                                wd_events = tracker.watchdog_check_exchange_protection(sym, config)
+                                _handle_watchdog_events(wd_events, config, state)
+
+                        if not state.get("paused", False) and check_live_proximity(config, state):
+                            save_json(STATE_FILE, state)
+                        next_prox = time.time() + 30
+
+                    if time.time() >= next_scan:
+                        run_once()
+                        next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
+                except Exception as e:
+                    print(f"[ERROR] {e}")
+                time.sleep(3)
