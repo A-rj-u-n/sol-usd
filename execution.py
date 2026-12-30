@@ -40,23 +40,23 @@ def _credentials(exec_cfg: dict | None = None) -> tuple[str, str]:
 
 
 def make_client_order_id(signal_id: str, suffix: str = "") -> str:
-    """Builds a deterministic BingX clientOrderID: strictly [A-Za-z0-9_], max 32 chars."""
+    """Builds a deterministic lowercased BingX clientOrderID: strictly [a-z0-9_], max 32 chars."""
     raw = f"{signal_id}_{suffix}" if suffix else str(signal_id)
-    cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", raw).strip("_")
+    cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", raw).strip("_").lower()
     if not cleaned:
-        cleaned = "ORD"
+        cleaned = "ord"
     if len(cleaned) <= 32:
         return cleaned
-    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8].lower()
     if suffix:
-        suf_c = re.sub(r"[^A-Za-z0-9_]+", "", suffix)[:4]
+        suf_c = re.sub(r"[^A-Za-z0-9_]+", "", suffix)[:4].lower()
         head_len = 32 - 1 - len(digest) - (len(suf_c) + 1 if suf_c else 0)
         head = cleaned[: max(1, head_len)].rstrip("_")
         cid = f"{head}_{digest}_{suf_c}" if suf_c else f"{head}_{digest}"
     else:
         head = cleaned[: 32 - 1 - len(digest)].rstrip("_")
         cid = f"{head}_{digest}"
-    return cid[:32]
+    return cid[:32].lower()
 
 
 def _signed_request(
@@ -536,6 +536,7 @@ def place_bracket_order(
     entry_mode = str(sig.get("entry_mode", "taker") or "taker").lower()
     is_limit_entry = entry_mode == "maker_retest" and float(sig.get("limit_px") or sig.get("entry") or 0.0) > 0.0
     limit_px = _round_price(float(sig.get("limit_px") or entry_ref), prec["price_prec"]) if is_limit_entry else 0.0
+    limit_tif = str(sig.get("limit_tif") or exec_cfg.get("limit_tif") or "PostOnly").strip() or "PostOnly"
 
     sl_px = _round_price(float(sig["sl"]), prec["price_prec"])
     tp_raw = float(sig["tp2"] if sig.get("exit_mode", "Fixed R:R") == "Fixed R:R" else sig["tp1"])
@@ -618,12 +619,31 @@ def place_bracket_order(
     }
     if is_limit_entry:
         params["price"] = limit_px
-        params["timeInForce"] = "GTC"
+        params["timeInForce"] = limit_tif
     if cid:
         params["clientOrderID"] = cid
 
     endpoint = "/openApi/swap/v2/trade/order/test" if test_only else "/openApi/swap/v2/trade/order"
     res = _signed_request("POST", endpoint, params, exec_cfg, retry_safe=bool(cid))
+
+    # Detect immediate PostOnly rejection/cancellation when price already crossed limit_px
+    postonly_rejected = False
+    if is_limit_entry and limit_tif.lower().replace("-", "") == "postonly" and not test_only:
+        msg_low = str(res.get("msg") or "").lower()
+        raw_d = res.get("data") or {}
+        ord_d = raw_d.get("order", raw_d) if isinstance(raw_d, dict) else {}
+        ord_st = str(ord_d.get("status") or "").upper() if isinstance(ord_d, dict) else ""
+        ord_eq = float(ord_d.get("executedQty") or 0.0) if isinstance(ord_d, dict) else 0.0
+        reject_tokens = ("postonly", "post only", "post-only", "immediately match", "would cross", "maker")
+        if (not res.get("ok") and any(tok in msg_low for tok in reject_tokens)) or (
+            res.get("ok") and ord_st in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED") and ord_eq <= 0.0
+        ):
+            postonly_rejected = True
+            res["ok"] = False
+            if not res.get("msg"):
+                res["msg"] = f"PostOnly order {ord_st or 'rejected'} (price crossed limit {limit_px})"
+    res["postonly_rejected"] = postonly_rejected
+
     submitted = {
         "symbol": symbol,
         "side": order_side,
@@ -641,6 +661,7 @@ def place_bracket_order(
     if is_limit_entry:
         submitted["entry_mode"] = "maker_retest"
         submitted["limit_px"] = limit_px
+        submitted["limit_tif"] = limit_tif
     res["submitted"] = submitted
     return res
 
@@ -685,8 +706,34 @@ if __name__ == "__main__":
         "exit_mode": risk_cfg.get("exit_mode", "Fixed R:R"),
     }
     test_res = place_bracket_order(sym, sample_sig, cfg, test_only=True)
-    print("4. Bracket Order Dry-Run (/order/test) [exact config.json payload]:", test_res)
+    print(f"4a. {sym} MARKET Bracket Dry-Run (/order/test):", test_res)
     sub = test_res.get("submitted", {})
     print("   - sl_obj (must omit 'price'):", sub.get("sl_obj"))
     print("   - tp_obj (maker_tp=" + str(sub.get("maker_tp")) + "):", sub.get("tp_obj"))
     print("   - clientOrderID:", sub.get("clientOrderID"), f"(len={len(sub.get('clientOrderID') or '')})")
+
+    # 4b. HYPE-USDT LIMIT PostOnly + inline STOP_MARKET / TAKE_PROFIT /order/test
+    hype_sym = "HYPE-USDT"
+    hype_prec = get_contract_precision(hype_sym, exec_cfg)
+    hype_tk = bingx_api.fetch_live_ticker(hype_sym, exec_cfg=exec_cfg)
+    hype_ref = float(hype_tk.get("price") or 25.0)
+    hype_lim = _round_price(hype_ref * 0.99, hype_prec.get("price_prec", 3))
+    hype_sig = {
+        "signal_id": f"{hype_sym}_{int(time.time() * 1000)}_SELFTEST_PO",
+        "side": "LONG",
+        "qty": max(float(hype_prec.get("min_qty", 0.1)), round(10.0 / hype_lim, hype_prec.get("qty_prec", 2))),
+        "entry": hype_lim,
+        "limit_px": hype_lim,
+        "entry_mode": "maker_retest",
+        "limit_tif": "PostOnly",
+        "sl": round(hype_lim * 0.98, hype_prec.get("price_prec", 3)),
+        "tp1": round(hype_lim * 1.032, hype_prec.get("price_prec", 3)),
+        "tp2": round(hype_lim * 1.032, hype_prec.get("price_prec", 3)),
+        "exit_mode": "Fixed R:R",
+    }
+    hype_res = place_bracket_order(hype_sym, hype_sig, cfg, test_only=True)
+    print(f"4b. {hype_sym} LIMIT PostOnly Bracket Dry-Run (/order/test):", hype_res)
+    hsub = hype_res.get("submitted", {})
+    print("   - limit_px / limit_tif:", hsub.get("limit_px"), hsub.get("limit_tif"))
+    print("   - sl_obj / tp_obj:", hsub.get("sl_obj"), hsub.get("tp_obj"))
+    print("   - clientOrderID:", hsub.get("clientOrderID"), f"(len={len(hsub.get('clientOrderID') or '')})")

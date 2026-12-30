@@ -439,10 +439,18 @@ def log_signal(
     return row["signal_id"]
 
 
-def log_shadow_signal(sig: dict, symbol: str, bar_ts_ms: int, ctx: dict | None = None) -> str:
+def log_shadow_signal(
+    sig: dict,
+    symbol: str,
+    bar_ts_ms: int,
+    ctx: dict | None = None,
+    status_override: str = "",
+) -> str:
     _ensure_file(SHADOW_FILE)
     row = _build_signal_row(sig, symbol, bar_ts_ms, exec_mode="shadow", order_id="", ctx=ctx)
-    if str(sig.get("entry_mode", "")).lower() == "maker_retest":
+    if status_override:
+        row["status"] = status_override
+    elif str(sig.get("entry_mode", "")).lower() == "maker_retest":
         row["status"] = "PENDING_LIMIT"
     rows = _read_rows(SHADOW_FILE)
     if any(r.get("signal_id") == row["signal_id"] for r in rows):
@@ -793,6 +801,15 @@ def open_trade_with_execution(
     cid = execution.make_client_order_id(signal_id)
     res = execution.place_bracket_order(symbol, req_sig, config, test_only=test_only, client_order_id=cid)
     if not res.get("ok"):
+        if res.get("postonly_rejected"):
+            log_shadow_signal(req_sig, symbol, bar_ts_ms, ctx=ctx, status_override="POSTONLY_REJECTED")
+            return {
+                "ok": False,
+                "postonly_rejected": True,
+                "mode": mode,
+                "code": res.get("code"),
+                "msg": res.get("msg", "PostOnly rejected (price crossed limit)"),
+            }
         return {
             "ok": False,
             "mode": mode,
@@ -1157,15 +1174,23 @@ def reconcile_exchange_trades(
         hist_match = None
         hist_exit_px = 0.0
         hist_pnl = None
+        hist_pnl_is_net = False
         hist_close_ms = 0
         for h in hist_list:
             h_close_ms = int(h.get("closeTime") or h.get("updateTime") or 0)
             if str(h.get("positionSide", "")).upper() == side_u and h_close_ms >= (entry_ts_ms - 2000):
                 hist_match = h
                 hist_exit_px = float(h.get("avgClosePrice") or h.get("closePrice") or 0)
-                raw_pnl = h.get("realisedProfit") if h.get("realisedProfit") is not None else h.get("positionProfit")
-                if raw_pnl is not None:
-                    hist_pnl = float(raw_pnl)
+                # Priority: netProfit (already after-fee) -> realizedProfit (US) -> realisedProfit (legacy) -> positionProfit
+                if h.get("netProfit") is not None:
+                    hist_pnl = float(h["netProfit"])
+                    hist_pnl_is_net = True
+                elif h.get("realizedProfit") is not None:
+                    hist_pnl = float(h["realizedProfit"])
+                elif h.get("realisedProfit") is not None:
+                    hist_pnl = float(h["realisedProfit"])
+                elif h.get("positionProfit") is not None:
+                    hist_pnl = float(h["positionProfit"])
                 hist_close_ms = h_close_ms
                 break
 
@@ -1231,7 +1256,7 @@ def reconcile_exchange_trades(
         est_fees = (qty * entry * en_fee_pct) + (qty * exit_price * ex_fee_pct) + (2 * fee_usd)
 
         if hist_pnl is not None:
-            net_pnl = hist_pnl - est_fees
+            net_pnl = hist_pnl if hist_pnl_is_net else (hist_pnl - est_fees)
         else:
             net_pnl = est_gross - est_fees
 
@@ -2097,6 +2122,84 @@ def _strategy_autopsy_report(closed: list[dict], strat_key: str, mode_lbl: str =
     return "\n".join(lines)
 
 
+def get_ai_governor_readiness(
+    min_shadow_trades: int = 30,
+    initial_capital: float = 50.0,
+    closed_rows: list[dict] | None = None,
+) -> dict:
+    """Computes Raw vs AI-Governed simulated scorecard & readiness gate for live veto mode."""
+    if closed_rows is None:
+        closed_rows = [
+            r for r in _read_rows(TRADES_FILE)
+            if r.get("status") not in ("OPEN", "PENDING_LIMIT", "TTL_EXPIRED", "POSTONLY_REJECTED")
+            and r.get("exit_time_utc", "") != ""
+        ]
+    gov_rows = [r for r in closed_rows if r.get("ai_mult", "") != ""]
+    if not gov_rows:
+        return {
+            "n": 0, "sim_n": 0, "vetoed_n": 0, "half_n": 0,
+            "raw_pf": 0.0, "ai_pf": 0.0, "raw_net": 0.0, "ai_net": 0.0,
+            "raw_dd": 0.0, "ai_dd": 0.0, "ready": False,
+            "badge": f"SHADOW COLLECTING (0/{min_shadow_trades})",
+        }
+
+    raw_gw = raw_gl = sim_gw = sim_gl = 0.0
+    raw_eq = raw_peak = float(initial_capital)
+    sim_eq = sim_peak = float(initial_capital)
+    raw_dd = sim_dd = 0.0
+    sim_n = vetoed_n = half_n = 0
+    for r in gov_rows:
+        pnl = _f(r.get("pnl_usd"))
+        mult = _f(r.get("ai_mult"), 1.0)
+        if pnl > 0:
+            raw_gw += pnl
+        elif pnl < 0:
+            raw_gl += -pnl
+        raw_eq += pnl
+        raw_peak = max(raw_peak, raw_eq)
+        raw_dd = max(raw_dd, (raw_peak - raw_eq) / max(raw_peak, 1.0) * 100.0)
+
+        if mult <= 0.0:
+            vetoed_n += 1
+            continue
+        if mult < 1.0:
+            half_n += 1
+        sim_n += 1
+        spnl = pnl * mult
+        if spnl > 0:
+            sim_gw += spnl
+        elif spnl < 0:
+            sim_gl += -spnl
+        sim_eq += spnl
+        sim_peak = max(sim_peak, sim_eq)
+        sim_dd = max(sim_dd, (sim_peak - sim_eq) / max(sim_peak, 1.0) * 100.0)
+
+    raw_pf = raw_gw / raw_gl if raw_gl > 0 else (99.0 if raw_gw > 0 else 0.0)
+    ai_pf = sim_gw / sim_gl if sim_gl > 0 else (99.0 if sim_gw > 0 else 0.0)
+    ready = len(gov_rows) >= min_shadow_trades and ai_pf > raw_pf
+    if ready:
+        badge = "READY FOR LIVE VETO"
+    elif len(gov_rows) < min_shadow_trades:
+        badge = f"SHADOW COLLECTING ({len(gov_rows)}/{min_shadow_trades})"
+    else:
+        badge = "HOLD SHADOW (AI PF <= Raw PF)"
+
+    return {
+        "n": len(gov_rows),
+        "sim_n": sim_n,
+        "vetoed_n": vetoed_n,
+        "half_n": half_n,
+        "raw_pf": raw_pf,
+        "ai_pf": ai_pf,
+        "raw_net": raw_gw - raw_gl,
+        "ai_net": sim_gw - sim_gl,
+        "raw_dd": raw_dd,
+        "ai_dd": sim_dd,
+        "ready": ready,
+        "badge": badge,
+    }
+
+
 def compute_autopsy_report(
     scope: str | None = None,
     mode_filter: str | None = None,
@@ -2254,57 +2357,20 @@ def compute_autopsy_report(
             lines.append("• No 1b/3b adverse-selection rows yet")
 
         # 8. AI Risk Governor Shadow Scorecard
-        gov_rows = [r for r in closed if r.get("ai_mult", "") != ""]
+        gov = get_ai_governor_readiness(
+            min_shadow_trades=min_shadow_trades,
+            initial_capital=initial_capital,
+            closed_rows=closed,
+        )
         lines.append("\n<b>8. AI Risk Governor Shadow Scorecard:</b>")
-        if gov_rows:
-            raw_gw = raw_gl = sim_gw = sim_gl = 0.0
-            raw_eq = raw_peak = float(initial_capital)
-            sim_eq = sim_peak = float(initial_capital)
-            raw_dd = sim_dd = 0.0
-            sim_n = vetoed_n = half_n = 0
-            for r in gov_rows:
-                pnl = _f(r.get("pnl_usd"))
-                mult = _f(r.get("ai_mult"), 1.0)
-                if pnl > 0:
-                    raw_gw += pnl
-                elif pnl < 0:
-                    raw_gl += -pnl
-                raw_eq += pnl
-                raw_peak = max(raw_peak, raw_eq)
-                raw_dd = max(raw_dd, (raw_peak - raw_eq) / max(raw_peak, 1.0) * 100.0)
-
-                if mult <= 0.0:
-                    vetoed_n += 1
-                    continue
-                if mult < 1.0:
-                    half_n += 1
-                sim_n += 1
-                spnl = pnl * mult
-                if spnl > 0:
-                    sim_gw += spnl
-                elif spnl < 0:
-                    sim_gl += -spnl
-                sim_eq += spnl
-                sim_peak = max(sim_peak, sim_eq)
-                sim_dd = max(sim_dd, (sim_peak - sim_eq) / max(sim_peak, 1.0) * 100.0)
-
-            raw_pf = raw_gw / raw_gl if raw_gl > 0 else (99.0 if raw_gw > 0 else 0.0)
-            sim_pf = sim_gw / sim_gl if sim_gl > 0 else (99.0 if sim_gw > 0 else 0.0)
-            raw_net = raw_gw - raw_gl
-            sim_net = sim_gw - sim_gl
-            if len(gov_rows) >= min_shadow_trades and sim_pf > raw_pf:
-                badge = "READY FOR LIVE VETO"
-            elif len(gov_rows) < min_shadow_trades:
-                badge = f"SHADOW COLLECTING ({len(gov_rows)}/{min_shadow_trades})"
-            else:
-                badge = "HOLD SHADOW (AI PF <= Raw PF)"
+        if gov["n"] > 0:
             lines.append(
-                f"• Raw ({len(gov_rows)}): PF <b>{raw_pf:.2f}</b> | Net <b>${raw_net:+.2f}</b> | DD <b>{raw_dd:.1f}%</b>\n"
-                f"• AI-Gov ({sim_n}, {vetoed_n} veto / {half_n} half): PF <b>{sim_pf:.2f}</b> | Net <b>${sim_net:+.2f}</b> | DD <b>{sim_dd:.1f}%</b>\n"
-                f"• Readiness: <code>{badge}</code>"
+                f"• Raw ({gov['n']}): PF <b>{gov['raw_pf']:.2f}</b> | Net <b>${gov['raw_net']:+.2f}</b> | DD <b>{gov['raw_dd']:.1f}%</b>\n"
+                f"• AI-Gov ({gov['sim_n']}, {gov['vetoed_n']} veto / {gov['half_n']} half): PF <b>{gov['ai_pf']:.2f}</b> | Net <b>${gov['ai_net']:+.2f}</b> | DD <b>{gov['ai_dd']:.1f}%</b>\n"
+                f"• Readiness: <code>{gov['badge']}</code>"
             )
         else:
-            lines.append(f"• Readiness: <code>SHADOW COLLECTING (0/{min_shadow_trades})</code>")
+            lines.append(f"• Readiness: <code>{gov['badge']}</code>")
 
         lines.append("<i>Filter: /autopsy vst | /autopsy manual | /autopsy PB | /autopsy vst RB</i>")
 

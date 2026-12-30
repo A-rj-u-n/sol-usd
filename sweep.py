@@ -742,9 +742,202 @@ def run_ablation(
     return summary_rows
 
 
+def run_screen_ifvg(
+    base_cfg: dict,
+    symbols: list[str],
+    days: int = 180,
+    wf_windows: int = 5,
+    wf_ratio: float = 3.0,
+    wf_type: str = "rolling",
+    out_path: str = "",
+    refresh: bool = False,
+) -> list[dict]:
+    """
+    Runs a strict-fill (0.05% queue penetration, same-bar TP disallowed) 5-window
+    rolling walk-forward screen of early_ifvg across multiple symbols and evaluates
+    each through all 5 mechanical gates in pair_radar.check_promotion_gates.
+    """
+    import pair_radar
+
+    clean_syms: list[str] = []
+    for raw in symbols:
+        s = str(raw or "").upper().strip()
+        if s and s not in clean_syms:
+            clean_syms.append(s)
+
+    print(
+        f"\n=== STRICT-FILL EARLY_IFVG SCREENER ({len(clean_syms)} pairs | {days}d | "
+        f"{wf_windows}w {wf_type} | pen=0.05% | rr=1.6 | ttl=2 | tstop=6 | fee<=0.10R) ==="
+    )
+
+    comm = market_specs.get_live_commission_rates(base_cfg.get("execution", {}).get("mode", "live"), refresh=refresh)
+    results: list[dict] = []
+    for idx, sym in enumerate(clean_syms, 1):
+        cfg = copy.deepcopy(base_cfg)
+        cfg["symbols"] = [sym]
+        cfg.setdefault("risk", {})["sizing_mode"] = "percent"
+        cfg["risk"]["risk_pct"] = 3.0
+        cfg["risk"]["maker_tp"] = True
+        cfg["risk"]["max_open_trades"] = 1
+        cfg["risk"]["fee_pct_side"] = float(comm["taker_pct"])
+        cfg["risk"]["maker_fee_pct"] = float(comm["maker_pct"])
+        cfg.setdefault("strategy", {})["name"] = "early_ifvg"
+        cfg["strategy"]["btc_mode"] = "Off"
+        cfg["early_catcher"] = {
+            "strategy": "early_ifvg",
+            "entry_mode": "maker_retest",
+            "retest_ttl_bars": 2,
+            "time_stop_bars": 6,
+            "rr_fixed": 1.6,
+            "max_fee_to_r_pct": 0.10,
+            "maker_fill_penetration_pct": 0.05,
+            "speed_filter_on": False,
+            "rs_btc_mode": "off",
+            "regime_filter": "all",
+        }
+        try:
+            spec = market_specs.get_contract_spec(sym, refresh=refresh)
+            cfg["risk"]["mintick"] = float(spec["mintick"])
+            cfg["risk"]["min_qty"] = float(spec["min_qty"])
+            full_data = load_dataset(cfg, days=days, need_btc=False, refresh=refresh)
+            df15, df1h, df4h, _ = full_data
+            eff_days = max(1, int(round(len(df15) / 96.0)))
+            if len(df15) < (WARMUP_BARS + 250):
+                raise ValueError(f"Insufficient history ({len(df15)} bars ~{eff_days}d)")
+
+            windows = _build_wf_windows(df15, df1h, df4h, None, n_windows=wf_windows, is_oos_ratio=wf_ratio, wf_type=wf_type)
+            tot_n = tot_sig = tot_fill = prof_w = 0
+            tot_gw = tot_gl = tot_net = tot_fees = 0.0
+            tot_r_sum = tot_adv1 = tot_adv3 = 0.0
+            worst_eq_dd = 0.0
+            min_win_pf = 99.0
+            for win in windows:
+                oos_d = win["oos"][0]
+                r_oos = backtester.run_backtest(oos_d[0], oos_d[1], oos_d[2], cfg, None)
+                on = int(r_oos.get("n", 0))
+                tot_n += on
+                tot_sig += int(r_oos.get("signals_total", on))
+                tot_fill += int(r_oos.get("signals_filled", on))
+                gw, gl = _extract_gross(r_oos)
+                tot_gw += gw
+                tot_gl += gl
+                net_v = float(r_oos.get("net", 0.0))
+                tot_net += net_v
+                tot_fees += float(r_oos.get("total_fees", 0.0))
+                tot_r_sum += on * float(r_oos.get("exp_r", 0.0))
+                tot_adv1 += on * float(r_oos.get("avg_adv_sel_1b_r", 0.0))
+                tot_adv3 += on * float(r_oos.get("avg_adv_sel_3b_r", 0.0))
+                worst_eq_dd = max(worst_eq_dd, float(r_oos.get("max_eq_dd_pct", r_oos.get("max_dd_pct", 0.0))))
+                win_pf = float(r_oos.get("pf", 0.0)) if on > 0 else 0.0
+                min_win_pf = min(min_win_pf, win_pf)
+                if net_v > 0:
+                    prof_w += 1
+
+            fill_pct = (tot_fill / tot_sig * 100.0) if tot_sig > 0 else 0.0
+            pf = (tot_gw / tot_gl) if tot_gl > 0 else (99.0 if tot_gw > 0 else 0.0)
+            exp_r = (tot_r_sum / tot_n) if tot_n > 0 else 0.0
+            fee_pct_gr = (tot_fees / tot_gw * 100.0) if tot_gw > 0 else (999.0 if tot_fees > 0 else 0.0)
+            adv1 = (tot_adv1 / tot_n) if tot_n > 0 else 0.0
+            adv3 = (tot_adv3 / tot_n) if tot_n > 0 else 0.0
+            metrics = {
+                "symbol": sym,
+                "days": eff_days,
+                "oos_trades": tot_n,
+                "stitched_oos_pf": round(pf, 2),
+                "profitable_windows": prof_w,
+                "n_windows": len(windows),
+                "min_window_pf": round(min_win_pf if windows else 0.0, 2),
+                "worst_eq_dd_pct": round(worst_eq_dd, 1),
+                "fee_pct_gross": round(fee_pct_gr, 1),
+            }
+            passed, failed_gates, gate_map = pair_radar.check_promotion_gates(metrics, days=eff_days)
+            if passed:
+                verdict = "PASS"
+            else:
+                tags = [
+                    lbl for gk, lbl in (
+                        ("pf_gate", "PF"),
+                        ("windows_gate", "WIN"),
+                        ("eq_dd_gate", "DD"),
+                        ("trades_gate", "N"),
+                        ("fees_gate", "FEE"),
+                    )
+                    if not gate_map.get(gk, True)
+                ]
+                verdict = f"FAIL({','.join(tags)})"
+
+            row = {
+                "symbol": sym,
+                "days": eff_days,
+                "oos_n": tot_n,
+                "fill_pct": round(fill_pct, 1),
+                "oos_pf": round(pf, 2),
+                "exp_r": round(exp_r, 3),
+                "net": round(tot_net, 2),
+                "fees": round(tot_fees, 2),
+                "fee_pct_gross": round(fee_pct_gr, 1),
+                "win_str": f"{prof_w}/{len(windows)}",
+                "min_win_pf": round(min_win_pf if windows else 0.0, 2),
+                "eq_dd_pct": round(worst_eq_dd, 1),
+                "adv_1b": round(adv1, 2),
+                "adv_3b": round(adv3, 2),
+                "passed": passed,
+                "verdict": verdict,
+                "failed_gates": "; ".join(failed_gates),
+            }
+            results.append(row)
+            print(f"  [{idx:>2}/{len(clean_syms)}] {sym:<12} {eff_days:>3}d | N={tot_n:>3} | PF={min(pf,99):>5.2f} | Net=${tot_net:>+7.2f} | {verdict}")
+        except (Exception, SystemExit) as e:
+            print(f"  [{idx:>2}/{len(clean_syms)}] {sym:<12} SKIP ({e})")
+            results.append({
+                "symbol": sym,
+                "days": 0,
+                "oos_n": 0,
+                "fill_pct": 0.0,
+                "oos_pf": -1.0,
+                "exp_r": 0.0,
+                "net": 0.0,
+                "fees": 0.0,
+                "fee_pct_gross": 0.0,
+                "win_str": "0/0",
+                "min_win_pf": 0.0,
+                "eq_dd_pct": 0.0,
+                "adv_1b": 0.0,
+                "adv_3b": 0.0,
+                "passed": False,
+                "verdict": "SKIP",
+                "failed_gates": str(e)[:120],
+            })
+
+    results.sort(key=lambda r: (r["oos_pf"], r["exp_r"], r["net"]), reverse=True)
+    print(
+        f"\n{'Rank':>4} | {'Symbol':<11} | {'Days':>4} | {'OOS N':>5} | {'Fill%':>5} | {'OOS PF':>6} | "
+        f"{'ExpR':>6} | {'Net$':>8} | {'Win':>3} | {'EqDD%':>5} | {'Fee%Gr':>6} | {'Adv1b/3b':>11} | Verdict"
+    )
+    print("-" * 114)
+    for rank, r in enumerate(results, 1):
+        pf_disp = "  N/A " if r["oos_pf"] < 0 else f"{min(r['oos_pf'], 99.0):>6.2f}"
+        adv_s = f"{r['adv_1b']:+.2f}/{r['adv_3b']:+.2f}"
+        print(
+            f"{rank:>4} | {r['symbol']:<11} | {r['days']:>4} | {r['oos_n']:>5} | {r['fill_pct']:>4.1f}% | {pf_disp} | "
+            f"{r['exp_r']:>+6.3f} | {r['net']:>+8.2f} | {r['win_str']:>3} | {r['eq_dd_pct']:>4.1f}% | "
+            f"{min(r['fee_pct_gross'], 999.0):>5.1f}% | {adv_s:>11} | {r['verdict']}"
+        )
+
+    if out_path:
+        with open(out_path, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(results[0].keys()) if results else ["symbol", "verdict"])
+            w.writeheader()
+            w.writerows(results)
+        print(f"\nScreener CSV exported to: {out_path}")
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="SOL-MTF Multi-Config Backtester & Rolling Walk-Forward Engine")
-    parser.add_argument("--mode", choices=["presets", "grid", "compare", "wf", "ablation"], default="presets")
+    parser.add_argument("--mode", choices=["presets", "grid", "compare", "wf", "ablation", "screen-ifvg"], default="presets")
+    parser.add_argument("--symbols", type=str, default="", help="Comma-separated symbols for --mode screen-ifvg")
+    parser.add_argument("--from-radar", action="store_true", help="Pull eligible crypto pairs from pair_radar.scan_universe() for --mode screen-ifvg")
     parser.add_argument("--days", type=int, default=90, help="Historical days to fetch/cache (e.g., 60, 90, 150)")
     parser.add_argument("--strategy", choices=["", "v6.1", "early_ifvg", "squeeze_ignition", "two_brain"], default="")
     parser.add_argument("--early-brain", choices=["early_ifvg", "squeeze_ignition"], default="early_ifvg")
@@ -785,6 +978,28 @@ def main() -> None:
     print(f"[SPEC] {sym} | mintick={spec['mintick']} | min_qty={spec['min_qty']} | fees ({comm['source']}): taker {comm['taker_pct']:.4f}% / maker {comm['maker_pct']:.4f}%")
 
     out_path = os.path.join(BASE_DIR, args.out)
+    if args.mode == "screen-ifvg":
+        if args.from_radar:
+            import pair_radar
+            scan = pair_radar.scan_universe(config=base_cfg)
+            syms = [r["symbol"] for r in (scan.get("hot_now", []) + scan.get("evergreen_core", []))]
+        elif args.symbols:
+            syms = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+        else:
+            syms = [sym]
+        csv_out = out_path if args.out else ""
+        run_screen_ifvg(
+            base_cfg=base_cfg,
+            symbols=syms,
+            days=args.days,
+            wf_windows=args.wf_windows,
+            wf_ratio=args.wf_ratio,
+            wf_type=args.wf_type,
+            out_path=csv_out,
+            refresh=args.refresh,
+        )
+        return
+
     if args.mode == "ablation":
         strat_target = args.strategy or "early_ifvg"
         inline_ov = _parse_inline_overrides(args.override) if args.override else {}

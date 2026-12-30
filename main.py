@@ -828,6 +828,9 @@ def run_once() -> None:
         # 5. Execute on BingX (if enabled) + log, alert & chart
         ex_out = tracker.open_trade_with_execution(sig, symbol, bar_ts, pair_cfg, ctx=ctx)
         if not ex_out.get("ok"):
+            if ex_out.get("postonly_rejected"):
+                print(f"[{now_str}] {symbol} | [POSTONLY_REJECTED] {ex_out.get('msg')} — logged to shadow_signals.csv.")
+                continue
             if ex_out.get("closed_row"):
                 _handle_closed_trades([ex_out["closed_row"]], pair_cfg, state, bar_ts, df_15m=df_15m)
             err_txt = html.escape(str(ex_out.get("msg", "Unknown error")))
@@ -874,7 +877,7 @@ if __name__ == "__main__":
         if "--once" in sys.argv:
             run_once()
         else:
-            print("Started SOL-MTF v6.0 Scanner + Execution + Watchdog...")
+            print("Started SOL-MTF v7.1 Scanner + Execution + Watchdog...")
             telegram_bot.register_commands()
             next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
             next_prox = time.time() + 30

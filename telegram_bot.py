@@ -21,6 +21,7 @@ import execution
 import intel_feed
 import market_specs
 import pair_radar
+import strategies
 import sweep
 import tracker
 
@@ -104,17 +105,22 @@ SETTINGS_SCHEMA = {
     "daily_heartbeat":          ("notifications", "daily_heartbeat", _parse_bool, lambda x: True, "true | false (00:00 UTC summary)", False),
     "proximity_alert_pct":      ("notifications", "proximity_alert_pct", float, lambda x: 0.0 <= x <= 5.0, "SL/TP proximity alert % (0=off)", False),
     "alert_fmt":                ("notifications", "alert_fmt", str, lambda x: x in ("Text", "JSON"), "Text | JSON", False),
+    "max_portfolio_risk_pct":   ("risk", "max_portfolio_risk_pct", float, lambda x: 1.0 <= x <= 15.0, "Global max open risk % across pairs (1.0-15.0)", False),
+    "max_total_open_positions": ("risk", "max_total_open_positions", int, lambda x: 1 <= x <= 5, "Global max open positions across pairs (1-5)", False),
+    "ai_gov_enabled":           ("ai_governor", "enabled", _parse_bool, lambda x: True, "Enable AI Risk Governor (true|false)", False),
+    "ai_gov_mode":              ("ai_governor", "mode", lambda s: str(s).strip().lower(), lambda x: x in ("shadow", "live"), "shadow | live (live requires readiness gate)", False),
+    "ai_gov_min_trades":        ("ai_governor", "min_shadow_trades", int, lambda x: 10 <= x <= 200, "Min closed shadow trades before live veto (10-200)", False),
 }
 
 BOT_COMMANDS = [
     {"command": "status", "description": "Live perp price, funding, positions & controls"},
     {"command": "pairs", "description": "Multi-pair dashboard, modes, regimes & quick toggles"},
-    {"command": "pair", "description": "Manage pairs (/pair add | test | research | mode)"},
+    {"command": "pair", "description": "Manage pairs (add | set | test | research | mode)"},
     {"command": "radar", "description": "Two-tier BingX pair radar (Hot Now & Evergreen)"},
     {"command": "balance", "description": "BingX VST/USDT balance & live exchange positions"},
     {"command": "live", "description": "Toggle BingX execution (on | off | vst | live)"},
     {"command": "panic", "description": "Emergency cancel all orders & close BingX positions"},
-    {"command": "config", "description": "Interactive settings & tap-to-toggle 9 strategies"},
+    {"command": "config", "description": "Interactive settings, v7 AI/pairs & 9 strategies"},
     {"command": "chart", "description": "Live 15m chart with EMAs & all open positions"},
     {"command": "perf", "description": "Live P&L, WR & PF (/perf vst | paper | all)"},
     {"command": "strategies", "description": "Per-strategy performance (/strategies vst | paper)"},
@@ -608,6 +614,71 @@ def _pairs_view(config: dict, state: dict, notice: str = "") -> tuple[str, dict]
     return "\n".join(lines), {"inline_keyboard": kb_rows}
 
 
+def normalize_symbol(raw: str) -> str:
+    """Normalizes shorthand like 'hype', 'HYPE', 'HYPEUSDT', 'hype/usdt' -> 'HYPE-USDT'."""
+    s = str(raw or "").upper().strip().replace("/", "-").replace("_", "-")
+    if not s:
+        return ""
+    if "-" in s:
+        parts = [p for p in s.split("-") if p]
+        if len(parts) == 2:
+            return f"{parts[0]}-{parts[1]}"
+        return s
+    if s.endswith("USDT") and len(s) > 4:
+        return f"{s[:-4]}-USDT"
+    return f"{s}-USDT"
+
+
+_PAIR_PARAM_SCHEMA = {
+    "strategy":         ("root", str, lambda x: x in strategies.STRATEGY_REGISTRY, "v6.1|early_ifvg|squeeze_ignition|two_brain"),
+    "entry_mode":       ("params", str, lambda x: x in ("taker", "maker_retest"), "taker|maker_retest"),
+    "risk_pct":         ("params", float, lambda x: 0.5 <= x <= 5.0, "0.5..5.0"),
+    "rr_fixed":         ("params", float, lambda x: 1.0 <= x <= 4.0, "1.0..4.0"),
+    "time_stop_bars":   ("params", int, lambda x: 2 <= x <= 96, "2..96"),
+    "retest_ttl_bars":  ("params", int, lambda x: 1 <= x <= 6, "1..6"),
+    "max_fee_to_r_pct": ("params", float, lambda x: 0.05 <= x <= 0.20, "0.05..0.20"),
+}
+
+
+def _apply_pair_param_set(raw_symbol: str, key: str, raw_val: str, config: dict) -> tuple[bool, bool, str]:
+    """Validates and writes per-pair overrides under config['pairs'][SYMBOL]."""
+    sym_u = normalize_symbol(raw_symbol)
+    if not sym_u:
+        return False, False, "❌ Symbol is required."
+    k = str(key or "").lower().strip()
+    if k not in _PAIR_PARAM_SCHEMA:
+        allowed = ", ".join(sorted(_PAIR_PARAM_SCHEMA.keys()))
+        return False, False, f"❌ Unknown pair key <code>{html.escape(k)}</code>. Allowed: <code>{allowed}</code>"
+
+    target, cast, valid_fn, desc = _PAIR_PARAM_SCHEMA[k]
+    val_in = raw_val.strip().lower() if k in ("strategy", "entry_mode") else raw_val.strip()
+    try:
+        val = cast(val_in)
+    except ValueError:
+        return False, False, f"❌ Invalid value for <code>{html.escape(k)}</code> ({html.escape(desc)})."
+    if not valid_fn(val):
+        return False, False, f"🛡️ Out of range for <code>{html.escape(k)}</code> ({html.escape(desc)})."
+
+    pairs_map = tracker.get_configured_pairs(config)
+    pairs_sec = config.setdefault("pairs", {pk: dict(pv) for pk, pv in pairs_map.items()})
+    if sym_u not in pairs_sec:
+        base_u = config.get("api", {}).get("bingx_base_url", "https://open-api.bingx.com")
+        vres = market_specs.validate_bingx_contract(sym_u, base_url=base_u)
+        if not vres.get("ok"):
+            return (
+                False,
+                False,
+                f"❌ <b>{html.escape(sym_u)}</b> is not listed/active on BingX ({html.escape(str(vres.get('msg', 'unlisted')))}).",
+            )
+        pairs_sec[sym_u] = {"mode": "shadow", "strategy": "v6.1", "confirmed_exec": False}
+
+    if target == "root":
+        pairs_sec[sym_u][k] = val
+    else:
+        pairs_sec[sym_u].setdefault("params", {})[k] = val
+    return True, True, f"✅ Updated <b>{html.escape(sym_u)}</b> <code>{html.escape(k)}</code> → <b>{html.escape(str(val))}</b>."
+
+
 def _start_pair_test_worker(
     symbol: str,
     config: dict,
@@ -615,11 +686,16 @@ def _start_pair_test_worker(
     risk_pct: float = 3.0,
     rr_fixed: float = 2.0,
     mem_bars: int = 0,
+    strategy: str = "",
     state: dict | None = None,
 ) -> tuple[bool, str]:
-    sym_u = str(symbol or "").upper().strip()
+    sym_u = normalize_symbol(symbol)
     if not sym_u:
-        return False, "❌ Usage: /pair test &lt;SYMBOL&gt; [days=150] [risk=3.0] [rr=2.0] [mem=0]"
+        return False, "❌ Usage: /pair test &lt;SYMBOL&gt; [strategy=v6.1|early_ifvg|squeeze_ignition] [days=150] [risk=3.0] [rr=2.0] [mem=0]"
+
+    strat_req = str(strategy or "").strip().lower()
+    if strat_req and strat_req not in strategies.STRATEGY_REGISTRY:
+        return False, f"❌ Unknown strategy <code>{html.escape(strat_req)}</code>. Choices: <code>{', '.join(strategies.STRATEGY_REGISTRY)}</code>"
 
     if not _PAIR_TEST_LOCK.acquire(blocking=False):
         running_sym = html.escape(str(_PAIR_TEST_STATE.get("symbol") or "another pair"))
@@ -632,16 +708,29 @@ def _start_pair_test_worker(
     cfg_snap["risk"]["risk_pct"] = float(risk_pct)
     cfg_snap["risk"]["rr_fixed"] = float(rr_fixed)
     cfg_snap.setdefault("strategy", {})["mem_bars"] = int(mem_bars)
+    if strat_req:
+        cfg_snap["strategy"]["name"] = strat_req
+        cfg_snap.setdefault("early_catcher", {})["strategy"] = strat_req
+        cfg_snap["early_catcher"]["rr_fixed"] = float(rr_fixed)
+    eff_strat = strategies.resolve_strategy_name(cfg_snap)
 
     def _worker() -> None:
         try:
             need_btc = cfg_snap.get("strategy", {}).get("btc_mode", "Off") != "Off"
+            need_btc_15m = (
+                eff_strat != "v6.1"
+                and str(strategies.get_early_cfg(cfg_snap).get("rs_btc_mode", "off")).lower() == "confirm"
+            )
             full_data = sweep.load_dataset(cfg_snap, days=days, need_btc=need_btc, refresh=False)
             df15, df1h, df4h, df_btc = full_data
-            full = backtester.run_backtest(df15, df1h, df4h, cfg_snap, df_btc if need_btc else None)
+            df_btc_15m = (
+                (df15 if sym_u == cfg_snap.get("btc_symbol", "BTC-USDT").upper() else sweep.load_btc_15m(cfg_snap, days=days, refresh=False))
+                if need_btc_15m else None
+            )
+            full = backtester.run_backtest(df15, df1h, df4h, cfg_snap, df_btc if need_btc else None, df_btc_15m=df_btc_15m)
             is_data, oos_data = sweep._slice_walk_forward(df15, df1h, df4h, df_btc, 0.7)
-            r_is = backtester.run_backtest(is_data[0], is_data[1], is_data[2], cfg_snap, is_data[3] if need_btc else None) if is_data else None
-            r_oos = backtester.run_backtest(oos_data[0], oos_data[1], oos_data[2], cfg_snap, oos_data[3] if need_btc else None) if oos_data else None
+            r_is = backtester.run_backtest(is_data[0], is_data[1], is_data[2], cfg_snap, is_data[3] if need_btc else None, df_btc_15m=df_btc_15m) if is_data else None
+            r_oos = backtester.run_backtest(oos_data[0], oos_data[1], oos_data[2], cfg_snap, oos_data[3] if need_btc else None, df_btc_15m=df_btc_15m) if oos_data else None
 
             init_cap = max(float(cfg_snap.get("risk", {}).get("initial_capital", 50.0)), 1.0)
             total_fees = float(full.get("total_fees", 0.0))
@@ -650,7 +739,7 @@ def _start_pair_test_worker(
             oos_str = f"{r_oos['pf']:.2f} ({r_oos['n']}tr)" if r_oos else "N/A"
 
             msg = (
-                f"📊 <b>Backtest Scorecard — {html.escape(sym_u)} ({days}d)</b>\n"
+                f"📊 <b>Backtest Scorecard — {html.escape(sym_u)} ({days}d | {html.escape(eff_strat)})</b>\n"
                 f"• Params: <code>risk={risk_pct}%</code> | <code>rr={rr_fixed}</code> | <code>mem={mem_bars}</code> | Bars: <b>{len(df15)}</b>\n"
                 f"• Full: <b>{full['n']}</b> tr | WR <b>{full['wr']:.1f}%</b> | PF <b>{full['pf']:.2f}</b> | Exp <b>{full['exp_r']:+.2f}R</b> | Net <b>${full['net']:+.2f}</b>\n"
                 f"• IS / OOS PF: <b>{is_str}</b> / <b>{oos_str}</b>\n"
@@ -672,7 +761,7 @@ def _start_pair_test_worker(
     t = threading.Thread(target=_worker, daemon=True)
     _PAIR_TEST_STATE["thread"] = t
     t.start()
-    return True, f"⏳ Started {days}d backtest for <b>{html.escape(sym_u)}</b> in background (risk={risk_pct}%, rr={rr_fixed}, mem={mem_bars})."
+    return True, f"⏳ Started {days}d backtest for <b>{html.escape(sym_u)}</b> (<code>{html.escape(eff_strat)}</code>) in background (risk={risk_pct}%, rr={rr_fixed}, mem={mem_bars})."
 
 
 _RADAR_LOCK = threading.Lock()
@@ -684,7 +773,7 @@ _RESEARCH_STATE: dict = {"running": False, "symbol": "", "thread": None}
 
 def _register_pair_shadow(symbol: str, config: dict, strategy: str = "v6.1") -> tuple[bool, bool, str, dict | None]:
     """Validate symbol on BingX and register it in SHADOW mode without duplicates."""
-    sym_req = (symbol or "").upper().strip()
+    sym_req = normalize_symbol(symbol)
     if not sym_req:
         return False, False, "❌ Symbol is required.", None
     base_u = config.get("api", {}).get("bingx_base_url", "https://open-api.bingx.com")
@@ -946,13 +1035,35 @@ def _apply_pair_mode_change(
 def _config_view(config: dict, tab: str = "triggers", diff_txt: str = "") -> tuple[str, dict]:
     r, s, ai = config["risk"], config["strategy"], config.get("shock_and_ai", {})
     enabled = set(s.get("enabled_triggers", []))
-    tabs = [[
-        {"text": "• Triggers •" if tab == "triggers" else "Triggers", "callback_data": "cfg:triggers"},
-        {"text": "• Risk & Fees •" if tab == "risk" else "Risk & Fees", "callback_data": "cfg:risk"},
-        {"text": "• Filters & AI •" if tab == "filters" else "Filters & AI", "callback_data": "cfg:filters"},
-    ]]
+    tabs = [
+        [
+            {"text": "• Triggers •" if tab == "triggers" else "Triggers", "callback_data": "cfg:triggers"},
+            {"text": "• Risk & Fees •" if tab == "risk" else "Risk & Fees", "callback_data": "cfg:risk"},
+        ],
+        [
+            {"text": "• Filters & AI •" if tab == "filters" else "Filters & AI", "callback_data": "cfg:filters"},
+            {"text": "• v7 / AI & Pairs •" if tab == "v7" else "v7 / AI & Pairs", "callback_data": "cfg:v7"},
+        ],
+    ]
 
-    if tab == "risk":
+    if tab == "v7":
+        gov = config.get("ai_governor", {}) or {}
+        pairs = tracker.get_configured_pairs(config)
+        n_exec = sum(1 for p in pairs.values() if str(p.get("mode", "")).lower() in ("vst", "live"))
+        n_sh = sum(1 for p in pairs.values() if str(p.get("mode", "")).lower() == "shadow")
+        n_off = sum(1 for p in pairs.values() if str(p.get("mode", "")).lower() == "off")
+        body = (
+            f"⚙️ <b>v7.1 — AI Governor, Portfolio Caps &amp; Pairs</b>\n"
+            f"• AI Risk Governor: <code>enabled={gov.get('enabled', True)}</code> | <code>mode={html.escape(str(gov.get('mode', 'shadow')))}</code> | <code>min_shadow_trades={gov.get('min_shadow_trades', 30)}</code>\n"
+            f"• Portfolio Caps: <code>max_portfolio_risk_pct={r.get('max_portfolio_risk_pct', 6.0)}%</code> | <code>max_total_open_positions={r.get('max_total_open_positions', 2)}</code>\n"
+            f"• Pair Registry: <b>{n_exec}</b> VST/LIVE | <b>{n_sh}</b> SHADOW | <b>{n_off}</b> OFF\n"
+            f"<i>Set keys: /set ai_gov_mode shadow | /set max_portfolio_risk_pct 6.0 | /pair set HYPE rr_fixed 1.8</i>"
+        )
+        rows = tabs + [[
+            {"text": "🌐 Open /pairs", "callback_data": "view:pairs"},
+            {"text": "🤖 Back to Status", "callback_data": "view:status"},
+        ]]
+    elif tab == "risk":
         body = (
             f"⚙️ <b>Risk, Sizing, Fees & Multi-Trade</b>\n"
             f"• <code>margin_usd</code>: ${r['margin_usd']} | <code>risk_usd</code>: ${r['risk_usd']} | <code>leverage</code>: {r['leverage']}x\n"
@@ -1474,7 +1585,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     config_changed = True
                 send_telegram(msg_a, reply_markup=mk_a, state=state)
             elif sub == "research" and len(parts) >= 3:
-                sym_r = parts[2].upper().strip()
+                sym_r = normalize_symbol(parts[2])
                 r_days = 180
                 for tok in parts[3:]:
                     if "=" in tok and tok.lower().startswith("days="):
@@ -1484,9 +1595,14 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                             pass
                 _, info_msg = _start_pair_research_worker(sym_r, config, days=r_days, state=state)
                 send_telegram(info_msg, state=state)
+            elif sub == "set" and len(parts) >= 5:
+                ok_s, chg_s, msg_s = _apply_pair_param_set(parts[2], parts[3], parts[4], config)
+                if chg_s:
+                    config_changed = True
+                send_telegram(msg_s, state=state)
             elif sub == "test" and len(parts) >= 3:
-                sym_t = parts[2].upper().strip()
-                t_days, t_risk, t_rr, t_mem = 150, 3.0, 2.0, 0
+                sym_t = normalize_symbol(parts[2])
+                t_days, t_risk, t_rr, t_mem, t_strat = 150, 3.0, 2.0, 0, ""
                 for tok in parts[3:]:
                     if "=" not in tok:
                         continue
@@ -1501,14 +1617,16 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                             t_rr = max(0.5, min(10.0, float(v_t)))
                         elif k_tl == "mem":
                             t_mem = max(0, min(6, int(v_t)))
+                        elif k_tl == "strategy":
+                            t_strat = v_t.strip().lower()
                     except ValueError:
                         pass
                 _, info_msg = _start_pair_test_worker(
-                    sym_t, config, days=t_days, risk_pct=t_risk, rr_fixed=t_rr, mem_bars=t_mem, state=state
+                    sym_t, config, days=t_days, risk_pct=t_risk, rr_fixed=t_rr, mem_bars=t_mem, strategy=t_strat, state=state
                 )
                 send_telegram(info_msg, state=state)
             elif sub == "mode" and len(parts) >= 4:
-                sym_m = parts[2].upper().strip()
+                sym_m = normalize_symbol(parts[2])
                 mode_m = parts[3].lower().strip()
                 confirmed_flag = mode_m == "vst"
                 ok_m, chg_m, msg_m, mk_m = _apply_pair_mode_change(sym_m, mode_m, config, confirmed=confirmed_flag)
@@ -1521,8 +1639,9 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     "• <code>/pairs</code> — Multi-pair inline dashboard\n"
                     "• <code>/radar</code> — Two-tier universe discovery radar\n"
                     "• <code>/pair add &lt;SYMBOL&gt;</code> — Validate &amp; register in SHADOW\n"
+                    "• <code>/pair set &lt;SYMBOL&gt; &lt;key&gt; &lt;val&gt;</code> — Override strategy/entry_mode/risk_pct/rr_fixed/time_stop_bars/retest_ttl_bars/max_fee_to_r_pct\n"
                     "• <code>/pair research &lt;SYMBOL&gt; [days=180]</code> — Fingerprint + AI grid + WF gates\n"
-                    "• <code>/pair test &lt;SYMBOL&gt; [days=150] [risk=3.0] [rr=2.0] [mem=0]</code>\n"
+                    "• <code>/pair test &lt;SYMBOL&gt; [strategy=v6.1|early_ifvg|squeeze_ignition] [days=150] [risk=3.0] [rr=2.0] [mem=0]</code>\n"
                     "• <code>/pair mode &lt;SYMBOL&gt; &lt;off|shadow|vst|live&gt;</code>",
                     state=state,
                 )
@@ -1644,7 +1763,18 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     state=state,
                 )
         elif cmd == "/help":
-            lines = ["📖 <b>Configurable /set Keys:</b>"] + [f"• <code>{k}</code> — {d}" for k, (_, _, _, _, d, _) in SETTINGS_SCHEMA.items()]
+            lines = (
+                ["📖 <b>Configurable /set Keys:</b>"]
+                + [f"• <code>{k}</code> — {d}" for k, (_, _, _, _, d, _) in SETTINGS_SCHEMA.items()]
+                + [
+                    "",
+                    "🌐 <b>Pair Commands:</b>",
+                    "• <code>/pair add &lt;sym&gt;</code> (shorthand e.g. <code>hype</code> OK)",
+                    "• <code>/pair set &lt;sym&gt; &lt;strategy|entry_mode|risk_pct|rr_fixed|time_stop_bars|retest_ttl_bars|max_fee_to_r_pct&gt; &lt;val&gt;</code>",
+                    "• <code>/pair test &lt;sym&gt; [strategy=...] [days=150] [risk=3.0] [rr=2.0] [mem=0]</code>",
+                    "• <code>/pair research &lt;sym&gt; [days=180]</code> | <code>/pair mode &lt;sym&gt; &lt;off|shadow|vst|live&gt;</code>",
+                ]
+            )
             send_telegram("\n".join(lines), state=state)
         elif cmd in ("/pause", "/resume"):
             state["paused"] = cmd == "/pause"
@@ -1664,6 +1794,18 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
             if not valid_fn(val):
                 send_telegram(f"🛡️ Out of range for <code>{key}</code> ({desc}).", state=state)
                 continue
+            if key == "ai_gov_mode" and val == "live":
+                min_tr = int(config.get("ai_governor", {}).get("min_shadow_trades", 30))
+                init_cap = float(config.get("risk", {}).get("initial_capital", 50.0))
+                gov = tracker.get_ai_governor_readiness(min_shadow_trades=min_tr, initial_capital=init_cap)
+                if not gov["ready"]:
+                    send_telegram(
+                        f"🛡️ <b>Blocked: cannot switch AI Governor to LIVE veto yet!</b>\n"
+                        f"• Closed shadow trades: <b>{gov['n']}/{min_tr}</b> | Raw PF: <b>{gov['raw_pf']:.2f}</b> vs AI PF: <b>{gov['ai_pf']:.2f}</b>\n"
+                        f"• Status: <code>{gov['badge']}</code>",
+                        state=state,
+                    )
+                    continue
             old_cfg = copy.deepcopy(config)
             config.setdefault(sec, {})[cfg_k] = val
             config_changed = True
