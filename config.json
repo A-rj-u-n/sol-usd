@@ -139,6 +139,15 @@
     "min_funding_flag_pct": 0.005,
     "timeout_sec": 6
   },
+  "anomaly_radar": {
+    "enabled": true,
+    "scan_interval_min": 10,
+    "min_vol_24h_usd": 5000000,
+    "min_1h_pct": 6.0,
+    "min_4h_pct": 12.0,
+    "cooldown_hours": 6,
+    "max_alerts_per_cycle": 3
+  },
   "notifications": {
     "notify_on_close": true,
     "send_chart_on_sig": true,

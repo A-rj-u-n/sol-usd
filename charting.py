@@ -7,6 +7,15 @@ import pandas as pd
 import indicators
 
 
+def _fmt_px(px: float) -> str:
+    ap = abs(float(px))
+    if ap >= 1.0:
+        return f"{px:.3f}"
+    if ap >= 0.01:
+        return f"{px:.5f}"
+    return f"{px:.7f}"
+
+
 def render_chart_png(
     df_15m: pd.DataFrame,
     symbol: str,
@@ -31,8 +40,10 @@ def render_chart_png(
     up = view["close"] >= view["open"]
     colors = np.where(up, "#26a69a", "#ef5350")
     ax.vlines(x, view["low"], view["high"], color=colors, linewidth=1.0, zorder=2)
+    last_px = float(view["close"].iloc[-1])
+    min_body = max(abs(last_px) * 1e-4, 1e-8)
     body_lo = np.minimum(view["open"], view["close"])
-    body_h = np.maximum(np.abs(view["close"] - view["open"]), 1e-4)
+    body_h = np.maximum(np.abs(view["close"] - view["open"]), min_body)
     ax.bar(x, body_h, bottom=body_lo, width=0.62, color=colors, edgecolor=colors, zorder=3)
 
     ax.plot(x, view["ema_f"], color="#00bcd4", linewidth=1.1, label=f"EMA {strat.get('ema_fast', 21)}", zorder=4)
@@ -54,13 +65,13 @@ def render_chart_png(
         tp = float(tr.get("tp2") or tr.get("tp1") or entry)
         c_e, c_sl, c_tp = palettes[idx_t % len(palettes)]
         prefix = f"#{idx_t + 1} " if len(trades_to_plot) > 1 else ""
-        ax.axhline(entry, color=c_e, linestyle="--", linewidth=1.0, label=f"{prefix}Entry {entry:.3f}")
-        ax.axhline(sl, color=c_sl, linestyle="--", linewidth=1.0, label=f"{prefix}SL {sl:.3f}")
-        ax.axhline(tp, color=c_tp, linestyle="--", linewidth=1.0, label=f"{prefix}TP {tp:.3f}")
+        ax.axhline(entry, color=c_e, linestyle="--", linewidth=1.0, label=f"{prefix}Entry {_fmt_px(entry)}")
+        ax.axhline(sl, color=c_sl, linestyle="--", linewidth=1.0, label=f"{prefix}SL {_fmt_px(sl)}")
+        ax.axhline(tp, color=c_tp, linestyle="--", linewidth=1.0, label=f"{prefix}TP {_fmt_px(tp)}")
         if closed_trade and closed_trade.get("exit_price"):
             ex_px = float(closed_trade["exit_price"])
             ex_col = "#00e676" if float(closed_trade.get("pnl_usd") or 0) >= 0 else "#ff1744"
-            ax.axhline(ex_px, color=ex_col, linestyle="-", linewidth=1.2, alpha=0.85, label=f"Exit {ex_px:.3f} ({closed_trade.get('status')})")
+            ax.axhline(ex_px, color=ex_col, linestyle="-", linewidth=1.2, alpha=0.85, label=f"Exit {_fmt_px(ex_px)} ({closed_trade.get('status')})")
             ex_x = len(view) - 1
             if closed_trade.get("exit_time_utc"):
                 try:
@@ -69,10 +80,9 @@ def render_chart_png(
                 except Exception:
                     pass
             ax.scatter([ex_x], [ex_px], color=ex_col, s=65, zorder=6, edgecolors="#ffffff", linewidths=0.8)
-    last_px = float(view["close"].iloc[-1])
     ax.axhline(last_px, color="#ffffff", linestyle=":", linewidth=0.7, alpha=0.45)
     ax.annotate(
-        f" {last_px:.3f} ",
+        f" {_fmt_px(last_px)} ",
         xy=(1.005, last_px),
         xycoords=("axes fraction", "data"),
         va="center",
@@ -95,7 +105,7 @@ def render_chart_png(
         spine.set_color("#2a2e39")
 
     mode_lbl = f"Post-Mortem ({closed_trade['trigger']})" if closed_trade else "15m Live Chart"
-    ax.set_title(f"{symbol} • {mode_lbl} (Last: {last_px:.3f} UTC)", color="#ffffff", fontsize=11, pad=10, loc="left")
+    ax.set_title(f"{symbol} • {mode_lbl} (Last: {_fmt_px(last_px)} UTC)", color="#ffffff", fontsize=11, pad=10, loc="left")
     ax.legend(loc="upper left", facecolor="#1e222d", edgecolor="#2a2e39", labelcolor="#d1d4dc", fontsize=7.5, ncol=3)
 
     buf = io.BytesIO()

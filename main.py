@@ -877,7 +877,7 @@ if __name__ == "__main__":
         if "--once" in sys.argv:
             run_once()
         else:
-            print("Started SOL-MTF v7.1 Scanner + Execution + Watchdog...")
+            print("Started SOL-MTF v7.2 Scanner + Execution + Watchdog...")
             telegram_bot.register_commands()
             next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
             next_prox = time.time() + 30
@@ -928,6 +928,8 @@ if __name__ == "__main__":
 
                         if not state.get("paused", False) and check_live_proximity(config, state):
                             save_json(STATE_FILE, state)
+                        if not state.get("paused", False):
+                            telegram_bot.maybe_start_periodic_anomaly_sweep(config, state)
                         next_prox = time.time() + 30
 
                     if time.time() >= next_scan:

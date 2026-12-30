@@ -452,3 +452,194 @@ def propose_pair_grid_llm(symbol: str, fingerprint: dict, cfg: dict) -> dict | N
         return parsed if isinstance(parsed, dict) else None
     except Exception:
         return None
+
+
+_ANOMALY_DRIVERS = (
+    "SHORT_SQUEEZE",
+    "NEWS_CATALYST",
+    "FLUSH_CAPITULATION",
+    "ORGANIC_BREAKOUT",
+    "LOW_FLOAT_MANIPULATION",
+)
+_ANOMALY_VERDICTS = ("EARLY_WATCH", "PULLBACK_ONLY", "TOO_EXTENDED_AVOID")
+_ANOMALY_STRAT_FITS = ("early_ifvg", "squeeze_ignition", "avoid")
+NO_NEWS_TEXT = "No verified news catalyst found in RSS/aggregator feeds"
+
+
+def _fmt_level(v) -> str:
+    try:
+        x = float(v)
+    except Exception:
+        return "N/A"
+    ax = abs(x)
+    if ax >= 1.0:
+        return f"{x:.3f}"
+    if ax >= 0.01:
+        return f"{x:.5f}"
+    return f"{x:.7f}"
+
+
+def _fallback_anomaly_dossier(symbol: str, tape_metrics: dict, headlines: list[str] | None) -> dict:
+    """100% deterministic quantitative dossier used when Gemini errors/times out or has no key."""
+    tm = tape_metrics or {}
+    hl = [str(h).strip() for h in (headlines or []) if str(h).strip()]
+    chg1 = float(tm.get("chg_1h_pct") or 0.0)
+    chg4 = float(tm.get("chg_4h_pct") or 0.0)
+    chg24 = float(tm.get("chg_24h_pct") or 0.0)
+    fr_dec = float(tm.get("funding_rate_dec") if tm.get("funding_rate_dec") is not None else (float(tm.get("funding_rate_pct") or 0.0) / 100.0))
+    fr_pct = fr_dec * 100.0
+    vm15 = float(tm.get("vol_mult_15m") or 0.0)
+    spr = tm.get("spread_bps")
+    qvol = float(tm.get("quote_volume_usd") or 0.0)
+    sw = tm.get("swings") or {}
+
+    if hl:
+        driver = "NEWS_CATALYST"
+    elif chg1 <= -5.0 or chg4 <= -10.0:
+        driver = "FLUSH_CAPITULATION"
+    elif fr_dec <= -0.0005 and chg1 > 0:
+        driver = "SHORT_SQUEEZE"
+    elif qvol > 0 and qvol < 12_000_000.0 and abs(chg1) >= 8.0:
+        driver = "LOW_FLOAT_MANIPULATION"
+    else:
+        driver = "ORGANIC_BREAKOUT"
+
+    if abs(chg24) >= 50.0 or (spr is not None and float(spr) > 12.0):
+        verdict = "TOO_EXTENDED_AVOID"
+        strat_fit = "avoid"
+    elif abs(chg1) >= 8.0 or abs(chg4) >= 15.0:
+        verdict = "PULLBACK_ONLY"
+        strat_fit = "early_ifvg"
+    else:
+        verdict = "EARLY_WATCH"
+        strat_fit = "squeeze_ignition" if vm15 >= 3.0 else "early_ifvg"
+
+    risks: list[str] = []
+    if not hl:
+        risks.append(NO_NEWS_TEXT)
+    if abs(fr_dec) >= 0.0005:
+        risks.append(f"Extreme funding ({fr_pct:+.4f}%/interval)")
+    if spr is not None and float(spr) >= 6.0:
+        risks.append(f"Wide spread ({float(spr):.1f} bps)")
+    if 0 < qvol < 15_000_000.0:
+        risks.append(f"Thin 24h liquidity (${qvol / 1e6:.1f}M)")
+    if abs(chg24) >= 50.0:
+        risks.append(f"Extended 24h move ({chg24:+.1f}%) — chase hazard")
+    if not risks:
+        risks.append("Monitor 15m close follow-through and spread stability")
+
+    if chg1 >= 0:
+        pullback = f"{_fmt_level(sw.get('low_15m'))}–{_fmt_level(sw.get('high_15m'))} (15m range)"
+        invalidation = _fmt_level(sw.get("low_1h"))
+    else:
+        pullback = f"{_fmt_level(sw.get('low_15m'))}–{_fmt_level(sw.get('high_15m'))} (15m range)"
+        invalidation = _fmt_level(sw.get("high_1h"))
+
+    news_note = f"{len(hl)} feed headline(s) attached." if hl else NO_NEWS_TEXT
+    summary = (
+        f"{symbol} moved {chg1:+.1f}% (1h) / {chg4:+.1f}% (4h) / {chg24:+.1f}% (24h) "
+        f"on {vm15:.1f}x 15m vol and {fr_pct:+.4f}% funding. {news_note}"
+    )
+    return {
+        "ai_status": "fallback",
+        "driver": driver,
+        "chase_verdict": verdict,
+        "strategy_fit": strat_fit,
+        "summary": summary[:280],
+        "catalysts_or_risks": risks[:4],
+        "key_levels": {
+            "pullback_zone": pullback,
+            "invalidation": invalidation,
+        },
+        "news_note": NO_NEWS_TEXT if not hl else hl[0][:140],
+    }
+
+
+def _validate_anomaly_dossier(parsed: dict, headlines: list[str], fallback: dict) -> dict:
+    if not isinstance(parsed, dict):
+        return fallback
+    driver = str(parsed.get("driver") or "").upper().strip()
+    verdict = str(parsed.get("chase_verdict") or "").upper().strip()
+    strat_fit = str(parsed.get("strategy_fit") or "").lower().strip()
+    if driver not in _ANOMALY_DRIVERS or verdict not in _ANOMALY_VERDICTS or strat_fit not in _ANOMALY_STRAT_FITS:
+        return fallback
+    summary = str(parsed.get("summary") or "").strip()
+    if not summary:
+        return fallback
+
+    raw_risks = parsed.get("catalysts_or_risks")
+    risks = [str(x).strip()[:140] for x in (raw_risks if isinstance(raw_risks, list) else []) if str(x).strip()][:5]
+    if not headlines and not any("no verified news" in r.lower() for r in risks):
+        risks.insert(0, NO_NEWS_TEXT)
+    if not headlines and "no verified news" not in summary.lower():
+        summary = f"{summary} ({NO_NEWS_TEXT}.)"
+
+    kl = parsed.get("key_levels") if isinstance(parsed.get("key_levels"), dict) else {}
+    return {
+        "ai_status": "ok",
+        "driver": driver,
+        "chase_verdict": verdict,
+        "strategy_fit": strat_fit,
+        "summary": summary[:320],
+        "catalysts_or_risks": risks or fallback["catalysts_or_risks"],
+        "key_levels": {
+            "pullback_zone": str(kl.get("pullback_zone") or fallback["key_levels"]["pullback_zone"])[:100],
+            "invalidation": str(kl.get("invalidation") or fallback["key_levels"]["invalidation"])[:100],
+        },
+        "news_note": NO_NEWS_TEXT if not headlines else headlines[0][:140],
+    }
+
+
+def generate_anomaly_dossier(
+    symbol: str,
+    tape_metrics: dict,
+    headlines: list[str] | None,
+    cfg: dict,
+) -> dict:
+    """
+    Produces a structured anomaly trade dossier via Gemini strict JSON mode, with
+    100% deterministic fail-open fallback and zero hallucinated news.
+    """
+    hl = [str(h).strip() for h in (headlines or []) if str(h).strip()][:6]
+    fb = _fallback_anomaly_dossier(symbol, tape_metrics, hl)
+
+    load_dotenv()
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return fb
+
+    model = cfg.get("shock_and_ai", {}).get("gemini_model", "gemini-3.5-flash-lite")
+    timeout_sec = float(cfg.get("anomaly_radar", {}).get("ai_timeout_sec", 8.0))
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    hl_block = "\n".join(f"- {h}" for h in hl) if hl else f"- NONE ({NO_NEWS_TEXT})"
+
+    prompt = (
+        f"You are a concise crypto futures anomaly analyst reviewing {symbol}.\n"
+        f"Tape Metrics JSON: {json.dumps(tape_metrics)}\n"
+        f"Verified Headlines:\n{hl_block}\n\n"
+        "STRICT RULES:\n"
+        f"1. NEVER hallucinate news. If Verified Headlines is NONE, explicitly state \"{NO_NEWS_TEXT}\".\n"
+        f"2. driver MUST be one of: {', '.join(_ANOMALY_DRIVERS)}\n"
+        f"3. chase_verdict MUST be one of: {', '.join(_ANOMALY_VERDICTS)}\n"
+        f"4. strategy_fit MUST be one of: {', '.join(_ANOMALY_STRAT_FITS)}\n"
+        "5. Ground key_levels strictly in the supplied 15m/1h/4h swings.\n"
+        "Return ONLY JSON:\n"
+        '{"driver":"...","chase_verdict":"...","strategy_fit":"...","summary":"...",'
+        '"catalysts_or_risks":["..."],"key_levels":{"pullback_zone":"...","invalidation":"..."}}'
+    )
+    try:
+        r = requests.post(
+            url,
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+            json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json"},
+            },
+            timeout=timeout_sec,
+        )
+        if not r.ok:
+            return fb
+        parsed = json.loads(_extract_json_text(r.json()))
+        return _validate_anomaly_dossier(parsed, hl, fb)
+    except Exception:
+        return fb

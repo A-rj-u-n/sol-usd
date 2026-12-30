@@ -14,6 +14,7 @@ except Exception:
     _IST = timezone(timedelta(hours=5, minutes=30))
 
 import ai_analyst
+import anomaly_radar
 import backtester
 import bingx_api
 import charting
@@ -110,6 +111,9 @@ SETTINGS_SCHEMA = {
     "ai_gov_enabled":           ("ai_governor", "enabled", _parse_bool, lambda x: True, "Enable AI Risk Governor (true|false)", False),
     "ai_gov_mode":              ("ai_governor", "mode", lambda s: str(s).strip().lower(), lambda x: x in ("shadow", "live"), "shadow | live (live requires readiness gate)", False),
     "ai_gov_min_trades":        ("ai_governor", "min_shadow_trades", int, lambda x: 10 <= x <= 200, "Min closed shadow trades before live veto (10-200)", False),
+    "anomaly_enabled":          ("anomaly_radar", "enabled", _parse_bool, lambda x: True, "Enable Anomaly Radar (true|false)", False),
+    "anomaly_min_1h_pct":       ("anomaly_radar", "min_1h_pct", float, lambda x: 3.0 <= x <= 25.0, "Anomaly 1h move trigger % (3.0-25.0)", False),
+    "anomaly_min_vol_usd":      ("anomaly_radar", "min_vol_24h_usd", float, lambda x: 1000000 <= x <= 100000000, "Anomaly min 24h quote volume USD (1M-100M)", False),
 }
 
 BOT_COMMANDS = [
@@ -117,11 +121,13 @@ BOT_COMMANDS = [
     {"command": "pairs", "description": "Multi-pair dashboard, modes, regimes & quick toggles"},
     {"command": "pair", "description": "Manage pairs (add | set | test | research | mode)"},
     {"command": "radar", "description": "Two-tier BingX pair radar (Hot Now & Evergreen)"},
+    {"command": "scan", "description": "On-demand AI anomaly dossier (/scan <SYMBOL>)"},
+    {"command": "anomalies", "description": "Early ignition radar (now|on|off|mute|unmute)"},
     {"command": "balance", "description": "BingX VST/USDT balance & live exchange positions"},
     {"command": "live", "description": "Toggle BingX execution (on | off | vst | live)"},
     {"command": "panic", "description": "Emergency cancel all orders & close BingX positions"},
     {"command": "config", "description": "Interactive settings, v7 AI/pairs & 9 strategies"},
-    {"command": "chart", "description": "Live 15m chart with EMAs & all open positions"},
+    {"command": "chart", "description": "Live 15m chart for any BingX perp (/chart [SYM])"},
     {"command": "perf", "description": "Live P&L, WR & PF (/perf vst | paper | all)"},
     {"command": "strategies", "description": "Per-strategy performance (/strategies vst | paper)"},
     {"command": "autopsy", "description": "2-axis autopsy (/autopsy | vst | manual | PB | RB)"},
@@ -167,6 +173,9 @@ def register_commands() -> None:
         requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/setMyCommands", json={"commands": BOT_COMMANDS}, timeout=10)
     except Exception:
         pass
+
+
+setup_bot_menu = register_commands
 
 
 def _split_html_chunks(text: str, limit: int = 3900) -> list[str]:
@@ -770,6 +779,197 @@ _RADAR_STATE: dict = {"running": False, "thread": None}
 _RESEARCH_LOCK = threading.Lock()
 _RESEARCH_STATE: dict = {"running": False, "symbol": "", "thread": None}
 
+_SCAN_LOCK = threading.Lock()
+_SCAN_STATE: dict = {"running": False, "symbol": "", "thread": None}
+
+_ANOMALY_LOCK = threading.Lock()
+_ANOMALY_STATE: dict = {"running": False, "last_trigger_ts": 0.0, "thread": None}
+
+
+def _anomaly_action_keyboard(symbol: str) -> dict:
+    sym_u = normalize_symbol(symbol)
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📊 Chart", "callback_data": f"anom:chart:{sym_u}"},
+                {"text": "🧪 Test IFVG", "callback_data": f"anom:test_ifvg:{sym_u}"},
+            ],
+            [
+                {"text": "👁 Add Shadow", "callback_data": f"anom:add_shadow:{sym_u}"},
+                {"text": "🔇 Mute 24h", "callback_data": f"anom:mute:{sym_u}"},
+            ],
+        ]
+    }
+
+
+def _format_anomaly_dossier(symbol: str, tape: dict, headlines: list[str], dossier: dict) -> tuple[str, dict]:
+    sym_u = normalize_symbol(symbol)
+    cls_tag = str(tape.get("classification") or "EARLY_IGNITION")
+    cls_icon = "🚨" if cls_tag == "EXTENDED_SQUEEZE" else "⚡"
+    ai_tag = "Gemini" if dossier.get("ai_status") == "ok" else "Fallback"
+    spr_s = f"{float(tape['spread_bps']):.1f} bps" if tape.get("spread_bps") is not None else "N/A"
+    oi_d = tape.get("oi_delta_pct")
+    oi_s = f"{float(oi_d):+.2f}%" if oi_d is not None else "N/A"
+    kl = dossier.get("key_levels") or {}
+    risks = dossier.get("catalysts_or_risks") or []
+    risk_lines = "\n".join(f"• {html.escape(str(rk))}" for rk in risks[:4])
+    hl_lines = (
+        "\n".join(f"• {html.escape(str(h))}" for h in (headlines or [])[:3])
+        if headlines
+        else f"• <i>{html.escape(ai_analyst.NO_NEWS_TEXT)}</i>"
+    )
+    txt = (
+        f"{cls_icon} <b>{html.escape(cls_tag)} — {html.escape(sym_u)}</b> ({ai_tag})\n"
+        f"• Px: <code>{charting._fmt_px(float(tape.get('price') or 0.0))}</code> | "
+        f"15m/1h/4h/24h: <b>{tape.get('chg_15m_pct', 0):+.1f}%</b> / <b>{tape.get('chg_1h_pct', 0):+.1f}%</b> / "
+        f"<b>{tape.get('chg_4h_pct', 0):+.1f}%</b> / <b>{tape.get('chg_24h_pct', 0):+.1f}%</b>\n"
+        f"• Vol 15m/1h: <b>{tape.get('vol_mult_15m', 0):.1f}x</b> / <b>{tape.get('vol_mult_1h', 0):.1f}x</b> | "
+        f"ATR/Fee: <b>{tape.get('atr_to_fee_ratio', 0):.1f}x</b>\n"
+        f"• Funding: <b>{tape.get('funding_rate_pct', 0):+.4f}%</b> | OI Δ: <b>{oi_s}</b> | Spread: <b>{spr_s}</b>\n"
+        f"• Driver: <code>{html.escape(str(dossier.get('driver', '?')))}</code> | "
+        f"Verdict: <code>{html.escape(str(dossier.get('chase_verdict', '?')))}</code> | "
+        f"Fit: <code>{html.escape(str(dossier.get('strategy_fit', 'avoid')))}</code>\n"
+        f"• Levels: Pullback <code>{html.escape(str(kl.get('pullback_zone', 'N/A')))}</code> | "
+        f"Inval <code>{html.escape(str(kl.get('invalidation', 'N/A')))}</code>\n\n"
+        f"<b>Summary:</b> {html.escape(str(dossier.get('summary', '')))}\n\n"
+        f"<b>Catalysts / Risks:</b>\n{risk_lines}\n\n"
+        f"<b>Headlines:</b>\n{hl_lines}"
+    )
+    return txt, _anomaly_action_keyboard(sym_u)
+
+
+def _anomalies_view(config: dict, notice: str = "") -> tuple[str, dict]:
+    rcfg = anomaly_radar.get_radar_cfg(config)
+    st = anomaly_radar.load_state()
+    recent = anomaly_radar.get_recent_alerts(limit=6)
+    status_lbl = "ON" if rcfg["enabled"] else "OFF"
+    mutes = st.get("muted_until") or {}
+    now = time.time()
+    active_mutes = [s for s, ts in mutes.items() if float(ts or 0) > now]
+    lines = [
+        f"🚨 <b>Early Ignition Anomaly Radar</b> ({status_lbl})",
+        f"• Cadence: <b>{rcfg['scan_interval_min']}m</b> | Vol ≥ <b>${rcfg['min_vol_24h_usd'] / 1e6:.1f}M</b> | 1h ≥ <b>{rcfg['min_1h_pct']:.1f}%</b> | 4h ≥ <b>{rcfg['min_4h_pct']:.1f}%</b>",
+        f"• Snapshots: <b>{len(st.get('snapshots') or [])}</b>/36 | Muted: <code>{html.escape(', '.join(active_mutes) or 'None')}</code>",
+    ]
+    if notice:
+        lines.append(notice)
+    lines.append("\n<b>Recent Alerts:</b>")
+    if not recent:
+        lines.append("• <i>No anomalies recorded yet.</i>")
+    for a in recent:
+        t = a.get("tape") or {}
+        d = a.get("dossier") or {}
+        lines.append(
+            f"• <b>{html.escape(str(a.get('symbol')))}</b> [<code>{html.escape(str(a.get('classification')))}</code>] "
+            f"1h {t.get('chg_1h_pct', 0):+.1f}% | 24h {t.get('chg_24h_pct', 0):+.1f}% | "
+            f"<code>{html.escape(str(d.get('chase_verdict', '')))}</code>"
+        )
+    lines.append("\n<i>/anomalies now | on | off | mute &lt;SYM&gt; | unmute &lt;SYM&gt; | /scan &lt;SYM&gt;</i>")
+    mk = {
+        "inline_keyboard": [
+            [
+                {"text": "🔄 Scan Now", "callback_data": "anom:scan_now"},
+                {"text": "⚙️ Config v7", "callback_data": "cfg:v7"},
+            ],
+            [{"text": "🤖 Status", "callback_data": "view:status"}],
+        ]
+    }
+    return "\n".join(lines), mk
+
+
+def _start_scan_worker(raw_symbol: str, config: dict, state: dict | None = None) -> tuple[bool, str]:
+    sym_u = normalize_symbol(raw_symbol)
+    if not sym_u:
+        return False, "❌ Usage: /scan &lt;SYMBOL&gt; (e.g., <code>/scan hype</code>)"
+    if not _SCAN_LOCK.acquire(blocking=False):
+        cur_s = html.escape(str(_SCAN_STATE.get("symbol") or "another symbol"))
+        return False, f"⏳ A /scan worker is already running (<code>{cur_s}</code>). Please wait."
+    _SCAN_STATE["running"] = True
+    _SCAN_STATE["symbol"] = sym_u
+
+    def _worker() -> None:
+        try:
+            base_u = config.get("api", {}).get("bingx_base_url", "https://open-api.bingx.com")
+            vres = market_specs.validate_bingx_contract(sym_u, base_url=base_u)
+            if not vres.get("ok"):
+                send_telegram(
+                    f"❌ <b>{html.escape(sym_u)}</b> is not an active BingX perp contract: "
+                    f"<code>{html.escape(str(vres.get('msg', 'unlisted')))}</code>",
+                    state=state,
+                )
+                return
+            st = anomaly_radar.load_state()
+            tape = anomaly_radar.fetch_stage2_tape(sym_u, config=config, oi_cache=st.setdefault("oi_cache", {}))
+            anomaly_radar.save_state(st)
+            intel_snap = intel_feed.load_cached_intel()
+            headlines = anomaly_radar._relevant_headlines(sym_u, intel_snap)
+            tape_clean = {k: v for k, v in tape.items() if k != "df_15m"}
+            dossier = ai_analyst.generate_anomaly_dossier(sym_u, tape_clean, headlines, config)
+            txt, mk = _format_anomaly_dossier(sym_u, tape_clean, headlines, dossier)
+            send_telegram(txt, reply_markup=mk, state=state)
+        except Exception as e:
+            send_telegram(f"⚠️ <b>/scan Failed — {html.escape(sym_u)}</b>\n<code>{html.escape(str(e))}</code>", state=state)
+        finally:
+            _SCAN_STATE["running"] = False
+            _SCAN_STATE["symbol"] = ""
+            _SCAN_LOCK.release()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    _SCAN_STATE["thread"] = t
+    t.start()
+    return True, f"🔎 Scanning <b>{html.escape(sym_u)}</b> (Stage-2 tape + RSS + AI dossier) in background..."
+
+
+def _start_anomaly_sweep_worker(config: dict, state: dict | None = None, force_notify: bool = False) -> tuple[bool, str]:
+    if not _ANOMALY_LOCK.acquire(blocking=False):
+        return False, "⏳ Anomaly radar sweep is already running."
+    _ANOMALY_STATE["running"] = True
+    _ANOMALY_STATE["last_trigger_ts"] = time.time()
+
+    def _worker() -> None:
+        try:
+            res = anomaly_radar.scan_anomalies(config=config, with_ai=True)
+            if not res.get("ok"):
+                if force_notify:
+                    send_telegram(
+                        f"⚠️ <b>Anomaly Sweep Error:</b> <code>{html.escape(str(res.get('msg', 'unknown')))}</code>",
+                        state=state,
+                    )
+                return
+            alerts = res.get("alerts") or []
+            for a in alerts:
+                txt, mk = _format_anomaly_dossier(a["symbol"], a["tape"], a["headlines"], a["dossier"])
+                send_telegram(txt, reply_markup=mk, state=state)
+            if force_notify and not alerts:
+                send_telegram(
+                    f"✅ <b>Anomaly Sweep Complete</b> — 0 new confirmed anomalies "
+                    f"(eligible={res.get('universe_eligible', 0)}, cand={res.get('candidates', 0)}, snaps={res.get('snapshots_count', 0)}/36).",
+                    state=state,
+                )
+        except Exception as e:
+            if force_notify:
+                send_telegram(f"⚠️ <b>Anomaly Sweep Failed:</b> <code>{html.escape(str(e))}</code>", state=state)
+        finally:
+            _ANOMALY_STATE["running"] = False
+            _ANOMALY_LOCK.release()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    _ANOMALY_STATE["thread"] = t
+    t.start()
+    return True, "🚨 Running 2-stage BingX anomaly sweep in background..."
+
+
+def maybe_start_periodic_anomaly_sweep(config: dict, state: dict | None = None) -> bool:
+    rcfg = anomaly_radar.get_radar_cfg(config)
+    if not rcfg["enabled"]:
+        return False
+    interval_sec = rcfg["scan_interval_min"] * 60.0
+    last_ts = max(float(_ANOMALY_STATE.get("last_trigger_ts") or 0.0), float(anomaly_radar.load_state().get("last_scan_ts") or 0.0))
+    if (time.time() - last_ts) < interval_sec:
+        return False
+    ok, _ = _start_anomaly_sweep_worker(config, state=state, force_notify=False)
+    return ok
+
 
 def _register_pair_shadow(symbol: str, config: dict, strategy: str = "v6.1") -> tuple[bool, bool, str, dict | None]:
     """Validate symbol on BingX and register it in SHADOW mode without duplicates."""
@@ -1048,21 +1248,26 @@ def _config_view(config: dict, tab: str = "triggers", diff_txt: str = "") -> tup
 
     if tab == "v7":
         gov = config.get("ai_governor", {}) or {}
+        anom = anomaly_radar.get_radar_cfg(config)
         pairs = tracker.get_configured_pairs(config)
         n_exec = sum(1 for p in pairs.values() if str(p.get("mode", "")).lower() in ("vst", "live"))
         n_sh = sum(1 for p in pairs.values() if str(p.get("mode", "")).lower() == "shadow")
         n_off = sum(1 for p in pairs.values() if str(p.get("mode", "")).lower() == "off")
         body = (
-            f"⚙️ <b>v7.1 — AI Governor, Portfolio Caps &amp; Pairs</b>\n"
+            f"⚙️ <b>v7.2 — AI Governor, Portfolio Caps, Pairs &amp; Anomaly Radar</b>\n"
             f"• AI Risk Governor: <code>enabled={gov.get('enabled', True)}</code> | <code>mode={html.escape(str(gov.get('mode', 'shadow')))}</code> | <code>min_shadow_trades={gov.get('min_shadow_trades', 30)}</code>\n"
             f"• Portfolio Caps: <code>max_portfolio_risk_pct={r.get('max_portfolio_risk_pct', 6.0)}%</code> | <code>max_total_open_positions={r.get('max_total_open_positions', 2)}</code>\n"
+            f"• Anomaly Radar: <code>enabled={anom['enabled']}</code> | <code>1h≥{anom['min_1h_pct']}%</code> | <code>vol≥${anom['min_vol_24h_usd']/1e6:.1f}M</code> | <code>{anom['scan_interval_min']}m</code>\n"
             f"• Pair Registry: <b>{n_exec}</b> VST/LIVE | <b>{n_sh}</b> SHADOW | <b>{n_off}</b> OFF\n"
-            f"<i>Set keys: /set ai_gov_mode shadow | /set max_portfolio_risk_pct 6.0 | /pair set HYPE rr_fixed 1.8</i>"
+            f"<i>Set: /set anomaly_enabled true | /set anomaly_min_1h_pct 6.0 | /pair set HYPE rr_fixed 1.8</i>"
         )
-        rows = tabs + [[
-            {"text": "🌐 Open /pairs", "callback_data": "view:pairs"},
-            {"text": "🤖 Back to Status", "callback_data": "view:status"},
-        ]]
+        rows = tabs + [
+            [
+                {"text": "🌐 Open /pairs", "callback_data": "view:pairs"},
+                {"text": "🚨 Anomalies", "callback_data": "view:anomalies"},
+            ],
+            [{"text": "🤖 Back to Status", "callback_data": "view:status"}],
+        ]
     elif tab == "risk":
         body = (
             f"⚙️ <b>Risk, Sizing, Fees & Multi-Trade</b>\n"
@@ -1222,12 +1427,21 @@ def _blocked_view(config: dict) -> str:
     return "\n".join(lines)
 
 
-def _send_live_chart(config: dict, state: dict | None = None) -> None:
+def _send_live_chart(config: dict, state: dict | None = None, symbol: str | None = None) -> None:
     try:
-        sym = config.get("symbols", ["SOL-USDT"])[0]
+        sym = normalize_symbol(symbol) if symbol else config.get("symbols", ["SOL-USDT"])[0]
+        if symbol:
+            base_u = config.get("api", {}).get("bingx_base_url", "https://open-api.bingx.com")
+            vres = market_specs.validate_bingx_contract(sym, base_url=base_u)
+            if not vres.get("ok"):
+                send_telegram(
+                    f"❌ <b>{html.escape(sym)}</b> is not an active BingX perp contract: <code>{html.escape(str(vres.get('msg', 'unlisted')))}</code>",
+                    state=state,
+                )
+                return
         df15 = bingx_api.fetch_klines(sym, "15m", 250, config.get("api", {}))
         png = charting.render_chart_png(df15, sym, config, tracker.get_open_trades(sym))
-        send_photo(png, caption=f"📈 <b>{sym} 15m Live Chart</b>", state=state)
+        send_photo(png, caption=f"📈 <b>{html.escape(sym)} 15m Live Chart</b>", state=state)
     except Exception as e:
         send_telegram(f"⚠️ Chart error: <code>{html.escape(str(e))}</code>", state=state)
 
@@ -1498,6 +1712,45 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 _, info_msg = _start_radar_worker(config, state=state)
                 send_telegram(info_msg, state=state)
                 answer_callback(cb_id, "Radar started")
+            elif data == "view:anomalies":
+                txt, mk = _anomalies_view(config)
+                edit_telegram(msg_id, txt, mk)
+                answer_callback(cb_id, "Anomalies")
+            elif data == "anom:scan_now":
+                _, info_msg = _start_anomaly_sweep_worker(config, state=state, force_notify=True)
+                send_telegram(info_msg, state=state)
+                answer_callback(cb_id, "Anomaly sweep started")
+            elif data.startswith("anom:chart:"):
+                sym_c = normalize_symbol(data.split(":", 2)[2])
+                _send_live_chart(config, state=state, symbol=sym_c)
+                answer_callback(cb_id, f"Chart {sym_c}")
+            elif data.startswith("anom:test_ifvg:"):
+                sym_t = normalize_symbol(data.split(":", 2)[2])
+                _, info_msg = _start_pair_test_worker(
+                    sym_t, config, days=180, risk_pct=3.0, rr_fixed=1.6, mem_bars=0, strategy="early_ifvg", state=state
+                )
+                send_telegram(info_msg, state=state)
+                answer_callback(cb_id, f"IFVG test {sym_t}")
+            elif data.startswith("anom:add_shadow:"):
+                sym_s = normalize_symbol(data.split(":", 2)[2])
+                ok_s, chg_s, msg_s, mk_s = _register_pair_shadow(sym_s, config, strategy="early_ifvg")
+                if chg_s:
+                    config.setdefault("pairs", {}).setdefault(sym_s, {})["params"] = {
+                        "entry_mode": "maker_retest",
+                        "retest_ttl_bars": 2,
+                        "time_stop_bars": 6,
+                        "rr_fixed": 1.6,
+                        "max_fee_to_r_pct": 0.10,
+                        "risk_pct": 3.0,
+                    }
+                    config_changed = True
+                send_telegram(msg_s, reply_markup=mk_s, state=state)
+                answer_callback(cb_id, f"Shadow {sym_s}" if ok_s else "Rejected")
+            elif data.startswith("anom:mute:"):
+                sym_m = normalize_symbol(data.split(":", 2)[2])
+                anomaly_radar.mute_symbol(sym_m, hours=24.0)
+                send_telegram(f"🔇 Muted <b>{html.escape(sym_m)}</b> in Anomaly Radar for <b>24h</b>.", state=state)
+                answer_callback(cb_id, f"Muted {sym_m} 24h")
             elif data.startswith("radar:research:"):
                 sym_r = data.split(":", 2)[2]
                 _, info_msg = _start_pair_research_worker(sym_r, config, state=state)
@@ -1574,6 +1827,33 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
         elif cmd == "/radar":
             _, info_msg = _start_radar_worker(config, state=state)
             send_telegram(info_msg, state=state)
+        elif cmd == "/scan":
+            raw_sym = parts[1] if len(parts) >= 2 else ""
+            _, info_msg = _start_scan_worker(raw_sym, config, state=state)
+            send_telegram(info_msg, state=state)
+        elif cmd == "/anomalies":
+            sub_a = parts[1].lower() if len(parts) >= 2 else ""
+            if sub_a == "now":
+                _, info_msg = _start_anomaly_sweep_worker(config, state=state, force_notify=True)
+                send_telegram(info_msg, state=state)
+            elif sub_a in ("on", "off"):
+                config.setdefault("anomaly_radar", {})["enabled"] = (sub_a == "on")
+                config_changed = True
+                txt, mk = _anomalies_view(config, notice=f"✅ Anomaly Radar turned <b>{sub_a.upper()}</b>.")
+                send_telegram(txt, mk, state=state)
+            elif sub_a == "mute" and len(parts) >= 3:
+                sym_m = normalize_symbol(parts[2])
+                anomaly_radar.mute_symbol(sym_m, hours=24.0)
+                txt, mk = _anomalies_view(config, notice=f"🔇 Muted <b>{html.escape(sym_m)}</b> for 24h.")
+                send_telegram(txt, mk, state=state)
+            elif sub_a == "unmute" and len(parts) >= 3:
+                sym_u = normalize_symbol(parts[2])
+                anomaly_radar.unmute_symbol(sym_u)
+                txt, mk = _anomalies_view(config, notice=f"🔔 Unmuted <b>{html.escape(sym_u)}</b>.")
+                send_telegram(txt, mk, state=state)
+            else:
+                txt, mk = _anomalies_view(config)
+                send_telegram(txt, mk, state=state)
         elif cmd == "/pairs":
             txt, mk = _pairs_view(config, state)
             send_telegram(txt, mk, state=state)
@@ -1701,7 +1981,8 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
             txt, mk = _config_view(config, "triggers")
             send_telegram(txt, mk, state=state)
         elif cmd == "/chart":
-            _send_live_chart(config, state)
+            chart_sym = parts[1] if len(parts) >= 2 else None
+            _send_live_chart(config, state, symbol=chart_sym)
         elif cmd == "/perf":
             mf = parts[1].lower() if len(parts) >= 2 and parts[1].lower() in MODE_FILTERS else "all"
             txt, mk = _perf_view(config, mf)
@@ -1773,6 +2054,11 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     "• <code>/pair set &lt;sym&gt; &lt;strategy|entry_mode|risk_pct|rr_fixed|time_stop_bars|retest_ttl_bars|max_fee_to_r_pct&gt; &lt;val&gt;</code>",
                     "• <code>/pair test &lt;sym&gt; [strategy=...] [days=150] [risk=3.0] [rr=2.0] [mem=0]</code>",
                     "• <code>/pair research &lt;sym&gt; [days=180]</code> | <code>/pair mode &lt;sym&gt; &lt;off|shadow|vst|live&gt;</code>",
+                    "",
+                    "🚨 <b>Radar &amp; QoL Commands:</b>",
+                    "• <code>/scan &lt;sym&gt;</code> — Stage-2 tape + RSS + AI trade dossier",
+                    "• <code>/anomalies [now|on|off|mute &lt;sym&gt;|unmute &lt;sym&gt;]</code>",
+                    "• <code>/chart [sym]</code> — Live 15m chart for any BingX perp",
                 ]
             )
             send_telegram("\n".join(lines), state=state)
