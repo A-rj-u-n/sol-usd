@@ -21,9 +21,11 @@ import charting
 import execution
 import intel_feed
 import market_specs
+import onboard_lab
 import pair_radar
 import state_io
 import strategies
+import strategy_registry
 import sweep
 import tracker
 
@@ -152,6 +154,7 @@ BOT_COMMANDS = [
     {"command": "config", "description": "Interactive settings, v7 AI/pairs & 9 strategies"},
     {"command": "chart", "description": "Live 15m chart for any BingX perp (/chart [SYM])"},
     {"command": "replay", "description": "Annotated trade replay PNG (/replay [TRADE_ID|latest])"},
+    {"command": "onboard", "description": "Fit-to-microstructure lab (/onboard <SYM> [days] [spot])"},
     {"command": "undo", "description": "Restore previous config.json snapshot"},
     {"command": "perf", "description": "Live P&L, WR & PF (/perf vst | paper | all)"},
     {"command": "strategies", "description": "Per-strategy performance (/strategies vst | paper)"},
@@ -774,8 +777,9 @@ def normalize_symbol(raw: str) -> str:
 
 
 _PAIR_PARAM_SCHEMA = {
-    "strategy":         ("root", str, lambda x: x in strategies.STRATEGY_REGISTRY, "v6.1|early_ifvg|squeeze_ignition|two_brain"),
-    "exec_tf":          ("root", str, lambda x: x in ("15m", "1h"), "15m|1h"),
+    "strategy":         ("root", str, lambda x: strategy_registry.is_registered_strategy(x), "registered core/custom strategy"),
+    "exec_tf":          ("root", str, lambda x: x in ("15m", "1h", "4h"), "15m|1h|4h"),
+    "market":           ("root", str, lambda x: x in ("perp", "spot"), "perp|spot"),
     "entry_mode":       ("params", str, lambda x: x in ("taker", "maker_retest"), "taker|maker_retest"),
     "risk_pct":         ("params", float, lambda x: 0.5 <= x <= 5.0, "0.5..5.0"),
     "rr_fixed":         ("params", float, lambda x: 1.0 <= x <= 4.0, "1.0..4.0"),
@@ -932,6 +936,56 @@ _SCAN_STATE: dict = {"running": False, "symbol": "", "thread": None}
 _ANOMALY_LOCK = threading.Lock()
 _ANOMALY_STATE: dict = {"running": False, "last_trigger_ts": 0.0, "thread": None}
 
+_ONBOARD_LOCK = threading.Lock()
+_ONBOARD_STATE: dict = {"running": False, "symbol": "", "thread": None, "blueprints": {}}
+
+
+def _start_onboard_worker(
+    raw_symbol: str,
+    config: dict,
+    days: int = 180,
+    market: str = "perp",
+    state: dict | None = None,
+) -> tuple[bool, str]:
+    """Runs read-only 3-stage /onboard lab strictly serialized under _ONBOARD_LOCK (1GB VM safe)."""
+    sym_u = normalize_symbol(raw_symbol)
+    if not sym_u:
+        return False, "❌ Usage: /onboard &lt;SYMBOL&gt; [days=180] [spot]"
+    mkt = "spot" if str(market).lower() == "spot" else "perp"
+    if not _ONBOARD_LOCK.acquire(blocking=False):
+        cur_s = html.escape(str(_ONBOARD_STATE.get("symbol") or "another symbol"))
+        return False, f"⏳ An /onboard lab run is already active (<code>{cur_s}</code>). Wait for it to finish (1-worker VM safety lock)."
+    _ONBOARD_STATE["running"] = True
+    _ONBOARD_STATE["symbol"] = sym_u
+
+    def _worker() -> None:
+        try:
+            rep = onboard_lab.run_onboard(sym_u, days=int(days), market=mkt, cfg=config)
+            bp = rep.best_blueprint or {}
+            bp_key = f"{rep.symbol}:{rep.market}"
+            if bp:
+                _ONBOARD_STATE.setdefault("blueprints", {})[bp_key] = copy.deepcopy(bp)
+            txt = onboard_lab.format_onboard_html(rep)
+            kb_rows: list[list[dict]] = []
+            if bp:
+                kb_rows.append([{"text": "👁 Deploy Best to SHADOW", "callback_data": f"onb:deploy:{rep.symbol}:{rep.market}"}])
+            kb_rows.append([
+                {"text": "📊 Chart", "callback_data": f"anom:chart:{rep.symbol}"},
+                {"text": "🔍 /scan Dossier", "callback_data": f"onb:scan:{rep.symbol}"},
+            ])
+            send_telegram(txt, reply_markup={"inline_keyboard": kb_rows}, state=state)
+        except Exception as e:
+            send_telegram(f"⚠️ <b>/onboard Failed — {html.escape(sym_u)}</b>\n<code>{html.escape(str(e))}</code>", state=state)
+        finally:
+            _ONBOARD_STATE["running"] = False
+            _ONBOARD_STATE["symbol"] = ""
+            _ONBOARD_LOCK.release()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    _ONBOARD_STATE["thread"] = t
+    t.start()
+    return True, f"🧪 Started {days}d <b>/onboard</b> lab for <b>{html.escape(sym_u)}</b> (<code>{mkt.upper()}</code>) in background..."
+
 
 def _anomaly_action_keyboard(symbol: str) -> dict:
     sym_u = normalize_symbol(symbol)
@@ -942,7 +996,10 @@ def _anomaly_action_keyboard(symbol: str) -> dict:
                 {"text": "🧪 Test IFVG", "callback_data": f"anom:test_ifvg:{sym_u}"},
             ],
             [
+                {"text": "🧪 Onboard Matrix", "callback_data": f"onb:run:{sym_u}"},
                 {"text": "👁 Add Shadow", "callback_data": f"anom:add_shadow:{sym_u}"},
+            ],
+            [
                 {"text": "🔇 Mute 24h", "callback_data": f"anom:mute:{sym_u}"},
             ],
         ]
@@ -2009,6 +2066,40 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     config_changed = True
                 send_telegram(msg_s, reply_markup=mk_s, state=state)
                 answer_callback(cb_id, f"Shadow {sym_s}" if ok_s else "Rejected")
+            elif data.startswith("onb:run:"):
+                sym_o = normalize_symbol(data.split(":", 2)[2])
+                _, info_msg = _start_onboard_worker(sym_o, config, days=180, market="perp", state=state)
+                send_telegram(info_msg, state=state)
+                answer_callback(cb_id, f"Onboard {sym_o}")
+            elif data.startswith("onb:scan:"):
+                sym_sc = normalize_symbol(data.split(":", 2)[2])
+                _, info_msg = _start_scan_worker(sym_sc, config, state=state)
+                send_telegram(info_msg, state=state)
+                answer_callback(cb_id, f"Scan {sym_sc}")
+            elif data.startswith("onb:deploy:"):
+                segs = data.split(":")
+                sym_d = normalize_symbol(segs[2]) if len(segs) >= 3 else ""
+                mkt_d = segs[3].lower() if len(segs) >= 4 else "perp"
+                bp = (_ONBOARD_STATE.get("blueprints") or {}).get(f"{sym_d}:{mkt_d}")
+                if not bp:
+                    send_telegram(f"⚠️ No cached /onboard blueprint found for <b>{html.escape(sym_d)}</b> ({mkt_d}). Re-run <code>/onboard {html.escape(sym_d)}</code>.", state=state)
+                    answer_callback(cb_id, "Blueprint expired")
+                else:
+                    _snapshot_cfg(config, f"onb_deploy_{sym_d}")
+                    pairs_map = tracker.get_configured_pairs(config)
+                    pairs_sec = config.setdefault("pairs", {k: dict(v) for k, v in pairs_map.items()})
+                    bp_copy = copy.deepcopy(bp)
+                    bp_copy["mode"] = "shadow"  # Always deploy safely into SHADOW first
+                    pairs_sec[sym_d] = bp_copy
+                    state_io.atomic_write_json(_CONFIG_FILE, config)
+                    config_changed = True
+                    send_telegram(
+                        f"👁 <b>Deployed {html.escape(sym_d)} to SHADOW</b>\n"
+                        f"• Strategy: <code>{html.escape(str(bp_copy.get('strategy')))}</code> | TF: <code>{html.escape(str(bp_copy.get('exec_tf')))}</code> | Market: <code>{html.escape(str(bp_copy.get('market')))}</code>\n"
+                        f"<i>Previous config saved — use /undo to revert anytime.</i>",
+                        state=state,
+                    )
+                    answer_callback(cb_id, f"Deployed {sym_d} SHADOW")
             elif data.startswith("anom:mute:"):
                 sym_m = normalize_symbol(data.split(":", 2)[2])
                 anomaly_radar.mute_symbol(sym_m, hours=24.0)
@@ -2109,6 +2200,23 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
             send_telegram(info_msg, state=state)
         elif cmd == "/radar":
             _, info_msg = _start_radar_worker(config, state=state)
+            send_telegram(info_msg, state=state)
+        elif cmd == "/onboard":
+            raw_sym = parts[1] if len(parts) >= 2 else ""
+            o_days = 180
+            o_mkt = "perp"
+            for tok in parts[2:]:
+                tl = tok.lower().strip()
+                if tl == "spot":
+                    o_mkt = "spot"
+                elif tl.startswith("days="):
+                    try:
+                        o_days = max(60, min(730, int(tl.split("=", 1)[1])))
+                    except ValueError:
+                        pass
+                elif tl.isdigit():
+                    o_days = max(60, min(730, int(tl)))
+            _, info_msg = _start_onboard_worker(raw_sym, config, days=o_days, market=o_mkt, state=state)
             send_telegram(info_msg, state=state)
         elif cmd == "/scan":
             raw_sym = parts[1] if len(parts) >= 2 else ""
@@ -2375,6 +2483,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     "• <code>/anomalies [now|on|off|mute &lt;sym&gt;|unmute &lt;sym&gt;]</code>",
                     "• <code>/chart [sym]</code> — Live 15m chart for any BingX perp",
                     "• <code>/replay [trade_id|latest]</code> — Annotated entry/SL/TP/exit replay PNG",
+                    "• <code>/onboard &lt;sym&gt; [days=180] [spot]</code> — Read-only microstructure lab &amp; SHADOW blueprint",
                     "• <code>/undo</code> — Restore previous config.json snapshot (last 5 kept)",
                     "• <code>/status [sym]</code> — Portfolio overview or single-pair deep dive",
                 ]

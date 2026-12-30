@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import indicators
 
-STRATEGY_REGISTRY = ("v6.1", "early_ifvg", "squeeze_ignition", "two_brain")
+STRATEGY_REGISTRY = ("v6.1", "early_ifvg", "squeeze_ignition", "two_brain", "donchian_trend")
 
 
 def resolve_strategy_name(config: dict) -> str:

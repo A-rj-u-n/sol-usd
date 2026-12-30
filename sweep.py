@@ -12,6 +12,7 @@ import backtester
 import bingx_api
 import market_specs
 import strategies
+import strategy_registry
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -179,6 +180,14 @@ def load_dataset(config: dict, days: int, need_btc: bool, refresh: bool, exec_tf
     btc_sym = config.get("btc_symbol", "BTC-USDT")
     api_cfg = config.get("api", {})
     tf = str(exec_tf or config.get("exec_tf") or config.get("strategy", {}).get("exec_tf") or "15m").lower().strip()
+
+    if tf == "4h":
+        bars_entry = days * 6 + 250    # 4h warmup for EMA200
+        bars_htf = days * 1 + 250      # 1d warmup for EMA200
+        df_entry = _load_or_fetch(sym, "4h", bars_entry, days, api_cfg, refresh)
+        df_htf = _load_or_fetch(sym, "1d", bars_htf, days, api_cfg, refresh)
+        df_btc = _load_or_fetch(btc_sym, "1d", bars_htf, days, api_cfg, refresh) if need_btc else None
+        return df_entry, df_htf, df_htf, df_btc
 
     if tf == "1h":
         bars_entry = days * 24 + 250
@@ -981,7 +990,7 @@ def run_screen_matrix(
 
     clean_syms = [s.strip().upper() for s in symbols if str(s).strip()]
     clean_strats = [s.strip().lower() for s in strategies_list if str(s).strip()]
-    clean_tfs = [t.strip().lower() for t in tfs if str(t).strip() in ("15m", "1h")]
+    clean_tfs = [t.strip().lower() for t in tfs if str(t).strip() in ("15m", "1h", "4h")]
 
     print(
         f"\n=== MULTI-STRATEGY / MULTI-TF MATRIX ({len(clean_syms)} syms x {clean_tfs} x {clean_strats} | "
@@ -999,7 +1008,7 @@ def run_screen_matrix(
             try:
                 full_data = load_dataset(data_cfg, days=days, need_btc=False, refresh=refresh, exec_tf=tf)
                 df_e, df_h1, df_h2, _ = full_data
-                bars_per_day = 24.0 if tf == "1h" else 96.0
+                bars_per_day = 6.0 if tf == "4h" else (24.0 if tf == "1h" else 96.0)
                 eff_days = max(1, int(round(len(df_e) / bars_per_day)))
                 windows = _build_wf_windows(df_e, df_h1, df_h2, None, n_windows=wf_windows, is_oos_ratio=wf_ratio, wf_type=wf_type)
             except (Exception, SystemExit) as e:
@@ -1017,7 +1026,11 @@ def run_screen_matrix(
                 cfg = copy.deepcopy(base_cfg)
                 cfg["symbols"] = [sym]
                 cfg["exec_tf"] = tf
-                cfg["timeframes"] = {"entry": "1h", "htf_1": "4h", "htf_2": "1d"} if tf == "1h" else {"entry": "15m", "htf_1": "1h", "htf_2": "4h"}
+                cfg["timeframes"] = (
+                    {"entry": "4h", "htf_1": "1d", "htf_2": "1d"}
+                    if tf == "4h"
+                    else ({"entry": "1h", "htf_1": "4h", "htf_2": "1d"} if tf == "1h" else {"entry": "15m", "htf_1": "1h", "htf_2": "4h"})
+                )
                 cfg.setdefault("risk", {})["sizing_mode"] = "percent"
                 cfg["risk"]["risk_pct"] = 3.0
                 cfg["risk"]["maker_tp"] = True
@@ -1095,7 +1108,7 @@ def run_screen_matrix(
                     "n_windows": len(windows), "min_window_pf": round(min_win_pf if windows else 0.0, 2),
                     "worst_eq_dd_pct": round(worst_eq_dd, 1), "fee_pct_gross": round(fee_pct_gr, 1),
                 }
-                passed, failed_gates, gate_map = pair_radar.check_promotion_gates(metrics, days=eff_days)
+                passed, failed_gates, gate_map = pair_radar.check_promotion_gates(metrics, days=eff_days, exec_tf=tf)
                 if passed:
                     verdict = "PASS"
                 else:
@@ -1139,13 +1152,14 @@ def run_screen_matrix(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="SOL-MTF Multi-Config Backtester & Rolling Walk-Forward Engine")
-    parser.add_argument("--mode", choices=["presets", "grid", "compare", "wf", "ablation", "screen-ifvg", "screen-matrix"], default="presets")
+    parser.add_argument("--mode", choices=["presets", "grid", "compare", "wf", "ablation", "screen-ifvg", "screen-matrix", "onboard"], default="presets")
+    parser.add_argument("--market", choices=["perp", "spot"], default="perp", help="Market type for --mode onboard")
     parser.add_argument("--symbols", type=str, default="", help="Comma-separated symbols for screen-ifvg / screen-matrix")
-    parser.add_argument("--strategies", type=str, default="early_ifvg,squeeze_ignition,v6.1,two_brain", help="Comma-separated strategies for --mode screen-matrix")
+    parser.add_argument("--strategies", type=str, default="early_ifvg,squeeze_ignition,v6.1,two_brain,donchian_trend", help="Comma-separated strategies for --mode screen-matrix")
     parser.add_argument("--tfs", type=str, default="15m,1h", help="Comma-separated execution timeframes for --mode screen-matrix")
     parser.add_argument("--from-radar", action="store_true", help="Pull eligible crypto pairs from pair_radar.scan_universe() for --mode screen-ifvg")
-    parser.add_argument("--days", type=int, default=90, help="Historical days to fetch/cache (e.g., 60, 90, 150)")
-    parser.add_argument("--strategy", choices=["", "v6.1", "early_ifvg", "squeeze_ignition", "two_brain"], default="")
+    parser.add_argument("--days", type=int, default=90, help="Historical days to fetch/cache (e.g., 60, 90, 150, 365)")
+    parser.add_argument("--strategy", type=str, default="")
     parser.add_argument("--early-brain", choices=["early_ifvg", "squeeze_ignition"], default="early_ifvg")
     parser.add_argument("--entry-mode", choices=["", "taker", "maker_retest"], default="")
     parser.add_argument("--split", type=float, default=0.7, help="Single IS split ratio for presets/grid/compare")
@@ -1182,6 +1196,21 @@ def main() -> None:
     spec = market_specs.get_contract_spec(sym, refresh=args.refresh)
     comm = market_specs.get_live_commission_rates(base_cfg.get("execution", {}).get("mode", "live"), refresh=args.refresh)
     print(f"[SPEC] {sym} | mintick={spec['mintick']} | min_qty={spec['min_qty']} | fees ({comm['source']}): taker {comm['taker_pct']:.4f}% / maker {comm['maker_pct']:.4f}%")
+
+    if args.mode == "onboard":
+        import onboard_lab
+        rep = onboard_lab.run_onboard(
+            symbol=sym,
+            days=args.days,
+            market=args.market,
+            cfg=base_cfg,
+            wf_windows=args.wf_windows,
+            wf_ratio=args.wf_ratio,
+            wf_type=args.wf_type,
+            refresh=args.refresh,
+        )
+        print(onboard_lab.format_onboard_text(rep))
+        return
 
     if args.mode == "screen-matrix":
         syms = [s.strip().upper() for s in args.symbols.split(",") if s.strip()] if args.symbols else [sym]

@@ -552,13 +552,20 @@ def propose_pair_grid(
     return payload
 
 
-def check_promotion_gates(metrics: dict, days: int = 180) -> tuple[bool, list[str], dict]:
+def check_promotion_gates(
+    metrics: dict,
+    days: int = 180,
+    exec_tf: str | None = None,
+) -> tuple[bool, list[str], dict]:
     """
     Enforces the 5 mechanical promotion gates:
       1. Stitched OOS PF >= 1.25
       2. Profitable windows >= 4/5 (or 3/5 with min_window_pf >= 0.70)
       3. Worst-window Floating EqDD <= 25.0%
-      4. OOS trades >= 40 (or >= 25 when days <= 90)
+      4. OOS trades >= TF-aware floor:
+         - 15m (or default): >= 40 (or >= 25 when days <= 90)
+         - 1h: >= 25
+         - 4h: >= 15
       5. Total fees < 35.0% of gross pre-fee profit
     """
     oos_pf = float(metrics.get("stitched_oos_pf", 0.0))
@@ -568,7 +575,13 @@ def check_promotion_gates(metrics: dict, days: int = 180) -> tuple[bool, list[st
     worst_eq_dd = float(metrics.get("worst_eq_dd_pct", 100.0))
     oos_trades = int(metrics.get("oos_trades", 0))
     fee_pct_gross = float(metrics.get("fee_pct_gross", 999.0))
-    min_trades_req = 25 if days <= 90 else 40
+    tf_l = str(exec_tf or metrics.get("tf") or "").lower().strip()
+    if tf_l == "4h":
+        min_trades_req = 15
+    elif tf_l == "1h":
+        min_trades_req = 25
+    else:
+        min_trades_req = 25 if days <= 90 else 40
 
     g1 = oos_pf >= 1.25
     g2 = (prof_w >= 4) or (n_win >= 5 and prof_w >= 3 and min_win_pf >= 0.70)

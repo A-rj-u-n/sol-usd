@@ -20,6 +20,7 @@ import market_specs
 import regime
 import state_io
 import strategies
+import strategy_registry
 import telegram_bot
 import tracker
 
@@ -676,12 +677,23 @@ def run_once(now_utc=None) -> None:
         pair_shock = pair_cfg.get("shock_and_ai", {})
         pair_exec = pair_cfg.get("execution", {})
         pair_tf = str(pair_cfg.get("exec_tf") or "15m").lower()
-        pair_tfs = pair_cfg.get("timeframes", tf_cfg)
-        pair_bar_ms = 3_600_000 if pair_tf == "1h" else 900_000
-        if pair_tf == "1h" and now_dt.minute >= 15:
-            continue
+        pair_market = str(pair_info.get("market") or pair_cfg.get("market") or "perp").lower()
+        if pair_tf == "4h":
+            pair_tfs = {"entry": "4h", "htf_1": "1d", "htf_2": "1d"}
+            pair_bar_ms = 14_400_000
+            if (now_dt.hour % 4) != 0 or now_dt.minute >= 15:
+                continue
+        elif pair_tf == "1h":
+            pair_tfs = pair_cfg.get("timeframes", {"entry": "1h", "htf_1": "4h", "htf_2": "1d"})
+            pair_bar_ms = 3_600_000
+            if now_dt.minute >= 15:
+                continue
+        else:
+            pair_tfs = pair_cfg.get("timeframes", tf_cfg)
+            pair_bar_ms = 900_000
         pair_state = _get_pair_state(state, symbol, primary_symbol)
-        is_shadow_pair = pair_mode == "shadow"
+        # Spot OCO execution lands in v8.0 Phase 4 — force SHADOW mode safely for spot pairs
+        is_shadow_pair = (pair_mode == "shadow") or (pair_market == "spot")
 
         if pair_risk.get("use_live_commission_rate", True):
             live_comm = market_specs.get_live_commission_rates(pair_exec.get("mode", "live"))
@@ -737,7 +749,12 @@ def run_once(now_utc=None) -> None:
         reg_cfg = pair_cfg.get("regime", {})
         chop_mode = reg_cfg.get("chop_mode", "off")
         prev_regime = pair_state.get("regime_state", "TREND")
-        reg_df = df_1h if pair_tf == "1h" else df_4h
+        if pair_tf == "4h":
+            reg_df = df_15m
+        elif pair_tf == "1h":
+            reg_df = df_1h
+        else:
+            reg_df = df_4h
         reg_series = regime.compute_4h_regime_series(reg_df, reg_cfg)
         cur_regime = str(reg_series["state"][-1]) if len(reg_series["state"]) else "TREND"
         raw_adx4 = float(reg_series["adx"][-1]) if len(reg_series["adx"]) else 0.0
@@ -786,13 +803,19 @@ def run_once(now_utc=None) -> None:
         state.setdefault("last_scanned_bar_ts", {})[scan_key] = bar_ts
         save_json(STATE_FILE, state)
 
-        if is_pure_early or (pair_strat_name == "two_brain" and cur_regime == "CHOP"):
-            res = strategies.evaluate_early_bar(
-                symbol, df_15m, cur_regime, pair_cfg, state["equity"], pair_state,
-                df_btc_15m=df_btc_15m if pair_tf == "15m" else None,
-            )
-        else:
-            res = indicators.evaluate_bar(df_15m, ctx1, ctx2, btc_dir, pair_cfg, state["equity"], pair_state)
+        res = strategy_registry.evaluate_registered_strategy(
+            pair_strat_name,
+            symbol,
+            df_15m,
+            ctx1,
+            ctx2,
+            btc_dir,
+            pair_cfg,
+            state["equity"],
+            pair_state,
+            cur_regime=cur_regime,
+            df_btc_15m=df_btc_15m if pair_tf == "15m" else None,
+        )
         ctx = res["context"]
         ctx["exec_tf"] = pair_tf
         ctx["regime_state"] = cur_regime
@@ -1044,7 +1067,7 @@ if __name__ == "__main__":
         if "--once" in sys.argv:
             run_once()
         else:
-            print("Started SOL-MTF v7.4 Scanner + Execution + Watchdog...")
+            print("Started SOL-MTF v8.0-p1 Scanner + Execution + Watchdog...")
             telegram_bot.register_commands()
             next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
             next_prox = time.time() + 30

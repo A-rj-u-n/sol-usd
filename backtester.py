@@ -4,6 +4,7 @@ import indicators
 import market_specs
 import regime
 import strategies
+import strategy_registry
 
 
 def _align_htf(ts_15m: np.ndarray, htf_df: pd.DataFrame, htf_bar_ms: int, entry_bar_ms: int = 900_000) -> list[dict]:
@@ -70,7 +71,11 @@ def run_backtest(
 
     htf_fast, htf_slow = strat.get("htf_fast", 20), strat.get("htf_slow", 50)
     exec_tf = str(config.get("exec_tf") or strat.get("exec_tf") or "15m").lower().strip()
-    if exec_tf == "1h":
+    if exec_tf == "4h":
+        entry_bar_ms, htf1_bar_ms, htf2_bar_ms, btc_bar_ms, reg_bar_ms = (
+            14_400_000, 86_400_000, 86_400_000, 86_400_000, 14_400_000
+        )
+    elif exec_tf == "1h":
         entry_bar_ms, htf1_bar_ms, htf2_bar_ms, btc_bar_ms, reg_bar_ms = (
             3_600_000, 14_400_000, 86_400_000, 14_400_000, 14_400_000
         )
@@ -92,12 +97,18 @@ def run_backtest(
     chop_mode = reg_cfg.get("chop_mode", "off")  # "off" | "pause" | "half_size" | "profile"
     chop_risk_mult = float(reg_cfg.get("chop_risk_mult", 0.5))
     chop_overrides = reg_cfg.get("chop_overrides", {})
-    df_reg_4h = df_1h if (exec_tf == "1h" and df_1h is not None and not df_1h.empty) else df_4h
-    if exec_tf == "1h":
+    if exec_tf == "4h":
+        df_reg_4h = df_15m
+        reg_states, _, _ = regime.align_regime_to_15m(
+            ts_15m, df_reg_4h, reg_cfg, bar_15m_ms=entry_bar_ms, bar_4h_ms=reg_bar_ms
+        )
+    elif exec_tf == "1h":
+        df_reg_4h = df_1h if (df_1h is not None and not df_1h.empty) else df_4h
         reg_states, _, _ = regime.align_regime_to_15m(
             ts_15m, df_reg_4h, reg_cfg, bar_15m_ms=entry_bar_ms, bar_4h_ms=reg_bar_ms
         )
     else:
+        df_reg_4h = df_4h
         reg_states, _, _ = regime.align_regime_to_15m(ts_15m, df_reg_4h, reg_cfg)
 
     # Dynamic BingX contract specs & live API commission rates
@@ -244,6 +255,24 @@ def run_backtest(
                 symbol=sym,
                 btc_symbol=config.get("btc_symbol", "BTC-USDT"),
             )
+    elif strat_name != "v6.1":
+        # Track-1 donchian_trend & Track-2 custom plugins from strategy_registry
+        meta = strategy_registry.get_strategy_meta(strat_name)
+        merged_p = dict(meta.get("default_params") or {})
+        merged_p.update({k: v for k, v in strat.items() if k != "name"})
+        merged_p.update(ec_cfg)
+        htf_bias = np.array([int(x.get("dir", 0)) for x in ctx2_list], dtype=np.int64)
+        if not np.any(htf_bias):
+            htf_bias = np.array([int(x.get("dir", 0)) for x in ctx1_list], dtype=np.int64)
+        ec_signals = strategy_registry.generate_strategy_signals_for_backtest(
+            strat_name,
+            df_15m,
+            params=merged_p,
+            htf_bias=htf_bias,
+            taker_fee_pct=taker_fee_pct,
+            maker_fee_pct=maker_fee_pct,
+            maker_tp=maker_tp,
+        )
 
     def _compute_qty(dist_val: float, px_val: float, is_rev_flag: bool, reg_mult: float) -> float:
         if sizing_mode == "percent":
@@ -490,9 +519,7 @@ def run_backtest(
 
         if strat_name == "v6.1":
             run_v61, run_ec = True, False
-        elif strat_name in ("early_ifvg", "squeeze_ignition"):
-            run_v61, run_ec = False, True
-        else:  # two_brain: v6.1 in 4h TREND, Early Catcher in 4h CHOP
+        elif strat_name == "two_brain":  # v6.1 in 4h TREND, Early Catcher in 4h CHOP
             if reg_states[i] == "TREND":
                 run_v61, run_ec = True, False
                 if pending_ec is not None:
@@ -500,6 +527,8 @@ def run_backtest(
             else:
                 run_v61, run_ec = False, True
                 mem["LONG"] = mem["SHORT"] = None
+        else:
+            run_v61, run_ec = False, True
 
         if run_ec and ec_signals is not None:
             ec_sig = ec_signals[i]
