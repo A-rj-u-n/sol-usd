@@ -35,14 +35,20 @@ def fetch_klines(
     params = {"symbol": symbol, "interval": interval, "limit": limit}
 
     df = pd.DataFrame()
-    for attempt in range(max_retries):
+    total_attempts = max(1, int(max_retries))
+    transient_backoffs = (1.5, 3.0)
+    for attempt in range(total_attempts):
+        backoff = transient_backoffs[attempt] if attempt < len(transient_backoffs) else float(min(6.0, 2 * (attempt + 1)))
         try:
             r = requests.get(url, params=params, timeout=timeout_sec)
             r.raise_for_status()
             j = r.json()
-            if int(j.get("code", 0) or 0) != 0:
-                print(f"[BINGX KLINES ERR] {symbol} {interval} code={j.get('code')} msg={j.get('msg')}")
-                time.sleep(2 * (attempt + 1))
+            code = int(j.get("code", 0) or 0)
+            if code != 0:
+                tag = "transient 109500" if code == 109500 else f"code={code}"
+                print(f"[BINGX KLINES ERR] {symbol} {interval} attempt {attempt + 1}/{total_attempts} ({tag}) msg={j.get('msg')}")
+                if attempt + 1 < total_attempts:
+                    time.sleep(backoff)
                 continue
             raw = j.get("data", [])
             if isinstance(raw, list) and raw:
@@ -50,10 +56,11 @@ def fetch_klines(
                 if not df_cand.empty:
                     df = df_cand
                     break
-            print(f"[BINGX KLINES ERR] {symbol} {interval} attempt {attempt + 1}: empty or malformed data")
+            print(f"[BINGX KLINES ERR] {symbol} {interval} attempt {attempt + 1}/{total_attempts}: empty or malformed data")
         except Exception as e:
-            print(f"[BINGX KLINES ERR] {symbol} {interval} attempt {attempt + 1}: {e}")
-        time.sleep(2 * (attempt + 1))
+            print(f"[BINGX KLINES ERR] {symbol} {interval} attempt {attempt + 1}/{total_attempts}: {e}")
+        if attempt + 1 < total_attempts:
+            time.sleep(backoff)
 
     if df.empty:
         raise ValueError(f"Empty or malformed klines returned for {symbol} {interval}")

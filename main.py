@@ -25,6 +25,7 @@ import tracker
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+CONFIG_EXAMPLE_FILE = os.path.join(BASE_DIR, "config.example.json")
 STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
 LOCK_FILE = os.path.join(BASE_DIR, ".bot.lock")
 
@@ -37,7 +38,133 @@ def save_json(path: str, data: dict) -> None:
     state_io.atomic_write_json(path, data)
 
 
-def load_state(initial_capital: float = 50.0, notify_heartbeat: bool = True) -> dict:
+def _load_config() -> dict:
+    cfg, added = state_io.load_and_merge_config(CONFIG_FILE, CONFIG_EXAMPLE_FILE)
+    if added:
+        print(f"[CONFIG] Merged missing default keys from config.example.json: {', '.join(added)}")
+    return cfg
+
+
+def _default_pair_state(seed_legacy: dict | None = None) -> dict:
+    src = seed_legacy or {}
+    return {
+        "consecutive_losses": int(src.get("consecutive_losses", 0) or 0),
+        "anti_tilt_active": bool(src.get("anti_tilt_active", False)),
+        "last_exit_ts": int(src.get("last_exit_ts", 0) or 0),
+        "last_exit_side": src.get("last_exit_side"),
+        "last_was_loss": bool(src.get("last_was_loss", False)),
+        "losses_today": int(src.get("losses_today", 0) or 0),
+        "alerts_today": int(src.get("alerts_today", 0) or 0),
+        "trigger_mem": dict(src.get("trigger_mem") or {"LONG": None, "SHORT": None}),
+        "regime_state": str(src.get("regime_state", "TREND") or "TREND"),
+        "regime_risk_mult": float(src.get("regime_risk_mult", 1.0) or 1.0),
+        "last_shock_bar_ts": int(src.get("last_shock_bar_ts", 0) or 0),
+        "shock_pause_until_ts": int(src.get("shock_pause_until_ts", 0) or 0),
+        "shock_allow_sw": bool(src.get("shock_allow_sw", False)),
+        "last_context": dict(src.get("last_context") or {}),
+        "last_scanned_bar_ts": dict(src.get("last_scanned_bar_ts") or {}) if isinstance(src.get("last_scanned_bar_ts"), dict) else {},
+    }
+
+
+def _migrate_pair_states(st: dict, primary_symbol: str = "SOL-USDT", symbols: list[str] | None = None) -> bool:
+    """One-time safe initialization/migration of strictly isolated per-pair states."""
+    changed = False
+    p_states = st.get("pair_states")
+    if not isinstance(p_states, dict):
+        p_states = {}
+        st["pair_states"] = p_states
+        changed = True
+    legacy_scan_map = st.get("last_scanned_bar_ts") if isinstance(st.get("last_scanned_bar_ts"), dict) else {}
+    sym_list = list(symbols or [])
+    if primary_symbol and primary_symbol not in sym_list:
+        sym_list.insert(0, primary_symbol)
+    for sym in set(list(p_states.keys()) + sym_list):
+        sym_u = str(sym).upper().strip()
+        if not sym_u:
+            continue
+        if sym_u not in p_states or not isinstance(p_states.get(sym_u), dict):
+            seed = st if sym_u == primary_symbol.upper() and not st.get("_pair_state_migrated") else None
+            p_states[sym_u] = _default_pair_state(seed)
+            changed = True
+        else:
+            ps = p_states[sym_u]
+            dflt = _default_pair_state()
+            for dk, dv in dflt.items():
+                if dk not in ps:
+                    ps[dk] = dv
+                    changed = True
+            if not isinstance(ps.get("trigger_mem"), dict):
+                ps["trigger_mem"] = {"LONG": None, "SHORT": None}
+                changed = True
+            if not isinstance(ps.get("last_scanned_bar_ts"), dict):
+                ps["last_scanned_bar_ts"] = {}
+                changed = True
+        # Migrate legacy top-level last_scanned_bar_ts entries into pair_states[sym]["last_scanned_bar_ts"]
+        ps = p_states[sym_u]
+        for lk, lv in list(legacy_scan_map.items()):
+            if lk == sym_u and "15m" not in ps["last_scanned_bar_ts"]:
+                ps["last_scanned_bar_ts"]["15m"] = lv
+                changed = True
+            elif lk.startswith(f"{sym_u}:"):
+                tf_k = lk.split(":", 1)[1].lower()
+                if tf_k not in ps["last_scanned_bar_ts"]:
+                    ps["last_scanned_bar_ts"][tf_k] = lv
+                    changed = True
+    if not st.get("_pair_state_migrated"):
+        st["_pair_state_migrated"] = True
+        changed = True
+    return changed
+
+
+def _build_daily_heartbeat_text(day_str: str, st: dict, initial_capital: float) -> str:
+    eq = float(st.get("equity", initial_capital))
+    day_start = float(st.get("day_start_equity", initial_capital))
+    day_pnl = eq - day_start
+    day_pct = (day_pnl / max(day_start, 1.0)) * 100.0
+    lines = [
+        f"🌅 <b>Daily Heartbeat ({html.escape(str(day_str))} UTC)</b>",
+        f"• Portfolio Day P&L: <b>${day_pnl:+.2f}</b> ({day_pct:+.2f}%) | Equity: <b>${eq:.2f}</b>",
+        f"• Status: {'⏸ PAUSED' if st.get('paused') else '✅ ACTIVE'}",
+    ]
+    # Group closed & opened activity by (symbol, mode) for that UTC date
+    grouped: dict[tuple[str, str], dict] = {}
+    for src_path, default_mode in ((tracker.TRADES_FILE, "paper"), (tracker.SHADOW_FILE, "shadow")):
+        for r in tracker._read_rows(src_path):
+            ts_exit = str(r.get("exit_time_utc") or "")
+            ts_ent = str(r.get("timestamp_utc") or "")
+            if not (ts_exit.startswith(day_str) or ts_ent.startswith(day_str)):
+                continue
+            sym = str(r.get("symbol") or "UNKNOWN").upper()
+            mode = (str(r.get("exec_mode") or default_mode).upper() if src_path == tracker.TRADES_FILE else "SHADOW")
+            g = grouped.setdefault((sym, mode), {"n": 0, "wins": 0, "losses": 0, "pnl": 0.0, "r": 0.0})
+            if ts_exit.startswith(day_str) and r.get("status") not in ("OPEN", "PENDING_LIMIT", "TTL_EXPIRED", "POSTONLY_REJECTED"):
+                pnl_v = tracker._f(r.get("pnl_usd"))
+                rm_v = tracker._f(r.get("r_multiple"))
+                g["n"] += 1
+                g["pnl"] += pnl_v
+                g["r"] += rm_v
+                if pnl_v > 0:
+                    g["wins"] += 1
+                elif pnl_v < 0:
+                    g["losses"] += 1
+    if grouped:
+        lines.append("\n<b>By Symbol &amp; Mode:</b>")
+        for (sym, mode), g in sorted(grouped.items()):
+            lines.append(
+                f"• <b>{html.escape(sym)}</b> [<code>{html.escape(mode)}</code>]: "
+                f"{g['n']} closed ({g['wins']}W/{g['losses']}L) | <b>${g['pnl']:+.2f}</b> ({g['r']:+.2f}R)"
+            )
+    else:
+        lines.append(f"• Trades: <b>{st.get('alerts_today', 0)}</b> | Losses: <b>{st.get('losses_today', 0)}</b>")
+    return "\n".join(lines)
+
+
+def load_state(
+    initial_capital: float = 50.0,
+    notify_heartbeat: bool = True,
+    primary_symbol: str = "SOL-USDT",
+    configured_symbols: list[str] | None = None,
+) -> dict:
     now = datetime.now(timezone.utc)
     today, week = now.strftime("%Y-%m-%d"), now.strftime("%Y-W%W")
     defaults = {
@@ -52,6 +179,7 @@ def load_state(initial_capital: float = 50.0, notify_heartbeat: bool = True) -> 
         "pending_ai_signals": {}, "proximity_alerted": [],
         "regime_state": "TREND", "regime_risk_mult": 1.0,
         "last_scanned_bar_ts": {}, "pair_states": {}, "pair_regimes": {},
+        "_pair_state_migrated": False,
     }
     st = load_json(STATE_FILE, defaults)
     for k, dv in defaults.items():
@@ -64,20 +192,21 @@ def load_state(initial_capital: float = 50.0, notify_heartbeat: bool = True) -> 
     if not isinstance(st.get("pair_regimes"), dict):
         st["pair_regimes"] = {}
 
+    mig_changed = _migrate_pair_states(st, primary_symbol=primary_symbol, symbols=configured_symbols)
+    if mig_changed:
+        save_json(STATE_FILE, st)
+
     if st.get("day") != today:
         if notify_heartbeat and st.get("day"):
-            eq = st.get("equity", initial_capital)
-            day_start = st.get("day_start_equity", initial_capital)
-            day_pnl = eq - day_start
-            day_pct = (day_pnl / max(day_start, 1.0)) * 100
             telegram_bot.send_telegram(
-                f"🌅 <b>Daily Heartbeat ({st['day']} UTC)</b>\n"
-                f"• Trades: <b>{st.get('alerts_today', 0)}</b> | Losses: <b>{st.get('losses_today', 0)}</b>\n"
-                f"• Day P&L: <b>${day_pnl:+.2f}</b> ({day_pct:+.2f}%)\n"
-                f"• Equity: <b>${eq:.2f}</b> • Status: {'⏸ PAUSED' if st.get('paused') else '✅ ACTIVE'}",
+                _build_daily_heartbeat_text(st["day"], st, initial_capital),
                 state=st,
             )
         st["day"], st["alerts_today"], st["losses_today"] = today, 0, 0
+        for ps in st.get("pair_states", {}).values():
+            if isinstance(ps, dict):
+                ps["losses_today"] = 0
+                ps["alerts_today"] = 0
         st["day_start_equity"] = st.get("equity", initial_capital)
         save_json(STATE_FILE, st)
     if st.get("week") != week:
@@ -106,17 +235,28 @@ def _handle_closed_trades(
     if not closed:
         return
     notif_cfg = config.get("notifications", {})
+    risk_cfg = config.get("risk", {})
+    pairs = tracker.get_configured_pairs(config)
+    primary_symbol = next(iter(pairs), "SOL-USDT")
     for tr in closed:
+        tr_sym = str(tr.get("symbol") or primary_symbol).upper().strip()
+        ps = _get_pair_state(state, tr_sym, primary_symbol)
         pnl = float(tr["pnl_usd"])
         state["equity"] = round(state.get("equity", 50.0) + pnl, 2)
-        state["last_exit_ts"] = exit_bar_ts
-        state["last_exit_side"] = tr["side"]
-        state["last_was_loss"] = pnl < 0
+        ps["last_exit_ts"] = exit_bar_ts
+        ps["last_exit_side"] = tr["side"]
+        ps["last_was_loss"] = pnl < 0
         if pnl < 0:
+            ps["losses_today"] = int(ps.get("losses_today", 0) or 0) + 1
+            ps["consecutive_losses"] = int(ps.get("consecutive_losses", 0) or 0) + 1
             state["losses_today"] = state.get("losses_today", 0) + 1
-            state["consecutive_losses"] = state.get("consecutive_losses", 0) + 1
         elif pnl > 0:
-            state["consecutive_losses"] = 0
+            ps["consecutive_losses"] = 0
+        ps["anti_tilt_active"] = bool(
+            risk_cfg.get("anti_tilt", True)
+            and int(ps.get("consecutive_losses", 0) or 0) >= int(risk_cfg.get("anti_tilt_losses", 2))
+        )
+        _sync_primary_state(state, ps, tr_sym, primary_symbol)
         save_json(STATE_FILE, state)
 
         mode_tag = f" [{tr['exec_mode'].upper()}]" if tr.get("exec_mode") in ("vst", "live") else ""
@@ -328,37 +468,27 @@ def _handle_watchdog_events(events: list[dict], config: dict, state: dict) -> No
 
 
 def _get_pair_state(state: dict, symbol: str, primary_symbol: str) -> dict:
+    sym_u = str(symbol).upper().strip()
     p_states = state.setdefault("pair_states", {})
-    if symbol not in p_states:
-        if symbol == primary_symbol:
-            p_states[symbol] = {
-                "trigger_mem": dict(state.get("trigger_mem") or {"LONG": None, "SHORT": None}),
-                "regime_state": state.get("regime_state", "TREND"),
-                "regime_risk_mult": float(state.get("regime_risk_mult", 1.0)),
-                "last_shock_bar_ts": int(state.get("last_shock_bar_ts", 0)),
-                "shock_pause_until_ts": int(state.get("shock_pause_until_ts", 0)),
-                "shock_allow_sw": bool(state.get("shock_allow_sw", False)),
-                "last_context": dict(state.get("last_context") or {}),
-            }
-        else:
-            p_states[symbol] = {
-                "trigger_mem": {"LONG": None, "SHORT": None},
-                "regime_state": "TREND",
-                "regime_risk_mult": 1.0,
-                "last_shock_bar_ts": 0,
-                "shock_pause_until_ts": 0,
-                "shock_allow_sw": False,
-                "last_context": {},
-            }
-    ps = p_states[symbol]
-    ps["consecutive_losses"] = state.get("consecutive_losses", 0)
-    return ps
+    if sym_u not in p_states or not isinstance(p_states.get(sym_u), dict):
+        p_states[sym_u] = _default_pair_state()
+    else:
+        ps_cur = p_states[sym_u]
+        dflt = _default_pair_state()
+        for dk, dv in dflt.items():
+            if dk not in ps_cur:
+                ps_cur[dk] = dv
+    return p_states[sym_u]
 
 
 def _sync_primary_state(state: dict, ps: dict, symbol: str, primary_symbol: str) -> None:
-    if symbol != primary_symbol:
+    if str(symbol).upper().strip() != str(primary_symbol).upper().strip():
         return
-    for k in ("trigger_mem", "regime_state", "regime_risk_mult", "last_shock_bar_ts", "shock_pause_until_ts", "shock_allow_sw", "last_context"):
+    for k in (
+        "trigger_mem", "regime_state", "regime_risk_mult",
+        "last_shock_bar_ts", "shock_pause_until_ts", "shock_allow_sw", "last_context",
+        "consecutive_losses", "last_exit_ts", "last_exit_side", "last_was_loss",
+    ):
         if k in ps:
             state[k] = ps[k]
 
@@ -456,15 +586,22 @@ def _handle_time_stop_request(
 def run_once(now_utc=None) -> None:
     now_dt = now_utc or datetime.now(timezone.utc)
     now_str = now_dt.strftime("%H:%M")
-    config = load_json(CONFIG_FILE, {})
+    config = _load_config()
     risk_cfg = config.get("risk", {})
     strat_cfg = config.get("strategy", {})
     shock_cfg = config.get("shock_and_ai", {})
     notif_cfg = config.get("notifications", {})
     exec_cfg = config.get("execution", {})
     api_cfg = config.get("api", {})
+    pairs = tracker.get_configured_pairs(config)
+    primary_symbol = next(iter(pairs), "SOL-USDT")
 
-    state = load_state(risk_cfg.get("initial_capital", 50.0), notif_cfg.get("daily_heartbeat", True))
+    state = load_state(
+        risk_cfg.get("initial_capital", 50.0),
+        notif_cfg.get("daily_heartbeat", True),
+        primary_symbol=primary_symbol,
+        configured_symbols=list(pairs.keys()),
+    )
 
     cfg_changed, state_changed = telegram_bot.process_commands(config, state)
     if cfg_changed:
@@ -512,8 +649,7 @@ def run_once(now_utc=None) -> None:
             if live_eq > 0:
                 state["equity"] = round(live_eq, 2)
 
-    pairs = tracker.get_configured_pairs(config)
-    primary_symbol = next(iter(pairs), "SOL-USDT")
+    # Note: pairs / primary_symbol loaded at top of run_once()
     intel_feed.maybe_refresh_intel_async(list(pairs.keys()), config)
 
     # Pre-fetch BTC 15m only if any active non-BTC pair enables Early Catcher rs_btc_mode='confirm'
@@ -554,8 +690,10 @@ def run_once(now_utc=None) -> None:
 
         try:
             df_15m = bingx_api.fetch_klines(symbol, pair_tfs["entry"], limits.get(pair_tfs["entry"], 1000), api_cfg)
+            if df_15m is None or df_15m.empty:
+                raise ValueError(f"Empty {pair_tfs['entry']} dataframe")
         except Exception as e:
-            print(f"[{now_str}] {symbol} | {pair_tfs['entry']} kline fetch error: {e}")
+            print(f"[{now_str}] {symbol} | {pair_tfs['entry']} kline fetch error (fail-safe skip): {e}")
             traceback.print_exc()
             continue
         bar_ts = int(df_15m["ts"].iloc[-1])
@@ -578,17 +716,21 @@ def run_once(now_utc=None) -> None:
 
         _handle_closed_trades(closed, pair_cfg, state, bar_ts, df_15m=df_15m)
 
-        # 2. Fetch HTF context & evaluate closed bar
+        # 2. Fetch HTF context & evaluate closed bar (fail-safe skip on any missing/empty HTF)
         try:
             time.sleep(spacing)
             df_1h = bingx_api.fetch_klines(symbol, pair_tfs["htf_1"], limits.get(pair_tfs["htf_1"], 300), api_cfg)
+            if df_1h is None or df_1h.empty:
+                raise ValueError(f"Empty {pair_tfs['htf_1']} dataframe")
             ctx1 = indicators.compute_htf_context(df_1h, pair_strat.get("htf_fast", 20), pair_strat.get("htf_slow", 50))
 
             time.sleep(spacing)
             df_4h = bingx_api.fetch_klines(symbol, pair_tfs["htf_2"], limits.get(pair_tfs["htf_2"], 300), api_cfg)
+            if df_4h is None or df_4h.empty:
+                raise ValueError(f"Empty {pair_tfs['htf_2']} dataframe")
             ctx2 = indicators.compute_htf_context(df_4h, pair_strat.get("htf_fast", 20), pair_strat.get("htf_slow", 50))
         except Exception as e:
-            print(f"[{now_str}] {symbol} | HTF kline fetch error: {e}")
+            print(f"[{now_str}] {symbol} | HTF kline fetch error (fail-safe skip, bar NOT marked scanned): {e}")
             traceback.print_exc()
             continue
 
@@ -632,14 +774,16 @@ def run_once(now_utc=None) -> None:
             save_json(STATE_FILE, state)
             continue
 
-        # Deduplicate repeated scans of the exact same closed bar (e.g., restart or double --once)
-        scan_key = symbol if pair_tf == "15m" else f"{symbol}:{pair_tf}"
-        scanned_map = state.setdefault("last_scanned_bar_ts", {})
-        if scanned_map.get(scan_key) == bar_ts:
+        # Deduplicate repeated scans of the exact same closed bar (strictly per pair + exec_tf)
+        # Only marked AFTER all required timeframes (exec_tf, htf_1, htf_2) fetched cleanly above.
+        pair_scan_map = pair_state.setdefault("last_scanned_bar_ts", {})
+        if pair_scan_map.get(pair_tf) == bar_ts:
             _sync_primary_state(state, pair_state, symbol, primary_symbol)
             print(f"[{now_str}] {symbol} ({pair_tf}) | Bar {bar_ts} already scanned — skipping duplicate entry check.")
             continue
-        scanned_map[scan_key] = bar_ts
+        pair_scan_map[pair_tf] = bar_ts
+        scan_key = symbol if pair_tf == "15m" else f"{symbol}:{pair_tf}"
+        state.setdefault("last_scanned_bar_ts", {})[scan_key] = bar_ts
         save_json(STATE_FILE, state)
 
         if is_pure_early or (pair_strat_name == "two_brain" and cur_regime == "CHOP"):
@@ -658,8 +802,14 @@ def run_once(now_utc=None) -> None:
         _sync_primary_state(state, pair_state, symbol, primary_symbol)
         save_json(STATE_FILE, state)
 
-        # Layer 2 & 3: Volatility Shock Tripwire + Gemini AI Analyst (deduped per bar_ts)
+        pair_state["anti_tilt_active"] = bool(
+            pair_risk.get("anti_tilt", True)
+            and int(pair_state.get("consecutive_losses", 0) or 0) >= int(pair_risk.get("anti_tilt_losses", 2))
+        )
+
+        # Layer 2 & 3: Volatility Shock Tripwire + optional Gemini AI Analyst (legacy entry proposals gated off by default)
         ai_fired_bar = False
+        ai_shock_entries = bool(pair_shock.get("ai_shock_entries", False))
         if (not is_shadow_pair) and ctx.get("shock_detected") and pair_shock.get("enabled", True) and pair_state.get("last_shock_bar_ts") != bar_ts:
             pair_state["last_shock_bar_ts"] = bar_ts
             pause_bars = int(pair_shock.get("shock_pause_bars", 2))
@@ -680,7 +830,7 @@ def run_once(now_utc=None) -> None:
             )
             ai_sig = (
                 _build_ai_event_signal(symbol, trig, ctx, pair_risk, state["equity"], state=pair_state, config=pair_cfg)
-                if trig in ("NC_LONG", "NC_SHORT", "SW_LONG", "SW_SHORT")
+                if ai_shock_entries and trig in ("NC_LONG", "NC_SHORT", "SW_LONG", "SW_SHORT")
                 else None
             )
 
@@ -708,7 +858,7 @@ def run_once(now_utc=None) -> None:
                     max_wk_ai = pair_risk.get("max_weekly_loss_pct", 0.0)
                     daily_locked_ai = (
                         state["alerts_today"] >= pair_risk.get("max_trades_day", 5)
-                        or state["losses_today"] >= pair_risk.get("max_losses_day", 3)
+                        or int(pair_state.get("losses_today", 0) or 0) >= pair_risk.get("max_losses_day", 3)
                         or day_pnl_pct_ai <= -pair_risk.get("max_daily_loss_pct", 7.0)
                         or (max_wk_ai > 0 and wk_pnl_pct_ai <= -max_wk_ai)
                     )
@@ -793,7 +943,7 @@ def run_once(now_utc=None) -> None:
         max_wk = pair_risk.get("max_weekly_loss_pct", 0.0)
         if (
             state["alerts_today"] >= pair_risk.get("max_trades_day", 5)
-            or state["losses_today"] >= pair_risk.get("max_losses_day", 3)
+            or int(pair_state.get("losses_today", 0) or 0) >= pair_risk.get("max_losses_day", 3)
             or day_pnl_pct <= -pair_risk.get("max_daily_loss_pct", 7.0)
             or (max_wk > 0 and wk_pnl_pct <= -max_wk)
         ):
@@ -827,11 +977,16 @@ def run_once(now_utc=None) -> None:
             print(f"[{now_str}] {symbol} | {port_reason} — logged as shadow.")
             continue
 
-        # 4. Directional cooldown check
+        # 4. Directional cooldown check (strictly per-pair state!)
         cd_loss_same, cd_loss_opp, cd_win = pair_risk.get("cd_loss", 5), pair_risk.get("cd_loss_opp", 2), pair_risk.get("cd_win", 2)
-        cd_req = (cd_loss_same if sig["side"] == state.get("last_exit_side") else cd_loss_opp) if state.get("last_was_loss") else cd_win
-        bars_since = (bar_ts - state.get("last_exit_ts", 0)) // pair_bar_ms
-        if state.get("last_exit_ts", 0) > 0 and bars_since < cd_req:
+        cd_req = (
+            (cd_loss_same if sig["side"] == pair_state.get("last_exit_side") else cd_loss_opp)
+            if pair_state.get("last_was_loss")
+            else cd_win
+        )
+        p_last_exit = int(pair_state.get("last_exit_ts", 0) or 0)
+        bars_since = (bar_ts - p_last_exit) // pair_bar_ms
+        if p_last_exit > 0 and bars_since < cd_req:
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
             print(f"[{now_str}] {symbol} | Cooldown active ({bars_since}/{cd_req} bars) — logged as shadow.")
             continue
@@ -856,6 +1011,7 @@ def run_once(now_utc=None) -> None:
 
         sig = ex_out["sig"]
         state["alerts_today"] += 1
+        pair_state["alerts_today"] = int(pair_state.get("alerts_today", 0) or 0) + 1
 
         msg = telegram_bot.format_signal_alert(
             symbol=symbol, sig=sig, leverage=pair_risk.get("leverage", 10),
@@ -888,16 +1044,20 @@ if __name__ == "__main__":
         if "--once" in sys.argv:
             run_once()
         else:
-            print("Started SOL-MTF v7.3 Scanner + Execution + Watchdog...")
+            print("Started SOL-MTF v7.4 Scanner + Execution + Watchdog...")
             telegram_bot.register_commands()
             next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
             next_prox = time.time() + 30
             while True:
                 try:
-                    config = load_json(CONFIG_FILE, {})
+                    config = _load_config()
+                    pairs_loop = tracker.get_configured_pairs(config)
+                    primary_loop = next(iter(pairs_loop), "SOL-USDT")
                     state = load_state(
                         config.get("risk", {}).get("initial_capital", 50.0),
                         config.get("notifications", {}).get("daily_heartbeat", True),
+                        primary_symbol=primary_loop,
+                        configured_symbols=list(pairs_loop.keys()),
                     )
                     cfg_changed, state_changed = telegram_bot.process_commands(config, state)
                     if cfg_changed:

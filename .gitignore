@@ -11,3 +11,5 @@ macro_cache.json
 radar_cache.json
 anomaly_state.json
 .cache/
+config.json
+config_backups/

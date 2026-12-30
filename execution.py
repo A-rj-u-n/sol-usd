@@ -679,7 +679,8 @@ if __name__ == "__main__":
     with open(cfg_path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
 
-    sym = cfg.get("symbols", ["SOL-USDT"])[0]
+    pairs = cfg.get("pairs") if isinstance(cfg.get("pairs"), dict) and cfg.get("pairs") else None
+    sym = next(iter(pairs), "SOL-USDT") if pairs else (cfg.get("symbols", ["SOL-USDT"])[0])
     exec_cfg = cfg.get("execution", {})
     risk_cfg = cfg.get("risk", {})
     print(f"=== BingX Execution Self-Test (config.json | mode={exec_cfg.get('mode')} | maker_tp={risk_cfg.get('maker_tp')}) ===")

@@ -22,9 +22,31 @@ import execution
 import intel_feed
 import market_specs
 import pair_radar
+import state_io
 import strategies
 import sweep
 import tracker
+
+_CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+_CHART_LOCK = threading.Lock()
+_CHART_STATE: dict = {"running": False, "thread": None}
+
+
+def _primary_symbol(config: dict) -> str:
+    pairs = tracker.get_configured_pairs(config)
+    return next(iter(pairs), "SOL-USDT")
+
+
+def _snapshot_cfg(config: dict, reason: str) -> None:
+    """Persists a pre-mutation config backup (latest 5 kept) before any Telegram config change."""
+    state_io.save_config_snapshot(_CONFIG_FILE, data=config, reason=reason)
+
+
+def _pair_state_for(state: dict, sym: str) -> dict:
+    ps = (state.get("pair_states") or {}).get(sym.upper())
+    if isinstance(ps, dict):
+        return ps
+    return {}
 
 ai_analyst.load_dotenv()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
@@ -95,6 +117,7 @@ SETTINGS_SCHEMA = {
     "shock_enabled":            ("shock_and_ai", "enabled", _parse_bool, lambda x: True, "Enable shock tripwire & AI", True),
     "gemini_model":             ("shock_and_ai", "gemini_model", str, lambda x: len(x) >= 6, "Gemini model ID (e.g. gemini-3.5-flash-lite)", False),
     "ai_auto_paper":            ("shock_and_ai", "ai_auto_paper", _parse_bool, lambda x: True, "Auto take AI shock triggers", False),
+    "ai_shock_entries":         ("shock_and_ai", "ai_shock_entries", _parse_bool, lambda x: True, "Enable legacy AI shock entry proposals (false=off)", False),
     "auto_macro_calendar":      ("shock_and_ai", "auto_macro_calendar", _parse_bool, lambda x: True, "Auto-sync USD High-Impact macro calendar", False),
     "macro_defense_min_before": ("shock_and_ai", "macro_defense_min_before", int, lambda x: 0 <= x <= 120, "Minutes before macro event to lock", False),
     "macro_defense_min_after":  ("shock_and_ai", "macro_defense_min_after", int, lambda x: 0 <= x <= 120, "Minutes after macro event to lock", False),
@@ -128,6 +151,8 @@ BOT_COMMANDS = [
     {"command": "panic", "description": "Emergency cancel all orders & close BingX positions"},
     {"command": "config", "description": "Interactive settings, v7 AI/pairs & 9 strategies"},
     {"command": "chart", "description": "Live 15m chart for any BingX perp (/chart [SYM])"},
+    {"command": "replay", "description": "Annotated trade replay PNG (/replay [TRADE_ID|latest])"},
+    {"command": "undo", "description": "Restore previous config.json snapshot"},
     {"command": "perf", "description": "Live P&L, WR & PF (/perf vst | paper | all)"},
     {"command": "strategies", "description": "Per-strategy performance (/strategies vst | paper)"},
     {"command": "autopsy", "description": "2-axis autopsy (/autopsy | vst | manual | PB | RB)"},
@@ -302,15 +327,17 @@ def prune_expired_ai_signals(state: dict, ttl_sec: int = 1800) -> bool:
 _BT_CACHE = {"ts": 0.0, "data": None, "btc_ts": 0.0, "btc": None}
 
 
-def _get_bt_data(config: dict, need_btc: bool = False):
-    sym = config.get("symbols", ["SOL-USDT"])[0]
+def _get_bt_data(config: dict, need_btc: bool = False, symbol: str | None = None):
+    sym = normalize_symbol(symbol) if symbol else _primary_symbol(config)
     api_cfg = config.get("api", {})
-    if time.time() - _BT_CACHE["ts"] > 300 or _BT_CACHE["data"] is None:
+    cache_key = f"{sym}"
+    if time.time() - _BT_CACHE["ts"] > 300 or _BT_CACHE["data"] is None or _BT_CACHE.get("sym") != cache_key:
         df15 = bingx_api.fetch_klines_paginated(sym, "15m", 3000, api_cfg)
         df1h = bingx_api.fetch_klines_paginated(sym, "1h", 800, api_cfg)
         df4h = bingx_api.fetch_klines(sym, "4h", 250, api_cfg)
         _BT_CACHE["data"] = (df15, df1h, df4h)
         _BT_CACHE["ts"] = time.time()
+        _BT_CACHE["sym"] = cache_key
 
     df_btc = None
     if need_btc:
@@ -390,7 +417,7 @@ def format_signal_alert(symbol: str, sig: dict, leverage: int, alerts_today: int
 
 
 def _balance_view(config: dict) -> tuple[str, dict]:
-    sym = config.get("symbols", ["SOL-USDT"])[0]
+    sym = _primary_symbol(config)
     exec_cfg = config.get("execution", {})
     mode_lbl = "VST DEMO" if exec_cfg.get("mode", "vst").lower() == "vst" else "LIVE USDT"
 
@@ -461,75 +488,183 @@ def _live_control_view(config: dict, notice: str = "") -> tuple[str, dict]:
     }
 
 
-def _status_view(config: dict, state: dict) -> tuple[str, dict]:
-    ctx = state.get("last_context", {})
-    sym = config.get("symbols", ["SOL-USDT"])[0]
-    tk = bingx_api.fetch_live_ticker(sym)
-    live_px = tk.get("price") or ctx.get("price")
-    chg, fr = tk.get("change_pct"), tk.get("funding_rate")
-
-    px_line = f"<code>${live_px:.3f}</code>" if live_px else "N/A"
-    if chg is not None:
-        px_line += f" ({chg:+.2f}% 24h)"
-    if fr is not None:
-        px_line += f" | FR: <code>{fr:+.4f}%</code>"
-
-    open_trades = tracker.get_open_trades(sym)
-    max_bars = config["risk"].get("max_bars", 96)
-    if not open_trades:
-        pos_block = "📌 <b>Positions:</b> <code>FLAT</code>"
-    else:
-        pos_lines = [f"📌 <b>Open Positions ({len(open_trades)}/{config['risk'].get('max_open_trades', 2)}):</b>"]
-        for t in open_trades:
-            entry, qty = float(t["entry"]), float(t["qty"])
-            risk_u = max(float(t.get("risk_usd") or 1.0), 0.01)
-            bars_h = t.get("bars_held") or "0"
-            m_tag = f"[{t['exec_mode'].upper()}] " if t.get("exec_mode") in ("vst", "live") else ""
-            if live_px:
-                sgn = 1 if t["side"] == "LONG" else -1
-                upnl = sgn * (live_px - entry) * qty
-                pnl_s = f" | uPnL: <b>${upnl:+.2f}</b> ({upnl / risk_u:+.2f}R)"
-            else:
-                pnl_s = ""
-            pos_lines.append(
-                f"• {m_tag}<b>{t['side']}</b> <code>{t['trigger']}</code> @ <code>{entry:.3f}</code> (SL {float(t['sl']):.3f} / TP {float(t['tp2']):.3f}){pnl_s} [{bars_h}/{max_bars}b]"
-            )
-        pos_block = "\n".join(pos_lines)
-
+def _status_view(config: dict, state: dict, symbol: str | None = None) -> tuple[str, dict]:
+    """Tiered multi-pair portfolio /status overview, or /status <SYMBOL> deep dive."""
+    pairs = tracker.get_configured_pairs(config)
+    risk_cfg = config.get("risk", {})
     paused = state.get("paused", False)
+    refreshed_ist = datetime.now(_IST).strftime("%H:%M:%S IST")
+
+    # Deep-dive single-pair view
+    if symbol:
+        sym = normalize_symbol(symbol)
+        p_info = pairs.get(sym, {"mode": "off", "strategy": "v6.1", "market": "perp", "exec_tf": "15m"})
+        ps = _pair_state_for(state, sym)
+        ctx = ps.get("last_context") or (state.get("last_context", {}) if sym == _primary_symbol(config) else {})
+        tk = bingx_api.fetch_live_ticker(sym)
+        live_px = tk.get("price") or ctx.get("price")
+        chg, fr = tk.get("change_pct"), tk.get("funding_rate")
+        px_line = f"<code>${charting._fmt_px(float(live_px))}</code>" if live_px else "N/A"
+        if chg is not None:
+            px_line += f" ({chg:+.2f}% 24h)"
+        if fr is not None:
+            px_line += f" | FR: <code>{fr:+.4f}%</code>"
+
+        p_mode = str(p_info.get("mode", "shadow")).upper()
+        p_strat = str(p_info.get("strategy", "v6.1"))
+        p_mkt = str(p_info.get("market", "perp")).upper()
+        p_tf = str(p_info.get("exec_tf", "15m"))
+        cons_l = int(ps.get("consecutive_losses", 0) or 0)
+        at_active = bool(ps.get("anti_tilt_active")) or (
+            risk_cfg.get("anti_tilt", True) and cons_l >= int(risk_cfg.get("anti_tilt_losses", 2))
+        )
+        cd_loss_same = int(risk_cfg.get("cd_loss", 5))
+        cd_loss_opp = int(risk_cfg.get("cd_loss_opp", 2))
+        cd_win = int(risk_cfg.get("cd_win", 2))
+        last_ex = int(ps.get("last_exit_ts", 0) or 0)
+        cd_txt = f"lastExitSide={ps.get('last_exit_side') or '-'} | loss={ps.get('last_was_loss', False)} (cd {cd_win}/{cd_loss_same}/{cd_loss_opp}b)" if last_ex > 0 else "clear"
+
+        open_trades = tracker.get_open_trades(sym, include_pending=True)
+        if not open_trades:
+            pos_block = "📌 <b>Positions:</b> <code>FLAT</code>"
+        else:
+            pos_lines = [f"📌 <b>Open / Pending ({len(open_trades)}):</b>"]
+            for t in open_trades:
+                entry, qty = float(t["entry"]), float(t["qty"])
+                risk_u = max(float(t.get("risk_usd") or 1.0), 0.01)
+                bars_h = t.get("bars_held") or "0"
+                t_max_b = int(float(t.get("time_stop_bars") or risk_cfg.get("max_bars", 96)))
+                m_tag = f"[{t['exec_mode'].upper()}] " if t.get("exec_mode") in ("vst", "live") else ""
+                pnl_s = ""
+                if live_px and t.get("status") == "OPEN":
+                    sgn = 1 if t["side"] == "LONG" else -1
+                    upnl = sgn * (float(live_px) - entry) * qty
+                    pnl_s = f" | uPnL: <b>${upnl:+.2f}</b> ({upnl / risk_u:+.2f}R)"
+                pos_lines.append(
+                    f"• {m_tag}<code>{t.get('status')}</code> <b>{t['side']}</b> <code>{html.escape(str(t['trigger']))}</code> "
+                    f"@ <code>{charting._fmt_px(entry)}</code> (SL {charting._fmt_px(float(t['sl']))} / TP {charting._fmt_px(float(t['tp2']))}){pnl_s} [{bars_h}/{t_max_b}b]"
+                )
+            pos_block = "\n".join(pos_lines)
+
+        reg_st = ps.get("regime_state", (state.get("pair_regimes", {}).get(sym) or {}).get("state", "TREND"))
+        reg_mult = float(ps.get("regime_risk_mult", 1.0))
+        text = (
+            f"🔎 <b>{html.escape(sym)} Deep Dive</b> • <code>{p_mkt}</code> | <b>{_pair_mode_badge(p_mode)}</b> | <code>{html.escape(p_strat)}</code> | <code>{html.escape(p_tf)}</code>\n"
+            f"💰 <b>Price:</b> {px_line}\n"
+            f"📈 <b>Trend ({p_tf}/HTF1/HTF2):</b> {_arrow(ctx.get('trend15', 0))} {_arrow(ctx.get('dir1', 0))} {_arrow(ctx.get('dir2', 0))}\n"
+            f"📊 <b>RSI:</b> {ctx.get('rsi15', 0):.0f}/{ctx.get('rsi1', 0):.0f}/{ctx.get('rsi2', 0):.0f} | <b>ADX:</b> {ctx.get('adx15', 0):.0f}/{ctx.get('adx1', 0):.0f}/{ctx.get('adx2', 0):.0f}\n"
+            f"🌊 <b>Chop:</b> {ctx.get('chop', 0):.1f} | <b>ATR Rank:</b> {ctx.get('atr_rank', 0):.1f}% | <b>4h Regime:</b> <b>{html.escape(str(reg_st))}</b> ({reg_mult:.2f}x)\n"
+            f"📉 <b>EMA 21/50/200:</b> <code>{ctx.get('ema21', 0):.3f}</code> / <code>{ctx.get('ema50', 0):.3f}</code> / <code>{ctx.get('ema200', 0):.3f}</code>\n"
+            f"🛡️ <b>Pair Anti-Tilt:</b> <b>{'ACTIVE 0.5x' if at_active else 'OFF'}</b> ({cons_l}L streak) | <b>Today Losses:</b> {int(ps.get('losses_today', 0) or 0)}\n"
+            f"⏱ <b>Pair Cooldown:</b> <code>{html.escape(cd_txt)}</code>\n"
+            f"{pos_block}\n"
+            f"🕒 <b>Updated:</b> <code>{refreshed_ist}</code>"
+        )
+        return text, {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 Refresh", "callback_data": f"view:status:{sym}"},
+                    {"text": "📈 Chart", "callback_data": f"anom:chart:{sym}"},
+                    {"text": "📊 Perf", "callback_data": f"view:perf:all:{sym}"},
+                ],
+                [
+                    {"text": "🔬 Autopsy", "callback_data": f"view:autopsy:all:all:{sym}"},
+                    {"text": "⬅️ Portfolio", "callback_data": "view:status"},
+                ],
+            ]
+        }
+
+    # Tiered Portfolio Overview
+    eq = float(state.get("equity", risk_cfg.get("initial_capital", 50.0)))
+    day_start = float(state.get("day_start_equity", risk_cfg.get("initial_capital", 50.0)))
+    day_pnl = eq - day_start
+    day_pct = (day_pnl / max(day_start, 1.0)) * 100.0
+    all_open = tracker.get_open_trades(include_pending=True)
+    open_ex = [t for t in all_open if t.get("exec_mode") in ("vst", "live")]
+    max_pos = int(risk_cfg.get("max_total_open_positions", 2))
+    max_port_risk = float(risk_cfg.get("max_portfolio_risk_pct", 6.0))
+    active_risk_usd = sum(float(t.get("risk_usd") or 0.0) for t in open_ex)
+    active_risk_pct = active_risk_usd / max(eq, 1.0) * 100.0
+    max_dl = float(risk_cfg.get("max_daily_loss_pct", 15.0))
+    day_locked = day_pct <= -max_dl or int(state.get("alerts_today", 0) or 0) >= int(risk_cfg.get("max_trades_day", 5))
+
+    gov_cfg = config.get("ai_governor", {}) or {}
+    gov_lbl = f"{str(gov_cfg.get('mode', 'shadow')).upper()}" if gov_cfg.get("enabled", True) else "OFF"
+    anom_cfg = anomaly_radar.get_radar_cfg(config)
+    anom_lbl = "ON" if anom_cfg["enabled"] else "OFF"
+
     macro = ai_analyst.check_macro_defense(config)
     shields = []
     if macro["active"]:
-        shields.append(f"🛡️ Macro Lock ({html.escape(str(macro['event']))})")
+        shields.append(f"Macro Lock ({html.escape(str(macro['event']))})")
     elif macro["warning"]:
-        shields.append(f"⚠️ Macro in {macro['mins_to_event']}m")
-    if state.get("consecutive_losses", 0) >= config["risk"].get("anti_tilt_losses", 2) and config["risk"].get("anti_tilt", True):
-        shields.append("🛡️ Anti-Tilt 50%")
-    shield_line = f"\n⚠️ <b>Guardrails:</b> {' | '.join(shields)}" if shields else ""
+        shields.append(f"Macro in {macro['mins_to_event']}m")
+    if day_locked:
+        shields.append("Daily Lock")
+    shield_str = " | ".join(shields) if shields else "Clear"
 
-    reg_st = state.get("regime_state", "TREND")
-    reg_mult = float(state.get("regime_risk_mult", 1.0))
-    sz_mode = config.get("risk", {}).get("sizing_mode", "fixed")
-    refreshed_ist = datetime.now(_IST).strftime("%H:%M:%S IST")
-    text = (
-        f"🤖 <b>SOL-MTF v6.0:</b> {'⏸ PAUSED' if paused else '✅ ACTIVE'} • <b>{_exec_badge(config)}</b>\n"
-        f"💰 <b>{sym} Perp:</b> {px_line}\n"
-        f"📈 <b>Trend 15m/1h/4h:</b> {_arrow(ctx.get('trend15', 0))} {_arrow(ctx.get('dir1', 0))} {_arrow(ctx.get('dir2', 0))} ({config['strategy'].get('mtf_mode', 'Strict')})\n"
-        f"📊 <b>RSI:</b> {ctx.get('rsi15', 0):.0f}/{ctx.get('rsi1', 0):.0f}/{ctx.get('rsi2', 0):.0f} | <b>ADX:</b> {ctx.get('adx15', 0):.0f}/{ctx.get('adx1', 0):.0f}/{ctx.get('adx2', 0):.0f}\n"
-        f"🎯 <b>Scores:</b> L {ctx.get('scoreL', 0)}/9 • S {ctx.get('scoreS', 0)}/9 | <b>Regime:</b> {ctx.get('regime', '-')} (4h: <b>{reg_st}</b> {reg_mult:.2f}x | <code>{sz_mode}</code>)\n"
-        f"{pos_block}{shield_line}\n"
-        f"📅 <b>Today:</b> {state.get('alerts_today', 0)}/{config['risk']['max_trades_day']} tr • {state.get('losses_today', 0)}/{config['risk']['max_losses_day']} L • Eq: ${state.get('equity', 50.0):.2f}\n"
-        f"🕒 <b>Updated:</b> <code>{refreshed_ist}</code>"
-    )
+    lines = [
+        f"🤖 <b>SOL-MTF v7.4:</b> {'⏸ PAUSED' if paused else '✅ ACTIVE'} • <b>{_exec_badge(config)}</b>",
+        f"💼 <b>Equity:</b> <b>${eq:.2f}</b> | <b>Day:</b> <b>${day_pnl:+.2f}</b> ({day_pct:+.2f}%) | <b>Lock:</b> {'🔒' if day_locked else '✅'}",
+        f"📦 <b>Positions:</b> <b>{len(open_ex)}/{max_pos}</b> | <b>Active Risk:</b> <b>{active_risk_pct:.1f}%/{max_port_risk:.1f}%</b>",
+        f"🧠 <b>AI Gov:</b> <code>{gov_lbl}</code> | <b>Radar:</b> <code>{anom_lbl}</code> | <b>Shields:</b> {shield_str}",
+        "",
+        "<b>Configured Pairs:</b>",
+    ]
+
+    drill_btns: list[dict] = []
+    pair_regimes = state.get("pair_regimes", {})
+    for sym, p_cfg in pairs.items():
+        p_mkt = str(p_cfg.get("market", "perp")).upper()
+        p_mode = str(p_cfg.get("mode", "shadow")).upper()
+        p_strat = str(p_cfg.get("strategy", "v6.1"))
+        p_tf = str(p_cfg.get("exec_tf", "15m"))
+        ps = _pair_state_for(state, sym)
+        ctx = ps.get("last_context") or (state.get("last_context", {}) if sym == _primary_symbol(config) else {})
+        px = ctx.get("price")
+        if not px:
+            px = bingx_api.fetch_live_ticker(sym).get("price")
+        px_s = f"${charting._fmt_px(float(px))}" if px else "N/A"
+        reg_i = pair_regimes.get(sym)
+        reg_s = (
+            f"{reg_i.get('state', 'TREND')}({reg_i.get('adx4', 0):.0f})"
+            if isinstance(reg_i, dict)
+            else str(ps.get("regime_state", "PENDING"))
+        )
+        sym_open = tracker.get_open_trades(sym, include_pending=True)
+        sym_sh = tracker.get_open_shadow_trades(sym, include_pending=True)
+        if sym_open:
+            pos_badge = f"OPEN({sym_open[0]['side']})"
+        elif sym_sh:
+            pos_badge = f"SH:{sym_sh[0].get('status', 'OPEN')}"
+        else:
+            pos_badge = "FLAT"
+
+        if p_strat in ("early_ifvg", "squeeze_ignition"):
+            p_params = p_cfg.get("params") or {}
+            fee_g = p_params.get("max_fee_to_r_pct", 0.10)
+            key_ctx = f"{'IFVG' if p_strat == 'early_ifvg' else 'SQZ'} / FeeGate {fee_g}"
+        else:
+            key_ctx = f"L:{ctx.get('scoreL', 0)}/9 S:{ctx.get('scoreS', 0)}/9"
+        l_streak = int(ps.get("consecutive_losses", 0) or 0)
+        lines.append(
+            f"• <b>{html.escape(sym)}</b> | <code>{p_mkt}</code> | <b>{p_mode}</b> | <code>{html.escape(p_strat)}</code> | <code>{p_tf}</code>\n"
+            f"  {px_s} | 4h <b>{html.escape(reg_s)}</b> | <code>{pos_badge}</code> | {html.escape(key_ctx)} | {l_streak}L"
+        )
+        drill_btns.append({"text": f"🔎 {sym}", "callback_data": f"view:status:{sym}"})
+
+    lines.append(f"\n🕒 <b>Updated:</b> <code>{refreshed_ist}</code>")
     pause_btn = {"text": "▶️ Resume", "callback_data": "act:resume"} if paused else {"text": "⏸ Pause", "callback_data": "act:pause"}
-    return text, {
-        "inline_keyboard": [
-            [{"text": "🔄 Refresh", "callback_data": "view:status"}, {"text": "📈 Chart", "callback_data": "act:chart"}, pause_btn],
-            [{"text": "🌐 Pairs", "callback_data": "view:pairs"}, {"text": "💼 Balance", "callback_data": "view:balance"}, {"text": "📊 Perf", "callback_data": "view:perf:all"}],
-            [{"text": "🔬 Autopsy", "callback_data": "view:autopsy:all:all"}, {"text": "📋 Strats", "callback_data": "view:strategies:all"}, {"text": "⚙️ Config", "callback_data": "cfg:triggers"}],
-            [{"text": "🧹 Clear", "callback_data": "act:clear"}],
-        ]
-    }
+    kb_rows: list[list[dict]] = []
+    for i in range(0, len(drill_btns), 2):
+        kb_rows.append(drill_btns[i : i + 2])
+    kb_rows.extend([
+        [{"text": "🔄 Refresh", "callback_data": "view:status"}, {"text": "📈 Chart", "callback_data": "act:chart"}, pause_btn],
+        [{"text": "🌐 Pairs", "callback_data": "view:pairs"}, {"text": "💼 Balance", "callback_data": "view:balance"}, {"text": "📊 Perf", "callback_data": "view:perf:all"}],
+        [{"text": "🔬 Autopsy", "callback_data": "view:autopsy:all:all"}, {"text": "📋 Strats", "callback_data": "view:strategies:all"}, {"text": "⚙️ Config", "callback_data": "cfg:triggers"}],
+        [{"text": "🧹 Clear", "callback_data": "act:clear"}],
+    ])
+    return "\n".join(lines), {"inline_keyboard": kb_rows}
 
 
 _PAIR_TEST_LOCK = threading.Lock()
@@ -680,8 +815,9 @@ def _apply_pair_param_set(raw_symbol: str, key: str, raw_val: str, config: dict)
                 False,
                 f"❌ <b>{html.escape(sym_u)}</b> is not listed/active on BingX ({html.escape(str(vres.get('msg', 'unlisted')))}).",
             )
-        pairs_sec[sym_u] = {"mode": "shadow", "strategy": "v6.1", "confirmed_exec": False}
+        pairs_sec[sym_u] = {"mode": "shadow", "strategy": "v6.1", "market": "perp", "exec_tf": "15m", "confirmed_exec": False}
 
+    _snapshot_cfg(config, f"pair_set_{sym_u}")
     if target == "root":
         pairs_sec[sym_u][k] = val
     else:
@@ -1003,7 +1139,8 @@ def _register_pair_shadow(symbol: str, config: dict, strategy: str = "v6.1") -> 
         cur_mode = pairs_sec[sym_req].get("mode", "shadow")
         return True, False, f"ℹ️ <b>{html.escape(sym_req)}</b> is already registered in mode {_pair_mode_badge(cur_mode)}.", None
 
-    pairs_sec[sym_req] = {"mode": "shadow", "strategy": strategy, "confirmed_exec": False}
+    _snapshot_cfg(config, f"pair_add_{sym_req}")
+    pairs_sec[sym_req] = {"mode": "shadow", "strategy": strategy, "market": "perp", "exec_tf": "15m", "confirmed_exec": False}
     msg = (
         f"✅ <b>Added {html.escape(sym_req)}</b> in {_pair_mode_badge('shadow')} mode\n"
         f"• Contract cached: mintick=<code>{spec['mintick']}</code> | min_qty=<code>{spec['min_qty']}</code> | min_usdt=<code>${spec['min_usdt']}</code>\n"
@@ -1235,12 +1372,29 @@ def _apply_pair_mode_change(
             f"Newly added / shadow pairs require confirmation before enabling exchange execution:"
         ), mk
 
+    _snapshot_cfg(config, f"pair_mode_{sym_u}")
     pairs_sec = config.setdefault("pairs", {k: dict(v) for k, v in pairs.items()})
     pairs_sec.setdefault(sym_u, dict(pairs[sym_u]))
     pairs_sec[sym_u]["mode"] = new_m
     if new_m in ("vst", "live"):
         pairs_sec[sym_u]["confirmed_exec"] = True
     return True, True, f"✅ <b>{html.escape(sym_u)}</b> mode set to {_pair_mode_badge(new_m)}.", None
+
+
+def _remove_pair(raw_symbol: str, config: dict) -> tuple[bool, bool, str]:
+    sym_u = normalize_symbol(raw_symbol)
+    pairs = tracker.get_configured_pairs(config)
+    if sym_u not in pairs:
+        return False, False, f"❌ <code>{html.escape(sym_u)}</code> is not in configured pairs."
+    if len(pairs) <= 1:
+        return False, False, "🛡️ Cannot remove the last remaining configured pair."
+    has_open, reason = _has_open_exchange_position(sym_u, config)
+    if has_open:
+        return False, False, f"🛡️ Cannot remove <b>{html.escape(sym_u)}</b>: {html.escape(reason)}."
+    _snapshot_cfg(config, f"pair_rm_{sym_u}")
+    pairs_sec = config.setdefault("pairs", {k: dict(v) for k, v in pairs.items()})
+    pairs_sec.pop(sym_u, None)
+    return True, True, f"🗑️ Removed <b>{html.escape(sym_u)}</b> from configured pairs (use <code>/undo</code> to restore)."
 
 
 def _config_view(config: dict, tab: str = "triggers", diff_txt: str = "") -> tuple[str, dict]:
@@ -1266,7 +1420,7 @@ def _config_view(config: dict, tab: str = "triggers", diff_txt: str = "") -> tup
         n_off = sum(1 for p in pairs.values() if str(p.get("mode", "")).lower() == "off")
         pair_tfs = ", ".join(f"{s}:{p.get('exec_tf', '15m')}" for s, p in pairs.items())
         body = (
-            f"⚙️ <b>v7.3 — AI Governor, Portfolio Caps, Pairs &amp; Anomaly Radar</b>\n"
+            f"⚙️ <b>v7.4 — AI Governor, Portfolio Caps, Pairs &amp; Anomaly Radar</b>\n"
             f"• AI Risk Governor: <code>enabled={gov.get('enabled', True)}</code> | <code>mode={html.escape(str(gov.get('mode', 'shadow')))}</code> | <code>min_shadow_trades={gov.get('min_shadow_trades', 30)}</code>\n"
             f"• Portfolio Caps: <code>max_portfolio_risk_pct={r.get('max_portfolio_risk_pct', 6.0)}%</code> | <code>max_total_open_positions={r.get('max_total_open_positions', 2)}</code>\n"
             f"• Anomaly Radar: <code>enabled={anom['enabled']}</code> | <code>1h≥{anom['min_1h_pct']}%</code> | <code>vol≥${anom['min_vol_24h_usd']/1e6:.1f}M</code> | <code>{anom['scan_interval_min']}m</code>\n"
@@ -1327,88 +1481,121 @@ def _config_view(config: dict, tab: str = "triggers", diff_txt: str = "") -> tup
     return body + diff_txt, {"inline_keyboard": rows}
 
 
-def _perf_view(config: dict, mode_filter: str = "all") -> tuple[str, dict]:
+def _symbol_filter_row(prefix: str, config: dict | None, active_sym: str | None) -> list[dict]:
+    cur_s = (active_sym or "all").upper() if (active_sym and str(active_sym).lower() != "all") else "ALL"
+    syms = tracker.get_known_symbols(config)
+    row = [{"text": "• ALL •" if cur_s == "ALL" else "ALL", "callback_data": f"{prefix}:all"}]
+    for s in syms[:4]:
+        short = s.split("-")[0]
+        row.append({"text": f"• {short} •" if cur_s == s else short, "callback_data": f"{prefix}:{s}"})
+    return row
+
+
+def _perf_view(config: dict, mode_filter: str = "all", symbol_filter: str | None = None) -> tuple[str, dict]:
     mf = (mode_filter or "all").lower()
-    ov, _ = tracker.compute_stats(config["risk"].get("initial_capital", 50.0), mode_filter=mf)
+    sf = None if (not symbol_filter or str(symbol_filter).lower() == "all") else normalize_symbol(symbol_filter)
+    lbl = f"{mf.upper()} | {sf}" if sf else mf.upper()
+    ov, _ = tracker.compute_stats(config["risk"].get("initial_capital", 50.0), mode_filter=mf, symbol_filter=sf)
     text = (
-        f"📊 <b>PERFORMANCE — {mf.upper()} (trades.csv)</b>\n"
+        f"📊 <b>PERFORMANCE — {html.escape(lbl)} (trades.csv)</b>\n"
         f"• Trades: <b>{ov['n']}</b> ({ov['wins']}W / {ov['losses']}L / {ov['be']}BE)\n"
         f"• Win Rate: <b>{ov['wr']:.1f}%</b> | PF: <b>{ov['pf']:.2f}</b> | Exp: <b>{ov['exp_r']:+.2f}R</b>\n"
         f"• Net P&L: <b>${ov['net']:+.2f}</b> ({ov['net_pct']:+.1f}%) | Total: <b>{ov['total_r']:+.2f}R</b>\n"
         f"• Exits (TP/SL/Other): <b>{ov['tp']}/{ov['sl']}/{ov['other']}</b> | Best Win: <b>+{ov.get('max_win_streak', 0)}W</b> | Max Loss: <b>-{ov['max_streak']}L</b>"
     )
+    sf_cb = sf or "all"
     return text, {
         "inline_keyboard": [
             [
-                {"text": "• All •" if mf == "all" else "All", "callback_data": "view:perf:all"},
-                {"text": "• VST •" if mf == "vst" else "VST", "callback_data": "view:perf:vst"},
-                {"text": "• Paper •" if mf == "paper" else "Paper", "callback_data": "view:perf:paper"},
+                {"text": "• All •" if mf == "all" else "All", "callback_data": f"view:perf:all:{sf_cb}"},
+                {"text": "• VST •" if mf == "vst" else "VST", "callback_data": f"view:perf:vst:{sf_cb}"},
+                {"text": "• Paper •" if mf == "paper" else "Paper", "callback_data": f"view:perf:paper:{sf_cb}"},
             ],
-            [{"text": "🔬 Autopsy", "callback_data": f"view:autopsy:all:{mf}"}, {"text": "🤖 Status", "callback_data": "view:status"}],
+            _symbol_filter_row(f"view:perf:{mf}", config, sf),
+            [{"text": "🔬 Autopsy", "callback_data": f"view:autopsy:all:{mf}:{sf_cb}"}, {"text": "🤖 Status", "callback_data": "view:status"}],
         ]
     }
 
 
-def _strategies_view(config: dict, mode_filter: str = "all") -> tuple[str, dict]:
+def _strategies_view(config: dict, mode_filter: str = "all", symbol_filter: str | None = None) -> tuple[str, dict]:
     mf = (mode_filter or "all").lower()
-    _, by_t = tracker.compute_stats(config["risk"].get("initial_capital", 50.0), mode_filter=mf)
-    lines = [f"📋 <b>BY STRATEGY — {mf.upper()} (trades.csv)</b>"]
+    sf = None if (not symbol_filter or str(symbol_filter).lower() == "all") else normalize_symbol(symbol_filter)
+    lbl = f"{mf.upper()} | {sf}" if sf else mf.upper()
+    _, by_t = tracker.compute_stats(config["risk"].get("initial_capital", 50.0), mode_filter=mf, symbol_filter=sf)
+    lines = [f"📋 <b>BY STRATEGY — {html.escape(lbl)} (trades.csv)</b>"]
     for k, v in by_t.items():
         if v["n"] == 0 and k in ("NC_LONG", "NC_SHORT", "SW_LONG", "SW_SHORT"):
             continue
         wr = v["wins"] / v["n"] * 100 if v["n"] > 0 else 0.0
         lines.append(f"• <code>{k}</code>: {v['n']} tr | {wr:.0f}% WR | ${v['gw'] - v['gl']:+.2f}")
+    sf_cb = sf or "all"
     return "\n".join(lines), {
         "inline_keyboard": [
             [
-                {"text": "• All •" if mf == "all" else "All", "callback_data": "view:strategies:all"},
-                {"text": "• VST •" if mf == "vst" else "VST", "callback_data": "view:strategies:vst"},
-                {"text": "• Paper •" if mf == "paper" else "Paper", "callback_data": "view:strategies:paper"},
+                {"text": "• All •" if mf == "all" else "All", "callback_data": f"view:strategies:all:{sf_cb}"},
+                {"text": "• VST •" if mf == "vst" else "VST", "callback_data": f"view:strategies:vst:{sf_cb}"},
+                {"text": "• Paper •" if mf == "paper" else "Paper", "callback_data": f"view:strategies:paper:{sf_cb}"},
             ],
-            [{"text": "📊 Perf", "callback_data": f"view:perf:{mf}"}, {"text": "🤖 Status", "callback_data": "view:status"}],
+            _symbol_filter_row(f"view:strategies:{mf}", config, sf),
+            [{"text": "📊 Perf", "callback_data": f"view:perf:{mf}:{sf_cb}"}, {"text": "🤖 Status", "callback_data": "view:status"}],
         ]
     }
 
 
-def _autopsy_view(scope: str = "all", mode_filter: str = "all") -> tuple[str, dict]:
+def _autopsy_view(
+    scope: str = "all",
+    mode_filter: str = "all",
+    symbol_filter: str | None = None,
+    config: dict | None = None,
+) -> tuple[str, dict]:
     sc = (scope or "all").strip()
     mf = (mode_filter or "all").lower()
     if sc.lower() in MODE_FILTERS and mf == "all":
         mf = sc.lower()
         sc = "all"
-    txt = tracker.compute_autopsy_report(sc, mode_filter=mf)
+    sf = None if (not symbol_filter or str(symbol_filter).lower() == "all") else normalize_symbol(symbol_filter)
+    sf_cb = sf or "all"
+    txt = tracker.compute_autopsy_report(sc, mode_filter=mf, symbol_filter=sf)
     return txt, {
         "inline_keyboard": [
             [
-                {"text": "• All •" if mf == "all" else "All", "callback_data": f"view:autopsy:{sc}:all"},
-                {"text": "• VST •" if mf == "vst" else "VST", "callback_data": f"view:autopsy:{sc}:vst"},
-                {"text": "• Paper •" if mf == "paper" else "Paper", "callback_data": f"view:autopsy:{sc}:paper"},
-                {"text": "✋ Manual", "callback_data": f"view:autopsy:manual:{mf}"},
+                {"text": "• All •" if mf == "all" else "All", "callback_data": f"view:autopsy:{sc}:all:{sf_cb}"},
+                {"text": "• VST •" if mf == "vst" else "VST", "callback_data": f"view:autopsy:{sc}:vst:{sf_cb}"},
+                {"text": "• Paper •" if mf == "paper" else "Paper", "callback_data": f"view:autopsy:{sc}:paper:{sf_cb}"},
+                {"text": "✋ Manual", "callback_data": f"view:autopsy:manual:{mf}:{sf_cb}"},
+            ],
+            _symbol_filter_row(f"view:autopsy:{sc}:{mf}", config, sf),
+            [
+                {"text": "Summary", "callback_data": f"view:autopsy:all:{mf}:{sf_cb}"},
+                {"text": "IFVG", "callback_data": f"view:autopsy:IFVG:{mf}:{sf_cb}"},
+                {"text": "SQZ", "callback_data": f"view:autopsy:SQZ:{mf}:{sf_cb}"},
+                {"text": "PB", "callback_data": f"view:autopsy:PB:{mf}:{sf_cb}"},
             ],
             [
-                {"text": "Summary", "callback_data": f"view:autopsy:all:{mf}"},
-                {"text": "PB", "callback_data": f"view:autopsy:PB:{mf}"},
-                {"text": "BO", "callback_data": f"view:autopsy:BO:{mf}"},
-                {"text": "ST", "callback_data": f"view:autopsy:ST:{mf}"},
+                {"text": "BO", "callback_data": f"view:autopsy:BO:{mf}:{sf_cb}"},
+                {"text": "ST", "callback_data": f"view:autopsy:ST:{mf}:{sf_cb}"},
+                {"text": "MC", "callback_data": f"view:autopsy:MC:{mf}:{sf_cb}"},
+                {"text": "RB", "callback_data": f"view:autopsy:RB:{mf}:{sf_cb}"},
             ],
             [
-                {"text": "MC", "callback_data": f"view:autopsy:MC:{mf}"},
-                {"text": "RB", "callback_data": f"view:autopsy:RB:{mf}"},
-                {"text": "SW", "callback_data": f"view:autopsy:SW:{mf}"},
+                {"text": "SW", "callback_data": f"view:autopsy:SW:{mf}:{sf_cb}"},
                 {"text": "🤖 Status", "callback_data": "view:status"},
             ],
         ]
     }
 
 
-def _last_diagnostics_view(state: dict) -> str:
-    ctx = state.get("last_context", {})
+def _last_diagnostics_view(state: dict, symbol: str | None = None, config: dict | None = None) -> str:
+    sym = normalize_symbol(symbol) if symbol else (_primary_symbol(config) if config else "")
+    ps = _pair_state_for(state, sym) if sym else {}
+    ctx = ps.get("last_context") or (state.get("last_context", {}) if (not sym or not config or sym == _primary_symbol(config)) else {})
     if not ctx:
-        return "🔍 No bar context recorded yet."
+        return f"🔍 No bar context recorded yet{f' for {html.escape(sym)}' if sym else ''}."
     ph = f"{ctx['last_ph']:.4f}" if ctx.get("last_ph") is not None else "N/A"
     pl = f"{ctx['last_pl']:.4f}" if ctx.get("last_pl") is not None else "N/A"
+    hdr_sym = f" — {html.escape(sym)}" if sym else ""
     return (
-        f"🔍 <b>Last 15m Bar Parity Diagnostics</b>\n"
+        f"🔍 <b>Last {html.escape(str(ctx.get('exec_tf', '15m')))} Bar Parity Diagnostics{hdr_sym}</b>\n"
         f"• Close: <code>{ctx.get('price', 0):.4f}</code> | ATR(14): <code>{ctx.get('atr', 0):.4f}</code> (Rank {ctx.get('atr_rank', 0):.1f}%)\n"
         f"• Range/ATR: <b>{ctx.get('range_atr', 0)}x</b> | Vol/VolMA: <b>{ctx.get('vol_mult', 0)}x</b>\n"
         f"• EMAs 21/50/200: <code>{ctx.get('ema21', 0):.3f}</code> / <code>{ctx.get('ema50', 0):.3f}</code> / <code>{ctx.get('ema200', 0):.3f}</code>\n"
@@ -1419,13 +1606,15 @@ def _last_diagnostics_view(state: dict) -> str:
     )
 
 
-def _blocked_view(config: dict) -> str:
-    need_btc = config.get("strategy", {}).get("btc_mode", "Off") != "Off"
-    (df15, df1h, df4h), df_btc = _get_bt_data(config, need_btc=need_btc)
-    res = backtester.run_backtest(df15, df1h, df4h, config, df_btc)
+def _blocked_view(config: dict, symbol: str | None = None) -> str:
+    sym = normalize_symbol(symbol) if symbol else _primary_symbol(config)
+    p_cfg = tracker.get_pair_config(config, sym)
+    need_btc = p_cfg.get("strategy", {}).get("btc_mode", "Off") != "Off"
+    (df15, df1h, df4h), df_btc = _get_bt_data(p_cfg, need_btc=need_btc, symbol=sym)
+    res = backtester.run_backtest(df15, df1h, df4h, p_cfg, df_btc)
     blk = res["blocked"]
     tot = sum(blk.values()) or 1
-    lines = [f"🚧 <b>30d BLOCKERS & AUTOPSY ({len(df15)} bars)</b>"]
+    lines = [f"🚧 <b>30d BLOCKERS & AUTOPSY — {html.escape(sym)} ({len(df15)} bars)</b>"]
     for k, v in blk.items():
         if v > 0:
             lines.append(f"• {k}: <b>{v}</b> ({v / tot * 100:.1f}%)")
@@ -1441,7 +1630,7 @@ def _blocked_view(config: dict) -> str:
 
 def _send_live_chart(config: dict, state: dict | None = None, symbol: str | None = None) -> None:
     try:
-        sym = normalize_symbol(symbol) if symbol else config.get("symbols", ["SOL-USDT"])[0]
+        sym = normalize_symbol(symbol) if symbol else _primary_symbol(config)
         if symbol:
             base_u = config.get("api", {}).get("bingx_base_url", "https://open-api.bingx.com")
             vres = market_specs.validate_bingx_contract(sym, base_url=base_u)
@@ -1458,8 +1647,55 @@ def _send_live_chart(config: dict, state: dict | None = None, symbol: str | None
         send_telegram(f"⚠️ Chart error: <code>{html.escape(str(e))}</code>", state=state)
 
 
+def _start_replay_worker(trade_id: str | None, config: dict, state: dict | None = None) -> tuple[bool, str]:
+    """Renders an annotated closed-trade replay PNG asynchronously via _CHART_LOCK."""
+    row, src_lbl = tracker.find_trade_by_id(trade_id)
+    if not row:
+        q = html.escape(str(trade_id or "latest"))
+        return False, f"❌ Closed trade <code>{q}</code> not found in trades.csv or shadow_signals.csv."
+    if not _CHART_LOCK.acquire(blocking=False):
+        return False, "⏳ Another chart/replay render is currently running. Please wait."
+    _CHART_STATE["running"] = True
+    sym = str(row.get("symbol") or _primary_symbol(config)).upper()
+    tf = str(row.get("exec_tf") or "15m").lower()
+    if tf not in ("15m", "1h"):
+        tf = "15m"
+
+    def _worker() -> None:
+        try:
+            df = bingx_api.fetch_klines(sym, tf, 350, config.get("api", {}))
+            if df is None or df.empty:
+                raise ValueError(f"Empty {tf} klines for {sym}")
+            ent_ms = tracker._parse_ts_ms(row.get("timestamp_utc", ""))
+            ext_ms = tracker._parse_ts_ms(row.get("exit_time_utc", "")) or ent_ms
+            bar_ms = 3_600_000 if tf == "1h" else 900_000
+            win_df = df[(df["ts"] >= ent_ms - 30 * bar_ms) & (df["ts"] <= ext_ms + 20 * bar_ms)].reset_index(drop=True)
+            if len(win_df) < 15:
+                win_df = df.iloc[-90:].reset_index(drop=True)
+            png = charting.render_chart_png(win_df, sym, config, closed_trade=row, bars=len(win_df))
+            sv = html.escape(str(row.get("setup_verdict") or row.get("autopsy_tag") or "-"))
+            ev = html.escape(str(row.get("exit_verdict") or "-"))
+            cap = (
+                f"🎞 <b>Replay — {html.escape(sym)}</b> (<code>{html.escape(str(row.get('signal_id', '')))}</code> | {src_lbl})\n"
+                f"{html.escape(str(row.get('side', '')))} <code>{html.escape(str(row.get('trigger', '')))}</code> | "
+                f"<b>{html.escape(str(row.get('r_multiple', '0')))}R</b> ({html.escape(str(row.get('status', '')))}) | "
+                f"<code>{sv}</code> / <code>{ev}</code>"
+            )
+            send_photo(png, caption=cap, state=state)
+        except Exception as e:
+            send_telegram(f"⚠️ <b>Replay Failed — {html.escape(sym)}</b>\n<code>{html.escape(str(e))}</code>", state=state)
+        finally:
+            _CHART_STATE["running"] = False
+            _CHART_LOCK.release()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    _CHART_STATE["thread"] = t
+    t.start()
+    return True, f"🎞 Rendering replay for <code>{html.escape(str(row.get('signal_id', '')))}</code> ({html.escape(sym)})..."
+
+
 def _run_on_demand_news(config: dict, state: dict) -> str:
-    sym = config.get("symbols", ["SOL-USDT"])[0]
+    sym = _primary_symbol(config)
     ctx = state.get("last_context", {})
     tk = bingx_api.fetch_live_ticker(sym)
     candle = {
@@ -1481,15 +1717,19 @@ def _run_on_demand_news(config: dict, state: dict) -> str:
     )
 
 
-def _parse_autopsy_args(args: list[str]) -> tuple[str, str]:
-    scope, mode_filter = "all", "all"
-    for a in args[:2]:
+def _parse_autopsy_args(args: list[str]) -> tuple[str, str, str | None]:
+    scope, mode_filter, sym_filter = "all", "all", None
+    for a in args[:3]:
         al = a.lower()
         if al in MODE_FILTERS:
             mode_filter = al
+        elif al in ("all", "manual", "ifvg", "sqz", "pb", "bo", "st", "mc", "rb", "sw", "rv", "sq", "av"):
+            scope = a
+        elif "-" in a or len(a) >= 2:
+            sym_filter = normalize_symbol(a)
         else:
             scope = a
-    return scope, mode_filter
+    return scope, mode_filter, sym_filter
 
 
 def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
@@ -1521,8 +1761,9 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
             cb_id, msg_id, data = cb["id"], cb["message"]["message_id"], cb.get("data", "")
             _track_msg_id(state, msg_id)
 
-            if data == "view:status":
-                txt, mk = _status_view(config, state)
+            if data == "view:status" or data.startswith("view:status:"):
+                sym_s = data.split(":", 2)[2] if data.count(":") >= 2 else None
+                txt, mk = _status_view(config, state, symbol=sym_s)
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id, "Refreshed live price")
             elif data == "view:balance":
@@ -1530,25 +1771,33 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id, "Refreshed BingX balance")
             elif data == "view:perf" or data.startswith("view:perf:"):
-                mf = data.split(":", 2)[2] if data.count(":") >= 2 else "all"
-                txt, mk = _perf_view(config, mf)
+                segs = data.split(":")
+                mf = segs[2] if len(segs) >= 3 else "all"
+                sf = segs[3] if len(segs) >= 4 else None
+                txt, mk = _perf_view(config, mf, symbol_filter=sf)
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id)
             elif data == "view:strategies" or data.startswith("view:strategies:"):
-                mf = data.split(":", 2)[2] if data.count(":") >= 2 else "all"
-                txt, mk = _strategies_view(config, mf)
+                segs = data.split(":")
+                mf = segs[2] if len(segs) >= 3 else "all"
+                sf = segs[3] if len(segs) >= 4 else None
+                txt, mk = _strategies_view(config, mf, symbol_filter=sf)
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id)
             elif data == "view:autopsy" or data.startswith("view:autopsy:"):
                 segs = data.split(":")
                 sc = segs[2] if len(segs) >= 3 else "all"
                 mf = segs[3] if len(segs) >= 4 else "all"
-                txt, mk = _autopsy_view(sc, mf)
+                sf = segs[4] if len(segs) >= 5 else None
+                txt, mk = _autopsy_view(sc, mf, symbol_filter=sf, config=config)
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id)
             elif data == "view:hours" or data.startswith("view:hours:"):
-                mf = data.split(":", 2)[2] if data.count(":") >= 2 else "all"
-                edit_telegram(msg_id, tracker.compute_session_heatmap(mf), {"inline_keyboard": [[{"text": "🔬 Autopsy", "callback_data": f"view:autopsy:all:{mf}"}, {"text": "🤖 Status", "callback_data": "view:status"}]]})
+                segs = data.split(":")
+                mf = segs[2] if len(segs) >= 3 else "all"
+                sf = segs[3] if len(segs) >= 4 else None
+                sf_cb = sf or "all"
+                edit_telegram(msg_id, tracker.compute_session_heatmap(mf, symbol_filter=sf), {"inline_keyboard": [_symbol_filter_row(f"view:hours:{mf}", config, sf), [{"text": "🔬 Autopsy", "callback_data": f"view:autopsy:all:{mf}:{sf_cb}"}, {"text": "🤖 Status", "callback_data": "view:status"}]]})
                 answer_callback(cb_id)
             elif data.startswith("cfg:"):
                 txt, mk = _config_view(config, data.split(":", 1)[1])
@@ -1571,6 +1820,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 edit_telegram(msg_id, txt, mk)
                 answer_callback(cb_id, "Paused" if state["paused"] else "Resumed")
             elif data in ("exec:on", "exec:off"):
+                _snapshot_cfg(config, "exec_toggle")
                 ex = config.setdefault("execution", {"enabled": False, "mode": "vst", "test_only": False})
                 ex["enabled"] = (data == "exec:on")
                 config_changed = True
@@ -1600,6 +1850,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                         )
                         answer_callback(cb_id, "Live balance check failed")
                     else:
+                        _snapshot_cfg(config, "exec_confirm_live")
                         ex = config.setdefault("execution", {"enabled": False, "mode": "vst", "test_only": False})
                         ex["mode"] = "live"
                         ex["enabled"] = True
@@ -1608,7 +1859,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                         edit_telegram(msg_id, txt, mk)
                         answer_callback(cb_id, "LIVE USDT active")
             elif data == "act:panic_confirm":
-                sym = config.get("symbols", ["SOL-USDT"])[0]
+                sym = _primary_symbol(config)
                 exec_cfg = config.get("execution", {})
                 p_res = execution.panic_close_all(sym, exec_cfg)
                 tk = bingx_api.fetch_live_ticker(sym, exec_cfg=exec_cfg)
@@ -1797,6 +2048,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 trig = data.split(":", 1)[1]
                 if trig in ALL_TRIGGERS:
                     old_cfg = copy.deepcopy(config)
+                    _snapshot_cfg(config, f"tog_{trig}")
                     enabled = config.setdefault("strategy", {}).setdefault("enabled_triggers", ["PB", "BO", "ST", "MC", "RB", "SW"])
                     if trig in enabled:
                         enabled.remove(trig)
@@ -1812,6 +2064,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 if key in SETTINGS_SCHEMA:
                     sec, cfg_k = SETTINGS_SCHEMA[key][0], SETTINGS_SCHEMA[key][1]
                     old_cfg = copy.deepcopy(config)
+                    _snapshot_cfg(config, f"qset_{key}")
                     config.setdefault(sec, {})[cfg_k] = val
                     config_changed = True
                     answer_callback(cb_id, f"{key} = {val}")
@@ -1834,8 +2087,26 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
         cmd = parts[0].lower().split("@")[0]
 
         if cmd == "/status":
-            txt, mk = _status_view(config, state)
+            s_arg = parts[1] if len(parts) >= 2 else None
+            txt, mk = _status_view(config, state, symbol=s_arg)
             send_telegram(txt, mk, state=state)
+        elif cmd == "/undo":
+            ok_u, restored_u, diffs_u, name_u = state_io.restore_latest_config_snapshot(_CONFIG_FILE, current_cfg=config)
+            if ok_u and restored_u is not None:
+                config.clear()
+                config.update(restored_u)
+                config_changed = True
+                diff_txt = "\n".join(f"• <code>{html.escape(d)}</code>" for d in diffs_u[:12]) or "• <i>(No key differences)</i>"
+                send_telegram(
+                    f"↩️ <b>Config Restored</b> from <code>{html.escape(name_u)}</code>\n{diff_txt}",
+                    state=state,
+                )
+            else:
+                send_telegram(f"⚠️ <b>/undo failed:</b> <code>{html.escape(name_u)}</code>", state=state)
+        elif cmd == "/replay":
+            tid = parts[1] if len(parts) >= 2 else "latest"
+            _, info_msg = _start_replay_worker(tid, config, state=state)
+            send_telegram(info_msg, state=state)
         elif cmd == "/radar":
             _, info_msg = _start_radar_worker(config, state=state)
             send_telegram(info_msg, state=state)
@@ -1849,6 +2120,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 _, info_msg = _start_anomaly_sweep_worker(config, state=state, force_notify=True)
                 send_telegram(info_msg, state=state)
             elif sub_a in ("on", "off"):
+                _snapshot_cfg(config, f"anom_{sub_a}")
                 config.setdefault("anomaly_radar", {})["enabled"] = (sub_a == "on")
                 config_changed = True
                 txt, mk = _anomalies_view(config, notice=f"✅ Anomaly Radar turned <b>{sub_a.upper()}</b>.")
@@ -1876,6 +2148,11 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 if chg_a:
                     config_changed = True
                 send_telegram(msg_a, reply_markup=mk_a, state=state)
+            elif sub == "remove" and len(parts) >= 3:
+                _, chg_r, msg_r = _remove_pair(parts[2], config)
+                if chg_r:
+                    config_changed = True
+                send_telegram(msg_r, state=state)
             elif sub == "research" and len(parts) >= 3:
                 sym_r = normalize_symbol(parts[2])
                 r_days = 180
@@ -1933,9 +2210,10 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     "• <code>/pairs</code> — Multi-pair inline dashboard\n"
                     "• <code>/radar</code> — Two-tier universe discovery radar\n"
                     "• <code>/pair add &lt;SYMBOL&gt;</code> — Validate &amp; register in SHADOW\n"
-                    "• <code>/pair set &lt;SYMBOL&gt; &lt;key&gt; &lt;val&gt;</code> — Override strategy/entry_mode/risk_pct/rr_fixed/time_stop_bars/retest_ttl_bars/max_fee_to_r_pct\n"
+                    "• <code>/pair remove &lt;SYMBOL&gt;</code> — Remove pair (if flat)\n"
+                    "• <code>/pair set &lt;SYMBOL&gt; &lt;key&gt; &lt;val&gt;</code> — Override strategy/exec_tf/entry_mode/risk_pct/rr_fixed/time_stop_bars/retest_ttl_bars/max_fee_to_r_pct\n"
                     "• <code>/pair research &lt;SYMBOL&gt; [days=180]</code> — Fingerprint + AI grid + WF gates\n"
-                    "• <code>/pair test &lt;SYMBOL&gt; [strategy=v6.1|early_ifvg|squeeze_ignition] [days=150] [risk=3.0] [rr=2.0] [mem=0]</code>\n"
+                    "• <code>/pair test &lt;SYMBOL&gt; [strategy=v6.1|early_ifvg|squeeze_ignition] [tf=15m|1h] [days=180] [risk=3.0] [rr=2.0] [mem=0]</code>\n"
                     "• <code>/pair mode &lt;SYMBOL&gt; &lt;off|shadow|vst|live&gt;</code>",
                     state=state,
                 )
@@ -1946,16 +2224,19 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
             ex = config.setdefault("execution", {"enabled": False, "mode": "vst", "test_only": False})
             arg = parts[1].lower() if len(parts) >= 2 else ""
             if arg == "on":
+                _snapshot_cfg(config, "live_on")
                 ex["enabled"] = True
                 config_changed = True
                 txt, mk = _live_control_view(config, f"✅ Execution <b>ENABLED</b> ({ex.get('mode', 'vst').upper()}).")
                 send_telegram(txt, mk, state=state)
             elif arg == "off":
+                _snapshot_cfg(config, "live_off")
                 ex["enabled"] = False
                 config_changed = True
                 txt, mk = _live_control_view(config, "🛑 Execution <b>DISABLED</b> (Paper-only mode).")
                 send_telegram(txt, mk, state=state)
             elif arg == "vst":
+                _snapshot_cfg(config, "live_vst")
                 ex["mode"] = "vst"
                 config_changed = True
                 txt, mk = _live_control_view(config, "🧪 Switched target account to <b>VST DEMO</b>.")
@@ -1977,7 +2258,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 txt, mk = _live_control_view(config)
                 send_telegram(txt, mk, state=state)
         elif cmd == "/panic":
-            sym = config.get("symbols", ["SOL-USDT"])[0]
+            sym = _primary_symbol(config)
             mode_lbl = config.get("execution", {}).get("mode", "vst").upper()
             send_telegram(
                 f"🚨 <b>EMERGENCY FLATTEN ({sym} — {mode_lbl})</b>\n"
@@ -1998,30 +2279,48 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
             chart_sym = parts[1] if len(parts) >= 2 else None
             _send_live_chart(config, state, symbol=chart_sym)
         elif cmd == "/perf":
-            mf = parts[1].lower() if len(parts) >= 2 and parts[1].lower() in MODE_FILTERS else "all"
-            txt, mk = _perf_view(config, mf)
+            mf, sf = "all", None
+            for a in parts[1:3]:
+                if a.lower() in MODE_FILTERS:
+                    mf = a.lower()
+                else:
+                    sf = normalize_symbol(a)
+            txt, mk = _perf_view(config, mf, symbol_filter=sf)
             send_telegram(txt, mk, state=state)
         elif cmd == "/strategies":
-            mf = parts[1].lower() if len(parts) >= 2 and parts[1].lower() in MODE_FILTERS else "all"
-            txt, mk = _strategies_view(config, mf)
+            mf, sf = "all", None
+            for a in parts[1:3]:
+                if a.lower() in MODE_FILTERS:
+                    mf = a.lower()
+                else:
+                    sf = normalize_symbol(a)
+            txt, mk = _strategies_view(config, mf, symbol_filter=sf)
             send_telegram(txt, mk, state=state)
         elif cmd == "/autopsy":
-            sc, mf = _parse_autopsy_args(parts[1:])
-            txt, mk = _autopsy_view(sc, mf)
+            sc, mf, sf = _parse_autopsy_args(parts[1:])
+            txt, mk = _autopsy_view(sc, mf, symbol_filter=sf, config=config)
             send_telegram(txt, mk, state=state)
         elif cmd == "/hours":
-            mf = parts[1].lower() if len(parts) >= 2 and parts[1].lower() in MODE_FILTERS else "all"
-            send_telegram(tracker.compute_session_heatmap(mf), state=state)
+            mf, sf = "all", None
+            for a in parts[1:3]:
+                if a.lower() in MODE_FILTERS:
+                    mf = a.lower()
+                else:
+                    sf = normalize_symbol(a)
+            send_telegram(tracker.compute_session_heatmap(mf, symbol_filter=sf), state=state)
         elif cmd == "/last":
-            send_telegram(_last_diagnostics_view(state), state=state)
+            last_sym = parts[1] if len(parts) >= 2 else None
+            send_telegram(_last_diagnostics_view(state, symbol=last_sym, config=config), state=state)
         elif cmd == "/news":
             send_telegram(_run_on_demand_news(config, state), state=state)
         elif cmd == "/blocked":
-            send_telegram(_blocked_view(config), state=state)
+            blk_sym = parts[1] if len(parts) >= 2 else None
+            send_telegram(_blocked_view(config, symbol=blk_sym), state=state)
         elif cmd == "/close_paper":
-            sym = config.get("symbols", ["SOL-USDT"])[0]
+            sym = normalize_symbol(parts[1]) if len(parts) >= 2 else _primary_symbol(config)
             tk = bingx_api.fetch_live_ticker(sym, exec_cfg=config.get("execution", {}))
-            px = tk.get("price") or state.get("last_context", {}).get("price", 0.0)
+            ps = _pair_state_for(state, sym)
+            px = tk.get("price") or ps.get("last_context", {}).get("price", 0.0) or state.get("last_context", {}).get("price", 0.0)
             n, pnl = tracker.force_close_all_open(sym, float(px), config.get("risk", {}))
             if n:
                 state["equity"] = round(state.get("equity", 50.0) + pnl, 2)
@@ -2037,11 +2336,13 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
         elif cmd == "/macro":
             events = config.setdefault("shock_and_ai", {}).setdefault("macro_events_utc", [])
             if len(parts) >= 4 and parts[1].lower() == "add":
+                _snapshot_cfg(config, "macro_add")
                 ev = f"{parts[2]} {parts[3]}"
                 events.append(ev)
                 config_changed = True
                 send_telegram(f"🛡️ Added manual Macro Shield: <code>{ev} UTC</code>", state=state)
             elif len(parts) >= 2 and parts[1].lower() == "clear":
+                _snapshot_cfg(config, "macro_clear")
                 events.clear()
                 config_changed = True
                 send_telegram("🛡️ Cleared manual Macro Shield events.", state=state)
@@ -2073,6 +2374,9 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     "• <code>/scan &lt;sym&gt;</code> — Stage-2 tape + RSS + AI trade dossier",
                     "• <code>/anomalies [now|on|off|mute &lt;sym&gt;|unmute &lt;sym&gt;]</code>",
                     "• <code>/chart [sym]</code> — Live 15m chart for any BingX perp",
+                    "• <code>/replay [trade_id|latest]</code> — Annotated entry/SL/TP/exit replay PNG",
+                    "• <code>/undo</code> — Restore previous config.json snapshot (last 5 kept)",
+                    "• <code>/status [sym]</code> — Portfolio overview or single-pair deep dive",
                 ]
             )
             send_telegram("\n".join(lines), state=state)
@@ -2107,6 +2411,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     )
                     continue
             old_cfg = copy.deepcopy(config)
+            _snapshot_cfg(config, f"set_{key}")
             config.setdefault(sec, {})[cfg_k] = val
             config_changed = True
             diff = _run_config_diff(old_cfg, config) if run_bt else ""

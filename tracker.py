@@ -1962,16 +1962,77 @@ def _match_mode(row: dict, mode_filter: str | None) -> bool:
     return em == mf
 
 
-def compute_stats(initial_capital: float = 50.0, mode_filter: str | None = None) -> tuple[dict, dict]:
+def _match_symbol(row: dict, symbol_filter: str | None) -> bool:
+    if not symbol_filter or str(symbol_filter).lower() in ("all", ""):
+        return True
+    return str(row.get("symbol") or "").upper().strip() == str(symbol_filter).upper().strip()
+
+
+def get_known_symbols(config: dict | None = None) -> list[str]:
+    """Returns ordered union of configured pairs plus symbols seen in trades.csv / shadow_signals.csv."""
+    seen: list[str] = []
+    if config:
+        for sym in get_configured_pairs(config).keys():
+            su = str(sym).upper().strip()
+            if su and su not in seen:
+                seen.append(su)
+    for path in (TRADES_FILE, SHADOW_FILE):
+        for r in _read_rows(path):
+            su = str(r.get("symbol") or "").upper().strip()
+            if su and su not in seen:
+                seen.append(su)
+    return seen
+
+
+def find_trade_by_id(trade_id: str | None = None) -> tuple[dict | None, str]:
+    """Looks up a closed trade in trades.csv or shadow_signals.csv (or latest closed if omitted/'latest')."""
+    tid = str(trade_id or "").strip()
+    is_latest = (not tid) or tid.lower() == "latest"
+    closed_candidates: list[tuple[dict, str]] = []
+    for path, src_lbl in ((TRADES_FILE, "trades.csv"), (SHADOW_FILE, "shadow_signals.csv")):
+        for r in _read_rows(path):
+            if r.get("status") in ("OPEN", "PENDING_LIMIT", "TTL_EXPIRED", "POSTONLY_REJECTED"):
+                continue
+            if not is_latest:
+                if str(r.get("signal_id") or "").strip() == tid or str(r.get("order_id") or "").strip() == tid:
+                    return r, src_lbl
+            else:
+                closed_candidates.append((r, src_lbl))
+    if is_latest and closed_candidates:
+        closed_candidates.sort(
+            key=lambda x: _parse_ts_ms(x[0].get("exit_time_utc") or x[0].get("timestamp_utc") or ""),
+            reverse=True,
+        )
+        return closed_candidates[0]
+    return None, ""
+
+
+def _match_trigger_key(row: dict, strat_key: str) -> bool:
+    first = (row.get("trigger") or "").split()[0].upper()
+    sk = strat_key.upper()
+    if first == sk:
+        return True
+    if sk == "IFVG" and "IFVG" in first:
+        return True
+    if sk == "SQZ" and ("SQZ" in first or "SQUEEZE" in first):
+        return True
+    return False
+
+
+def compute_stats(
+    initial_capital: float = 50.0,
+    mode_filter: str | None = None,
+    symbol_filter: str | None = None,
+) -> tuple[dict, dict]:
     rows = [
         r for r in _read_rows(TRADES_FILE)
-        if r.get("status") != "OPEN" and _match_mode(r, mode_filter)
+        if r.get("status") != "OPEN" and _match_mode(r, mode_filter) and _match_symbol(r, symbol_filter)
     ]
     overall = {
         "n": 0, "wins": 0, "losses": 0, "be": 0, "gw": 0.0, "gl": 0.0,
         "max_streak": 0, "max_win_streak": 0, "tp": 0, "sl": 0, "other": 0, "total_r": 0.0, "net": 0.0,
     }
-    trig_keys = ["PB", "BO", "ST", "MC", "RV", "SQ", "AV", "RB", "SW", "NC_LONG", "NC_SHORT", "SW_LONG", "SW_SHORT"]
+    trig_keys = ["PB", "BO", "ST", "MC", "RV", "SQ", "AV", "RB", "SW", "IFVG", "SQZ", "NC_LONG", "NC_SHORT", "SW_LONG", "SW_SHORT"]
     by_trig = {k: {"n": 0, "wins": 0, "gw": 0.0, "gl": 0.0} for k in trig_keys}
     cur_streak = 0
     cur_win_streak = 0
@@ -2073,7 +2134,7 @@ def _manual_autopsy_report(closed: list[dict], mode_lbl: str = "ALL") -> str:
 
 def _strategy_autopsy_report(closed: list[dict], strat_key: str, mode_lbl: str = "ALL") -> str:
     key = strat_key.upper()
-    rows = [r for r in closed if (r.get("trigger") or "").split()[0].upper() == key]
+    rows = [r for r in closed if _match_trigger_key(r, key)]
     if not rows:
         return f"🔬 <b>Strategy Autopsy ({html.escape(key)} — {mode_lbl}):</b> No closed trades yet."
 
@@ -2225,6 +2286,7 @@ def compute_autopsy_report(
     mode_filter: str | None = None,
     min_shadow_trades: int = 30,
     initial_capital: float = 50.0,
+    symbol_filter: str | None = None,
 ) -> str:
     mf = (mode_filter or "all").lower()
     sc = (scope or "all").strip()
@@ -2232,12 +2294,16 @@ def compute_autopsy_report(
         mf = sc.lower()
         sc = "all"
 
-    mode_lbl = mf.upper()
+    sym_lbl = str(symbol_filter).upper().strip() if symbol_filter and str(symbol_filter).lower() != "all" else ""
+    mode_lbl = f"{mf.upper()} | {sym_lbl}" if sym_lbl else mf.upper()
     closed = [
         r for r in _read_rows(TRADES_FILE)
-        if r.get("status") != "OPEN" and _match_mode(r, mf)
+        if r.get("status") != "OPEN" and _match_mode(r, mf) and _match_symbol(r, symbol_filter)
     ]
-    shadows = [r for r in _read_rows(SHADOW_FILE) if r.get("status") != "OPEN"]
+    shadows = [
+        r for r in _read_rows(SHADOW_FILE)
+        if r.get("status") != "OPEN" and _match_symbol(r, symbol_filter)
+    ]
 
     if sc.lower() not in ("all", ""):
         if sc.lower() == "manual":
@@ -2428,14 +2494,16 @@ def compute_autopsy_report(
     return "\n".join(lines)
 
 
-def compute_session_heatmap(mode_filter: str | None = None) -> str:
+def compute_session_heatmap(mode_filter: str | None = None, symbol_filter: str | None = None) -> str:
     mf = (mode_filter or "all").lower()
+    sym_lbl = str(symbol_filter).upper().strip() if symbol_filter and str(symbol_filter).lower() != "all" else ""
+    lbl = f"{mf.upper()} | {sym_lbl}" if sym_lbl else mf.upper()
     closed = [
         r for r in _read_rows(TRADES_FILE)
-        if r.get("status") != "OPEN" and _match_mode(r, mf)
+        if r.get("status") != "OPEN" and _match_mode(r, mf) and _match_symbol(r, symbol_filter)
     ]
     if not closed:
-        return f"🕒 <b>Session Heatmap ({mf.upper()}):</b> No closed trades yet."
+        return f"🕒 <b>Session Heatmap ({lbl}):</b> No closed trades yet."
     sessions = {"Asia (00-08 UTC)": [], "London (08-16 UTC)": [], "NY (16-24 UTC)": []}
     for r in closed:
         try:
@@ -2445,7 +2513,7 @@ def compute_session_heatmap(mode_filter: str | None = None) -> str:
             sessions[key].append(_f(r.get("r_multiple")))
         except Exception:
             continue
-    lines = [f"🕒 <b>Session Win-Rate Heatmap — {mf.upper()}</b>"]
+    lines = [f"🕒 <b>Session Win-Rate Heatmap — {lbl}</b>"]
     for name, rs in sessions.items():
         if not rs:
             lines.append(f"• {name}: 0 trades")

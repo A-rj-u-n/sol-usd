@@ -104,7 +104,16 @@ def render_chart_png(
     for spine in ax.spines.values():
         spine.set_color("#2a2e39")
 
-    mode_lbl = f"Post-Mortem ({closed_trade['trigger']})" if closed_trade else "15m Live Chart"
+    if closed_trade:
+        r_mult = closed_trade.get("r_multiple", "")
+        tag = closed_trade.get("setup_verdict") or closed_trade.get("autopsy_tag") or ""
+        ex_tag = closed_trade.get("exit_verdict") or ""
+        extra = f" | {r_mult}R" if r_mult != "" else ""
+        if tag or ex_tag:
+            extra += f" [{tag or '-'} / {ex_tag or '-'}]"
+        mode_lbl = f"Replay ({closed_trade.get('trigger', '')}){extra}"
+    else:
+        mode_lbl = "15m Live Chart"
     ax.set_title(f"{symbol} • {mode_lbl} (Last: {_fmt_px(last_px)} UTC)", color="#ffffff", fontsize=11, pad=10, loc="left")
     ax.legend(loc="upper left", facecolor="#1e222d", edgecolor="#2a2e39", labelcolor="#d1d4dc", fontsize=7.5, ncol=3)
 
