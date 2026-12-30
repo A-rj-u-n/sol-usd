@@ -18,3 +18,4 @@ tactical_proposals.json
 news_sentinel_state.json
 alert_router_state.json
 drift_audit_state.json
+vm_hygiene_state.json

@@ -34,6 +34,7 @@ import strategy_registry
 import sweep
 import tactical_strategist
 import tracker
+import vm_hygiene
 
 _CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 _CHART_LOCK = threading.Lock()
@@ -145,6 +146,7 @@ SETTINGS_SCHEMA = {
     "anomaly_enabled":          ("anomaly_radar", "enabled", _parse_bool, lambda x: True, "Enable Anomaly Radar (true|false)", False),
     "anomaly_min_1h_pct":       ("anomaly_radar", "min_1h_pct", float, lambda x: 3.0 <= x <= 25.0, "Anomaly 1h move trigger % (3.0-25.0)", False),
     "anomaly_min_vol_usd":      ("anomaly_radar", "min_vol_24h_usd", float, lambda x: 1000000 <= x <= 100000000, "Anomaly min 24h quote volume USD (1M-100M)", False),
+    "ws_enabled":               ("ws_bus", "enabled", _parse_bool, lambda x: True, "Enable BingX WebSocket bus (true|false)", False),
 }
 
 BOT_COMMANDS = [
@@ -167,6 +169,7 @@ BOT_COMMANDS = [
     {"command": "audit", "description": "Drift & autopsy auditor (/audit [SYMBOL])"},
     {"command": "shield", "description": "Per-pod News Shields (/shield [status|clear|set])"},
     {"command": "digest", "description": "Daily P2 digest & multi-pod equity sparkline"},
+    {"command": "hygiene", "description": "Run 1GB VM cache/buffer hygiene & disk stats"},
     {"command": "undo", "description": "Restore previous config.json snapshot"},
     {"command": "perf", "description": "Live P&L, WR & PF (/perf vst | paper | all)"},
     {"command": "strategies", "description": "Per-strategy performance (/strategies vst | paper)"},
@@ -684,8 +687,10 @@ def _status_view(config: dict, state: dict, symbol: str | None = None) -> tuple[
         ttl_tag = f" | {ttl_s}" if ttl_s else ""
         sh_b = news_sentinel.shield_badge(ps)
         sh_tag = f" | {sh_b}" if sh_b else ""
+        bkt = str(p_cfg.get("correlation_bucket") or "").strip()
+        bkt_tag = f" | bkt:{html.escape(bkt)}" if bkt else ""
         lines.append(
-            f"• <b>{html.escape(sym)}</b> | <code>{p_mkt}</code> | <b>{p_mode}</b> | <code>{html.escape(p_strat)}</code> | <code>{p_tf}</code>{ttl_tag}{sh_tag}\n"
+            f"• <b>{html.escape(sym)}</b> | <code>{p_mkt}</code> | <b>{p_mode}</b> | <code>{html.escape(p_strat)}</code> | <code>{p_tf}</code>{bkt_tag}{ttl_tag}{sh_tag}\n"
             f"  {px_s} | 4h <b>{html.escape(reg_s)}</b> | <code>{pos_badge}</code> | {html.escape(key_ctx)} | {l_streak}L"
         )
         drill_btns.append({"text": f"🔎 {sym}", "callback_data": f"view:status:{sym}"})
@@ -811,9 +816,10 @@ def normalize_symbol(raw: str) -> str:
 
 
 _PAIR_PARAM_SCHEMA = {
-    "strategy":         ("root", str, lambda x: strategy_registry.is_registered_strategy(x), "registered core/custom strategy"),
-    "exec_tf":          ("root", str, lambda x: x in ("15m", "1h", "4h"), "15m|1h|4h"),
-    "market":           ("root", str, lambda x: x in ("perp", "spot"), "perp|spot"),
+    "strategy":           ("root", str, lambda x: strategy_registry.is_registered_strategy(x), "registered core/custom strategy"),
+    "exec_tf":            ("root", str, lambda x: x in ("15m", "1h", "4h"), "15m|1h|4h"),
+    "market":             ("root", str, lambda x: x in ("perp", "spot"), "perp|spot"),
+    "correlation_bucket": ("root", str, lambda x: 1 <= len(x.strip()) <= 32, "bucket name (e.g. high_flow_l1, btc_major)"),
     "entry_mode":       ("params", str, lambda x: x in ("taker", "maker_retest"), "taker|maker_retest"),
     "risk_pct":         ("params", float, lambda x: 0.5 <= x <= 5.0, "0.5..5.0"),
     "rr_fixed":         ("params", float, lambda x: 1.0 <= x <= 4.0, "1.0..4.0"),
@@ -2591,6 +2597,9 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 send_telegram(_shield_status_view(state), state=state)
         elif cmd == "/digest":
             _send_digest_with_sparkline(config, state=state, clear_p2=False)
+        elif cmd == "/hygiene":
+            h_stats = vm_hygiene.run_nightly_hygiene(os.path.dirname(os.path.abspath(__file__)), config)
+            send_telegram(html.escape(vm_hygiene.format_hygiene_line(h_stats)), state=state)
         elif cmd == "/playbooks":
             sub_p = parts[1].lower() if len(parts) >= 2 else "active"
             if sub_p == "retired":
@@ -2893,6 +2902,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     "• <code>/audit [sym]</code> — Read-only Drift &amp; Autopsy Auditor",
                     "• <code>/shield [status|clear &lt;sym&gt;|set &lt;sym&gt; &lt;min&gt;]</code> — Manage News Sentinel Shields",
                     "• <code>/digest</code> — P2 Daily Digest &amp; multi-pod equity sparkline",
+                    "• <code>/hygiene</code> — Run 1GB VM cache/buffer hygiene &amp; disk stats",
                     "• <code>/undo</code> — Restore previous config.json snapshot (last 5 kept)",
                     "• <code>/status [sym]</code> — Portfolio overview or single-pair deep dive",
                 ]

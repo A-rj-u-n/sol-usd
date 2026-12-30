@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, ROUND_DOWN
+import hashlib
+import hmac
+import os
 import time
 from typing import Any
+from urllib.parse import urlencode
 
 import pandas as pd
 import requests
@@ -11,7 +16,19 @@ import requests
 import bingx_api
 from adapters.base import IPRateLimiter, MarketAdapter, SHARED_BINGX_LIMITER, register_adapter
 
-SPOT_EXECUTION_ERROR = "BingX Spot OCO execution lands in v8.0 Phase 4 — use SHADOW mode for spot research"
+SPOT_VST_ERROR = "BingX Spot has no VST mode — use SHADOW for paper testing or explicit LIVE"
+
+
+def _round_down_step(val: float, step: float) -> float:
+    d_val = Decimal(str(max(0.0, float(val))))
+    d_step = Decimal(str(max(1e-12, float(step))))
+    return float((d_val / d_step).to_integral_value(rounding=ROUND_DOWN) * d_step)
+
+
+def _spot_credentials() -> tuple[str, str]:
+    k = os.getenv("BINGX_LIVE_API_KEY") or os.getenv("BINGX_API_KEY", "")
+    s = os.getenv("BINGX_LIVE_SECRET_KEY") or os.getenv("BINGX_SECRET_KEY", "")
+    return k.strip(), s.strip()
 
 
 def _norm_spot_symbol(raw: str) -> str:
@@ -192,11 +209,142 @@ class BingXSpotAdapter(MarketAdapter):
         except Exception as e:
             return {"ok": False, "code": -2, "msg": str(e)}
 
+    def _signed_spot_request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        timeout: int = 12,
+    ) -> dict[str, Any]:
+        api_key, secret = _spot_credentials()
+        if not api_key or not secret:
+            return {"ok": False, "code": -1, "msg": "Missing BINGX_LIVE_API_KEY / BINGX_LIVE_SECRET_KEY", "data": None}
+        p = {k: v for k, v in (params or {}).items() if v is not None}
+        p["recvWindow"] = 5000
+        p["timestamp"] = int(time.time() * 1000)
+        sorted_items = sorted(p.items(), key=lambda x: x[0])
+        raw_query = "&".join(f"{k}={v}" for k, v in sorted_items)
+        sig = hmac.new(secret.encode("utf-8"), raw_query.encode("utf-8"), hashlib.sha256).hexdigest()
+        url = f"{self.base_url}{path}?{urlencode(sorted_items)}&signature={sig}"
+        try:
+            r = requests.request(method.upper(), url, headers={"X-BX-APIKEY": api_key}, timeout=timeout)
+            body = r.json()
+            if int(body.get("code", -1)) == 0:
+                return {"ok": True, "code": 0, "msg": "ok", "data": body.get("data")}
+            return {"ok": False, "code": body.get("code"), "msg": str(body.get("msg") or ""), "data": body.get("data")}
+        except Exception as e:
+            return {"ok": False, "code": -2, "msg": str(e), "data": None}
+
+    @staticmethod
+    def _assert_not_vst(cfg: dict[str, Any] | None) -> None:
+        exec_mode = str(((cfg or {}).get("execution") or {}).get("mode", "live")).lower()
+        if exec_mode == "vst":
+            raise ValueError(SPOT_VST_ERROR)
+
     def place_bracket(self, symbol: str, sig: dict[str, Any], cfg: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-        raise NotImplementedError(SPOT_EXECUTION_ERROR)
+        """
+        Places a BingX Spot BUY entry followed by an OCO SELL exit bracket (TP limit + SL stop-limit).
+        Strict safety guard: rejects mode='vst' because BingX Spot has no demo environment.
+        Computes net received base qty after 0.10% fee rounded DOWN to stepSize.
+        """
+        self._assert_not_vst(cfg)
+        sym_u = self.normalize_symbol(symbol)
+        spec = self.get_contract_specs(sym_u)
+        tick = float(spec.get("mintick", 0.0001))
+        step = float(spec.get("min_qty", 0.001))
+        min_notional = max(self.min_notional_usdt, float(spec.get("min_usdt", self.min_notional_usdt)))
+
+        entry_px = float(sig.get("entry") or 0.0)
+        tp_px = float(sig.get("tp2") or sig.get("tp1") or 0.0)
+        sl_px = float(sig.get("sl") or 0.0)
+        raw_qty = float(sig.get("qty") or 0.0)
+        e_mode = str(sig.get("entry_mode", "taker")).lower()
+        ord_type = "LIMIT" if e_mode == "maker_retest" else "MARKET"
+
+        qty = _round_down_step(raw_qty, step)
+        notional = qty * entry_px
+        if qty <= 0.0 or notional < min_notional:
+            return {
+                "ok": False,
+                "code": -10,
+                "msg": f"Spot order notional ${notional:.2f} below minimum ${min_notional:.2f}",
+                "data": None,
+            }
+
+        entry_params: dict[str, Any] = {
+            "symbol": sym_u,
+            "side": "BUY",
+            "type": ord_type,
+            "quantity": qty,
+        }
+        if ord_type == "LIMIT":
+            entry_params["price"] = _round_down_step(float(sig.get("limit_px") or entry_px), tick)
+        entry_res = self._signed_spot_request("POST", "/openApi/spot/v1/trade/order", params=entry_params)
+        if not entry_res.get("ok"):
+            return entry_res
+
+        ent_data = entry_res.get("data") or {}
+        exec_qty = float(ent_data.get("executedQty") or qty)
+        fee_rate = float(kwargs.get("fee_rate", self.taker_fee_pct / 100.0))
+        # Net received base asset after BingX base-asset spot fee, rounded DOWN to stepSize
+        net_qty = _round_down_step(exec_qty * (1.0 - fee_rate), step)
+        if net_qty <= 0.0:
+            return {
+                "ok": False,
+                "code": -11,
+                "msg": f"Net received base qty after {fee_rate * 100:.2f}% fee is zero",
+                "entry": ent_data,
+            }
+
+        tp_round = _round_down_step(tp_px, tick)
+        sl_trig = _round_down_step(sl_px, tick)
+        sl_buf_pct = float(kwargs.get("sl_limit_slip_pct", 0.3))
+        sl_ord_px = _round_down_step(sl_trig * (1.0 - sl_buf_pct / 100.0), tick)
+
+        oco_params = {
+            "symbol": sym_u,
+            "side": "SELL",
+            "quantity": net_qty,
+            "limitPrice": tp_round,
+            "triggerPrice": sl_trig,
+            "orderPrice": sl_ord_px,
+        }
+        oco_res = self._signed_spot_request("POST", "/openApi/spot/v1/oco/order", params=oco_params)
+        return {
+            "ok": bool(oco_res.get("ok")),
+            "code": oco_res.get("code"),
+            "msg": oco_res.get("msg", ""),
+            "market": "spot",
+            "symbol": sym_u,
+            "executed_qty": exec_qty,
+            "net_qty": net_qty,
+            "fee_rate": fee_rate,
+            "entry_order": ent_data,
+            "oco_order": oco_res.get("data"),
+            "oco_submitted": oco_params,
+        }
 
     def reconcile_fills(self, symbol: str, cfg: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-        raise NotImplementedError(SPOT_EXECUTION_ERROR)
+        """Reconciles Spot open orders and recent closed history orders (rejects mode='vst')."""
+        self._assert_not_vst(cfg)
+        sym_u = self.normalize_symbol(symbol)
+        limit = max(1, min(100, int(kwargs.get("limit", 50))))
+        open_res = self._signed_spot_request("GET", "/openApi/spot/v1/trade/openOrders", params={"symbol": sym_u})
+        hist_res = self._signed_spot_request("GET", "/openApi/spot/v1/trade/historyOrders", params={"symbol": sym_u, "limit": limit})
+        open_list = open_res.get("data") if isinstance(open_res.get("data"), list) else (
+            (open_res.get("data") or {}).get("orders", []) if isinstance(open_res.get("data"), dict) else []
+        )
+        hist_list = hist_res.get("data") if isinstance(hist_res.get("data"), list) else (
+            (hist_res.get("data") or {}).get("orders", []) if isinstance(hist_res.get("data"), dict) else []
+        )
+        return {
+            "ok": bool(open_res.get("ok") and hist_res.get("ok")),
+            "symbol": sym_u,
+            "open_orders": open_list,
+            "history_orders": hist_list,
+            "open_ok": bool(open_res.get("ok")),
+            "history_ok": bool(hist_res.get("ok")),
+        }
 
 
 register_adapter("bingx", "spot", BingXSpotAdapter)

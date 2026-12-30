@@ -349,6 +349,24 @@ def check_portfolio_risk_caps(
     if max_port_risk_pct > 0 and proj_risk_pct > max_port_risk_pct + 1e-9:
         return False, f"Portfolio risk cap ({proj_risk_pct:.2f}% > {max_port_risk_pct:.2f}%)"
 
+    # Correlation Bucket Cap (prevents double-exposing two correlated alts in the same bucket)
+    bucket_cfg = config.get("correlation_buckets") or {}
+    max_per_bucket = int(bucket_cfg.get("max_positions_per_bucket", 0) or 0)
+    if max_per_bucket > 0:
+        pairs_map = get_configured_pairs(config)
+        sym_u = str(symbol or "").upper().strip()
+        target_bucket = str((pairs_map.get(sym_u) or {}).get("correlation_bucket") or "").strip().lower()
+        if target_bucket:
+            bucket_open = 0
+            for (o_sym, _) in active_keys:
+                if o_sym == sym_u:
+                    continue
+                o_bucket = str((pairs_map.get(o_sym) or {}).get("correlation_bucket") or "").strip().lower()
+                if o_bucket == target_bucket:
+                    bucket_open += 1
+            if bucket_open >= max_per_bucket:
+                return False, f"BUCKET_CAP ({target_bucket}: {bucket_open}/{max_per_bucket})"
+
     return True, "OK"
 
 

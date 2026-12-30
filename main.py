@@ -27,6 +27,8 @@ import strategies
 import strategy_registry
 import telegram_bot
 import tracker
+import vm_hygiene
+import ws_bus
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -1144,8 +1146,17 @@ if __name__ == "__main__":
         if "--once" in sys.argv:
             run_once()
         else:
-            print("Started SOL-MTF v8.0-p3 Scanner + Execution + Watchdog...")
+            print("Started SOL-MTF v8.0 Scanner + Execution + Watchdog...")
             telegram_bot.register_commands()
+            init_cfg = _load_config()
+            ws_client = ws_bus.BingXWebSocketBus(init_cfg)
+            ws_subs = [
+                (s, str(pi.get("exec_tf") or "15m"))
+                for s, pi in tracker.get_configured_pairs(init_cfg).items()
+                if str(pi.get("mode", "shadow")).lower() != "off" and str(pi.get("market", "perp")).lower() == "perp"
+            ]
+            if ws_client.start(ws_subs):
+                print(f"[WS BUS] Connected subscriptions: {len(ws_subs)}")
             next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
             next_prox = time.time() + 30
             while True:
@@ -1204,6 +1215,19 @@ if __name__ == "__main__":
                             telegram_bot.maybe_start_periodic_news_sentinel(config, state)
                             if drift_auditor.should_run_weekly_audit():
                                 telegram_bot.start_drift_audit_worker(config, state=state)
+                            if vm_hygiene.should_run_nightly_hygiene():
+                                h_stats = vm_hygiene.run_nightly_hygiene(BASE_DIR, config)
+                                alert_router.route_alert("P2", vm_hygiene.format_hygiene_line(h_stats), category="vm_hygiene", cfg=config)
+                        ws_client.maybe_renew_listen_key()
+                        fill_evs = ws_client.pop_fill_events()
+                        if fill_evs:
+                            for sym in reconcile_syms:
+                                try:
+                                    pair_cfg = tracker.get_pair_config(config, sym)
+                                    ex_closed = tracker.reconcile_exchange_trades(sym, pair_cfg)
+                                    _handle_closed_trades(ex_closed, pair_cfg, state, closed_bar_ts)
+                                except Exception as ws_rec_exc:
+                                    print(f"[WS RECONCILE ERROR] {sym}: {ws_rec_exc}")
                         next_prox = time.time() + 30
 
                     if time.time() >= next_scan:

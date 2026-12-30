@@ -67,10 +67,11 @@ def test_rate_limiter_and_adapters(monkeypatch):
     assert s_spec["taker_fee_pct"] == 0.10
     assert s_spec["min_usdt"] >= 5.0
 
-    with pytest.raises(NotImplementedError, match="v8.0 Phase 4"):
-        spot.place_bracket("BTC-USDT", {}, {})
-    with pytest.raises(NotImplementedError, match="v8.0 Phase 4"):
-        spot.reconcile_fills("BTC-USDT", {})
+    # v8.0 Phase 4: Spot rejects VST mode loudly (no demo environment on BingX Spot)
+    with pytest.raises(ValueError, match="no VST mode"):
+        spot.place_bracket("BTC-USDT", {}, {"execution": {"mode": "vst"}})
+    with pytest.raises(ValueError, match="no VST mode"):
+        spot.reconcile_fills("BTC-USDT", {"execution": {"mode": "vst"}})
 
 
 # ---------------------------------------------------------------------------

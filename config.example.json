@@ -4,13 +4,15 @@
       "mode": "vst",
       "strategy": "v6.1",
       "market": "perp",
-      "exec_tf": "15m"
+      "exec_tf": "15m",
+      "correlation_bucket": "high_flow_l1"
     },
     "HYPE-USDT": {
       "mode": "shadow",
       "strategy": "early_ifvg",
       "market": "perp",
       "exec_tf": "15m",
+      "correlation_bucket": "high_flow_l1",
       "params": {
         "entry_mode": "maker_retest",
         "retest_ttl_bars": 2,
@@ -210,5 +212,18 @@
   },
   "alert_router": {
     "p1_cooldown_sec": 300
+  },
+  "ws_bus": {
+    "enabled": false,
+    "listen_key_renew_min": 30,
+    "reconnect_max_sec": 30
+  },
+  "correlation_buckets": {
+    "max_positions_per_bucket": 1
+  },
+  "vm_hygiene": {
+    "cache_max_age_hours": 48,
+    "cache_max_mb": 50.0,
+    "max_config_backups": 5
   }
 }
