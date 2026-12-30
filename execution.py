@@ -259,12 +259,27 @@ def get_all_orders(symbol: str, limit: int = 25, exec_cfg: dict | None = None) -
     )
 
 
-def get_position_history(symbol: str, limit: int = 15, exec_cfg: dict | None = None) -> dict:
-    """Returns recently closed Hedge Mode positions with realized PnL and close price."""
+def get_position_history(
+    symbol: str,
+    limit: int = 20,
+    exec_cfg: dict | None = None,
+    start_time_ms: int | None = None,
+    end_time_ms: int | None = None,
+) -> dict:
+    """Returns recently closed Hedge Mode positions; always sends integer ms startTime & endTime."""
+    end_ms = int(end_time_ms) if end_time_ms is not None else int(time.time() * 1000)
+    start_ms = int(start_time_ms) if start_time_ms is not None else max(0, end_ms - 7 * 86_400_000)
+    if start_ms >= end_ms:
+        start_ms = max(0, end_ms - 60_000)
     return _signed_request(
         "GET",
         "/openApi/swap/v2/trade/positionHistory",
-        {"symbol": symbol, "limit": int(limit)},
+        {
+            "symbol": symbol,
+            "limit": int(limit),
+            "startTime": start_ms,
+            "endTime": end_ms,
+        },
         exec_cfg,
     )
 

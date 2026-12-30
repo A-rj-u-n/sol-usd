@@ -19,7 +19,7 @@ def fetch_klines(
     url = f"{base_url}/openApi/swap/v3/quote/klines"
     params = {"symbol": symbol, "interval": interval, "limit": limit}
 
-    raw = []
+    df = pd.DataFrame()
     for attempt in range(max_retries):
         try:
             r = requests.get(url, params=params, timeout=timeout_sec)
@@ -31,24 +31,18 @@ def fetch_klines(
                 continue
             raw = j.get("data", [])
             if isinstance(raw, list) and raw:
-                break
+                df_cand = _parse_kline_rows(raw)
+                if not df_cand.empty:
+                    df = df_cand
+                    break
+            print(f"[BINGX KLINES ERR] {symbol} {interval} attempt {attempt + 1}: empty or malformed data")
         except Exception as e:
             print(f"[BINGX KLINES ERR] {symbol} {interval} attempt {attempt + 1}: {e}")
         time.sleep(2 * (attempt + 1))
 
-    if not raw:
-        raise ValueError(f"Empty klines returned for {symbol} {interval}")
+    if df.empty:
+        raise ValueError(f"Empty or malformed klines returned for {symbol} {interval}")
 
-    if isinstance(raw[0], dict):
-        df = pd.DataFrame(raw).rename(columns={"time": "ts"})
-    else:
-        df = pd.DataFrame(
-            raw, columns=["ts", "open", "high", "low", "close", "volume", "close_time"]
-        )
-
-    for col in ["open", "high", "low", "close", "volume"]:
-        df[col] = df[col].astype(float)
-    df["ts"] = df["ts"].astype(np.int64)
     df = df.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
 
     # Drop the currently forming candle only if its bar window has not elapsed yet
@@ -267,20 +261,40 @@ def fetch_symbol_derivatives_snapshot(symbol: str, exec_cfg: dict | None = None)
     }
 
 
+_REQUIRED_KLINE_COLS = ("ts", "open", "high", "low", "close", "volume")
+
+
 def _parse_kline_rows(raw: list) -> pd.DataFrame:
-    if not raw:
-        return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"])
+    if not isinstance(raw, list) or not raw:
+        return pd.DataFrame(columns=list(_REQUIRED_KLINE_COLS))
     if isinstance(raw[0], dict):
-        df = pd.DataFrame(raw).rename(columns={"time": "ts"})
+        dict_rows = [row for row in raw if isinstance(row, dict)]
+        if not dict_rows:
+            raise ValueError("Malformed kline payload: no dict rows")
+        df = pd.DataFrame(dict_rows).rename(columns={"time": "ts"})
+    elif isinstance(raw[0], (list, tuple)):
+        seq_rows = [list(row[:6]) for row in raw if isinstance(row, (list, tuple)) and len(row) >= 6]
+        if not seq_rows:
+            raise ValueError("Malformed kline payload: list rows shorter than 6 columns")
+        df = pd.DataFrame(seq_rows, columns=list(_REQUIRED_KLINE_COLS))
     else:
-        df = pd.DataFrame(
-            [row[:6] for row in raw],
-            columns=["ts", "open", "high", "low", "close", "volume"],
-        )
+        raise ValueError(f"Malformed kline row type: {type(raw[0]).__name__}")
+
+    missing = [col for col in _REQUIRED_KLINE_COLS if col not in df.columns]
+    if missing:
+        raise ValueError(f"Malformed kline payload: missing columns {missing}")
+
+    df = df[list(_REQUIRED_KLINE_COLS)].copy()
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["ts"] = pd.to_numeric(df["ts"], errors="coerce")
+    df = df.dropna(subset=list(_REQUIRED_KLINE_COLS))
+    if df.empty:
+        raise ValueError("Malformed kline payload: no valid numeric rows")
     for col in ["open", "high", "low", "close", "volume"]:
         df[col] = df[col].astype(float)
     df["ts"] = df["ts"].astype(np.int64)
-    return df[["ts", "open", "high", "low", "close", "volume"]]
+    return df[list(_REQUIRED_KLINE_COLS)].reset_index(drop=True)
 
 
 def _backfill_binance_klines(
@@ -349,7 +363,7 @@ def fetch_klines_paginated(symbol: str, interval: str, total_bars: int = 3000, a
         if end_ts is not None:
             params["endTime"] = end_ts
 
-        raw = None
+        df_c = pd.DataFrame()
         for attempt in range(max_retries):
             try:
                 r = requests.get(f"{base}/openApi/swap/v3/quote/klines", params=params, timeout=timeout)
@@ -358,6 +372,9 @@ def fetch_klines_paginated(symbol: str, interval: str, total_bars: int = 3000, a
                 if int(j.get("code", 0) or 0) != 0:
                     raise RuntimeError(f"BingX code {j.get('code')}: {j.get('msg')}")
                 raw = j.get("data", [])
+                if not raw:
+                    break
+                df_c = _parse_kline_rows(raw)
                 break
             except Exception as e:
                 if attempt == max_retries - 1:
@@ -365,10 +382,10 @@ def fetch_klines_paginated(symbol: str, interval: str, total_bars: int = 3000, a
                 else:
                     time.sleep(1.5 * (attempt + 1))
 
-        if not raw:
+        if df_c.empty:
             break
 
-        df_c = _parse_kline_rows(raw).drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
+        df_c = df_c.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
         if end_ts is not None:
             df_c = df_c[df_c["ts"] <= end_ts].reset_index(drop=True)
         if df_c.empty:

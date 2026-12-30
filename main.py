@@ -3,6 +3,7 @@ import math
 import os
 import sys
 import time
+import traceback
 import uuid
 import html
 from datetime import datetime, timezone
@@ -399,6 +400,59 @@ def _attach_ai_governor_telemetry(
     return gov
 
 
+def _handle_time_stop_request(
+    ev: dict,
+    pair_cfg: dict,
+    state: dict,
+    bar_ts: int,
+    df_15m=None,
+) -> None:
+    """Closes an expired exchange position; reconciles flat positions cleanly instead of looping."""
+    sym = ev["symbol"]
+    side_u = str(ev["side"]).upper()
+    pair_exec = pair_cfg.get("execution", {})
+    c_res = execution.close_position_side(
+        sym, ev["side"], ev["qty"], pair_exec,
+        tracked_order_ids=ev.get("tracked_order_ids") or None,
+    )
+    if c_res.get("ok"):
+        time.sleep(0.5)
+        ts_closed = tracker.reconcile_exchange_trades(
+            sym, pair_cfg, status_override={ev["signal_id"]: "TIME_STOP"}
+        )
+        _handle_closed_trades(ts_closed, pair_cfg, state, bar_ts, df_15m=df_15m)
+        return
+
+    err_msg = str(c_res.get("msg", "Unknown error"))
+    no_pos_msg = any(tok in err_msg.lower() for tok in ("no position", "position not exist", "position is 0"))
+    already_flat = False
+    pos_res = execution.get_open_positions(sym, pair_exec)
+    if pos_res.get("ok") and isinstance(pos_res.get("data"), list):
+        active_amt = sum(
+            abs(float(p.get("positionAmt") or 0))
+            for p in pos_res["data"]
+            if isinstance(p, dict)
+            and str(p.get("symbol", "")).upper() == sym.upper()
+            and str(p.get("positionSide", "")).upper() == side_u
+        )
+        already_flat = active_amt <= 0.0
+    elif no_pos_msg:
+        already_flat = True
+
+    if already_flat or no_pos_msg:
+        print(f"[TIME_STOP] {sym} {side_u} already flat on BingX ({err_msg}) — reconciling true exit.")
+        ts_closed = tracker.reconcile_exchange_trades(sym, pair_cfg, confirm_missing=False)
+        _handle_closed_trades(ts_closed, pair_cfg, state, bar_ts, df_15m=df_15m)
+        return
+
+    telegram_bot.send_telegram(
+        f"⚠️ <b>TIME STOP CLOSE FAILED — {sym}</b>\n"
+        f"Side: <b>{ev['side']}</b> | SL/TP left intact!\n"
+        f"Reason: <code>{html.escape(err_msg)}</code>",
+        state=state,
+    )
+
+
 def run_once() -> None:
     now_str = datetime.now(timezone.utc).strftime("%H:%M")
     config = load_json(CONFIG_FILE, {})
@@ -492,7 +546,12 @@ def run_once() -> None:
             pair_risk["fee_pct_side"] = float(live_comm["taker_pct"])
             pair_risk["maker_fee_pct"] = float(live_comm["maker_pct"])
 
-        df_15m = bingx_api.fetch_klines(symbol, tf_cfg["entry"], limits.get("15m", 1000), api_cfg)
+        try:
+            df_15m = bingx_api.fetch_klines(symbol, tf_cfg["entry"], limits.get("15m", 1000), api_cfg)
+        except Exception as e:
+            print(f"[{now_str}] {symbol} | 15m kline fetch error: {e}")
+            traceback.print_exc()
+            continue
         bar_ts = int(df_15m["ts"].iloc[-1])
 
         # 1a. Reconcile BingX VST/live positions first so exchange SL/TP hits sync immediately
@@ -504,23 +563,7 @@ def run_once() -> None:
         closed, events = tracker.grade_open_trades(symbol, df_15m, pair_risk)
         for ev in events:
             if ev["type"] == "TIME_STOP_REQ":
-                c_res = execution.close_position_side(
-                    ev["symbol"], ev["side"], ev["qty"], pair_exec,
-                    tracked_order_ids=ev.get("tracked_order_ids") or None,
-                )
-                if c_res.get("ok"):
-                    time.sleep(0.5)
-                    ts_closed = tracker.reconcile_exchange_trades(
-                        ev["symbol"], pair_cfg, status_override={ev["signal_id"]: "TIME_STOP"}
-                    )
-                    _handle_closed_trades(ts_closed, pair_cfg, state, bar_ts, df_15m=df_15m)
-                else:
-                    telegram_bot.send_telegram(
-                        f"⚠️ <b>TIME STOP CLOSE FAILED — {ev['symbol']}</b>\n"
-                        f"Side: <b>{ev['side']}</b> | SL/TP left intact!\n"
-                        f"Reason: <code>{html.escape(str(c_res.get('msg', 'Unknown error')))}</code>",
-                        state=state,
-                    )
+                _handle_time_stop_request(ev, pair_cfg, state, bar_ts, df_15m=df_15m)
             elif notif_cfg.get("notify_on_close", True):
                 if ev["type"] == "TP1":
                     telegram_bot.send_telegram(f"🎯 <b>TP1 HIT — {ev['symbol']}</b>\nMove SL to <code>{ev['sl']:.3f}</code> (breakeven)", state=state)
@@ -530,13 +573,18 @@ def run_once() -> None:
         _handle_closed_trades(closed, pair_cfg, state, bar_ts, df_15m=df_15m)
 
         # 2. Fetch HTF context & evaluate closed bar
-        time.sleep(spacing)
-        df_1h = bingx_api.fetch_klines(symbol, tf_cfg["htf_1"], limits.get("1h", 300), api_cfg)
-        ctx1 = indicators.compute_htf_context(df_1h, pair_strat.get("htf_fast", 20), pair_strat.get("htf_slow", 50))
+        try:
+            time.sleep(spacing)
+            df_1h = bingx_api.fetch_klines(symbol, tf_cfg["htf_1"], limits.get("1h", 300), api_cfg)
+            ctx1 = indicators.compute_htf_context(df_1h, pair_strat.get("htf_fast", 20), pair_strat.get("htf_slow", 50))
 
-        time.sleep(spacing)
-        df_4h = bingx_api.fetch_klines(symbol, tf_cfg["htf_2"], limits.get("4h", 300), api_cfg)
-        ctx2 = indicators.compute_htf_context(df_4h, pair_strat.get("htf_fast", 20), pair_strat.get("htf_slow", 50))
+            time.sleep(spacing)
+            df_4h = bingx_api.fetch_klines(symbol, tf_cfg["htf_2"], limits.get("4h", 300), api_cfg)
+            ctx2 = indicators.compute_htf_context(df_4h, pair_strat.get("htf_fast", 20), pair_strat.get("htf_slow", 50))
+        except Exception as e:
+            print(f"[{now_str}] {symbol} | HTF kline fetch error: {e}")
+            traceback.print_exc()
+            continue
 
         reg_cfg = pair_cfg.get("regime", {})
         chop_mode = reg_cfg.get("chop_mode", "off")
@@ -853,16 +901,27 @@ if __name__ == "__main__":
                             risk_cfg["fee_pct_side"] = float(live_comm["taker_pct"])
                             risk_cfg["maker_fee_pct"] = float(live_comm["maker_pct"])
 
-                        for sym, p_info in tracker.get_configured_pairs(config).items():
-                            if str(p_info.get("mode", "shadow")).lower() not in ("vst", "live"):
-                                continue
-                            pair_cfg = tracker.get_pair_config(config, sym)
-                            pair_exec = pair_cfg.get("execution", {})
-                            ex_closed = tracker.reconcile_exchange_trades(sym, pair_cfg)
-                            _handle_closed_trades(ex_closed, pair_cfg, state, closed_bar_ts)
-                            if pair_exec.get("enabled", False):
-                                wd_events = tracker.watchdog_check_exchange_protection(sym, pair_cfg)
-                                _handle_watchdog_events(wd_events, pair_cfg, state)
+                        reconcile_syms = [
+                            sym for sym, p_info in tracker.get_configured_pairs(config).items()
+                            if str(p_info.get("mode", "shadow")).lower() in ("vst", "live")
+                        ]
+                        for row_ex in tracker.get_open_trades(None, include_pending=True):
+                            rs = str(row_ex.get("symbol") or "").upper().strip()
+                            if rs and row_ex.get("exec_mode") in ("vst", "live") and rs not in reconcile_syms:
+                                reconcile_syms.append(rs)
+
+                        for sym in reconcile_syms:
+                            try:
+                                pair_cfg = tracker.get_pair_config(config, sym)
+                                pair_exec = pair_cfg.get("execution", {})
+                                ex_closed = tracker.reconcile_exchange_trades(sym, pair_cfg)
+                                _handle_closed_trades(ex_closed, pair_cfg, state, closed_bar_ts)
+                                if pair_exec.get("enabled", False):
+                                    wd_events = tracker.watchdog_check_exchange_protection(sym, pair_cfg)
+                                    _handle_watchdog_events(wd_events, pair_cfg, state)
+                            except Exception as rec_exc:
+                                print(f"[RECONCILE/WATCHDOG ERROR] {sym}: {rec_exc}")
+                                traceback.print_exc()
 
                         if not state.get("paused", False) and check_live_proximity(config, state):
                             save_json(STATE_FILE, state)
@@ -873,4 +932,5 @@ if __name__ == "__main__":
                         next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
                 except Exception as e:
                     print(f"[ERROR] {e}")
+                    traceback.print_exc()
                 time.sleep(3)

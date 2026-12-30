@@ -957,22 +957,47 @@ def open_trade_with_execution(
 
 
 def reconcile_exchange_trades(
-    symbol: str,
-    config: dict,
+    symbol: str | None = None,
+    config: dict | None = None,
     status_override: dict[str, str] | None = None,
     confirm_missing: bool = True,
 ) -> list[dict]:
     """
-    Syncs OPEN vst/live rows in trades.csv with BingX positions.
+    Syncs OPEN / PENDING_LIMIT vst/live rows in trades.csv with BingX positions.
+    When symbol is None, checks all configured vst/live pairs (plus any open vst/live rows).
     Safety invariants:
     - Never closes or cancels on failed/non-list get_open_positions() responses (e.g., 109500).
-    - Requires 2 consecutive ok=True missing checks OR positionHistory confirmation before closing.
-    - Aborts cleanly if get_position_history() or get_all_orders() fails (never fabricates tp2/sl).
+    - Requires 2 consecutive ok=True missing checks OR confirmed positionHistory / filled close order.
+    - Aborts cleanly ONLY if BOTH get_position_history() AND get_all_orders() fail; degrades gracefully
+      to allOrders if positionHistory fails or returns empty.
     - Cancels ONLY tracked order IDs (sl_order_id, tp_order_id).
     - Never uses one-sided price proximity to overwrite MANUAL_EXCHANGE into SL_HIT/TP_HIT.
     """
-    exec_cfg = config.get("execution", {})
-    risk_cfg = config.get("risk", {})
+    cfg = config or state_io.load_json_safe(os.path.join(BASE_DIR, "config.json"), {})
+    if symbol is None:
+        all_closed: list[dict] = []
+        seen_syms: list[str] = []
+        for s_k, p_info in get_configured_pairs(cfg).items():
+            if str(p_info.get("mode", "shadow")).lower() in ("vst", "live") and s_k not in seen_syms:
+                seen_syms.append(s_k)
+        for r in _read_rows(TRADES_FILE):
+            rs = str(r.get("symbol") or "").upper().strip()
+            if rs and r.get("status") in ("OPEN", "PENDING_LIMIT") and r.get("exec_mode") in ("vst", "live") and rs not in seen_syms:
+                seen_syms.append(rs)
+        for sym_i in seen_syms:
+            p_cfg = get_pair_config(cfg, sym_i)
+            all_closed.extend(
+                reconcile_exchange_trades(
+                    sym_i,
+                    p_cfg,
+                    status_override=status_override,
+                    confirm_missing=confirm_missing,
+                )
+            )
+        return all_closed
+
+    exec_cfg = cfg.get("execution", {})
+    risk_cfg = cfg.get("risk", {})
     overrides = status_override or {}
     rows = _read_rows(TRADES_FILE)
     ex_pending = [
@@ -1019,7 +1044,7 @@ def reconcile_exchange_trades(
                 sl_px=_f(prow.get("sl")),
                 tp_px=_f(prow.get("tp2")),
                 signal_id=prow["signal_id"],
-                config=config,
+                config=cfg,
             )
             prow["sl_order_id"] = ver.get("sl_order_id", "")
             prow["tp_order_id"] = ver.get("tp_order_id", "")
@@ -1045,6 +1070,7 @@ def reconcile_exchange_trades(
 
     pos_res = execution.get_open_positions(symbol, exec_cfg)
     if not pos_res.get("ok") or not isinstance(pos_res.get("data"), list):
+        print(f"[RECONCILE WARN] {symbol} get_open_positions failed (code={pos_res.get('code')}): {pos_res.get('msg')}")
         if modified:
             _write_rows(rows, TRADES_FILE)
         return []
@@ -1066,21 +1092,44 @@ def reconcile_exchange_trades(
             _write_rows(rows, TRADES_FILE)
         return []
 
-    hist_res = execution.get_position_history(symbol, limit=15, exec_cfg=exec_cfg)
+    entry_times = [
+        int(r.get("entry_wall_ts_ms") or 0) or _parse_ts_ms(r.get("timestamp_utc", ""))
+        for r in need_close
+    ]
+    valid_entries = [t for t in entry_times if t > 0]
+    hist_start_ms = max(0, min(valid_entries) - 60_000) if valid_entries else None
+
+    hist_res = execution.get_position_history(
+        symbol,
+        limit=20,
+        exec_cfg=exec_cfg,
+        start_time_ms=hist_start_ms,
+        end_time_ms=now_ms,
+    )
     ord_res = execution.get_all_orders(symbol, limit=25, exec_cfg=exec_cfg)
-    # Never fabricate exit prices or close rows on API failures (e.g., 109500 / 109421 / timeout)
-    if not hist_res.get("ok") or not ord_res.get("ok"):
+    if not hist_res.get("ok"):
+        print(
+            f"[RECONCILE WARN] {symbol} get_position_history failed "
+            f"(code={hist_res.get('code')}): {hist_res.get('msg')} — using allOrders fallback"
+        )
+    if not ord_res.get("ok"):
+        print(
+            f"[RECONCILE WARN] {symbol} get_all_orders failed "
+            f"(code={ord_res.get('code')}): {ord_res.get('msg')}"
+        )
+    # Never fabricate exit prices when BOTH history and orders APIs fail
+    if not hist_res.get("ok") and not ord_res.get("ok"):
         if modified:
             _write_rows(rows, TRADES_FILE)
         return []
 
-    hist_raw = hist_res.get("data") if isinstance(hist_res.get("data"), list) else []
+    hist_raw = hist_res.get("data") if (hist_res.get("ok") and isinstance(hist_res.get("data"), list)) else []
     hist_list = sorted(
         [h for h in hist_raw if isinstance(h, dict)],
         key=lambda x: int(x.get("closeTime") or x.get("updateTime") or 0),
         reverse=True,
     )
-    ord_list = execution.extract_orders_list(ord_res)
+    ord_list = execution.extract_orders_list(ord_res) if ord_res.get("ok") else []
 
     taker_fee_pct = float(risk_cfg.get("fee_pct_side", 0.05)) / 100.0
     maker_fee_pct = float(risk_cfg.get("maker_fee_pct", 0.02)) / 100.0
@@ -1120,13 +1169,6 @@ def reconcile_exchange_trades(
                 hist_close_ms = h_close_ms
                 break
 
-        # Require 2 consecutive ok=True missing checks OR confirmed positionHistory entry
-        if confirm_missing and sig_id not in overrides and hist_match is None:
-            cnt = _MISSING_POS_CONFIRM.get(sig_id, 0) + 1
-            _MISSING_POS_CONFIRM[sig_id] = cnt
-            if cnt < 2:
-                continue
-
         # Match closing order strictly by tracked SL/TP order ID first, then time-filtered filled close
         exit_status = overrides.get(sig_id, "MANUAL_EXCHANGE")
         order_exit_px = 0.0
@@ -1162,6 +1204,13 @@ def reconcile_exchange_trades(
             ord_ts = int(matched_order.get("updateTime") or matched_order.get("time") or 0)
             if ord_ts > 0 and hist_close_ms <= 0:
                 exit_ts_ms = ord_ts
+
+        # Require 2 consecutive ok=True missing checks OR confirmed positionHistory / filled closing order
+        if confirm_missing and sig_id not in overrides and hist_match is None and matched_order is None:
+            cnt = _MISSING_POS_CONFIRM.get(sig_id, 0) + 1
+            _MISSING_POS_CONFIRM[sig_id] = cnt
+            if cnt < 2:
+                continue
 
         exit_price = hist_exit_px or order_exit_px
         if exit_price <= 0:

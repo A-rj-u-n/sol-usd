@@ -578,3 +578,167 @@ def test_load_state_populates_all_defaults_from_minimal_file(monkeypatch, tmp_pa
         "last_context", "trigger_mem", "last_scanned_bar_ts", "regime_risk_mult",
     ):
         assert key in st, f"Missing default key: {key}"
+
+
+def test_get_position_history_always_sends_start_and_end_ms(monkeypatch):
+    seen = []
+
+    def fake_signed(method, path, params=None, exec_cfg=None, retry_safe=False):
+        seen.append((method, path, dict(params or {})))
+        return {"ok": True, "code": 0, "data": []}
+
+    monkeypatch.setattr(execution, "_signed_request", fake_signed)
+    res = execution.get_position_history("SOL-USDT", limit=20, exec_cfg={"mode": "vst"})
+    assert res["ok"] is True
+    _, path, p = seen[-1]
+    assert path == "/openApi/swap/v2/trade/positionHistory"
+    assert isinstance(p["startTime"], int) and isinstance(p["endTime"], int)
+    assert p["endTime"] - p["startTime"] == 7 * 86_400_000
+
+    res2 = execution.get_position_history(
+        "SOL-USDT", limit=15, exec_cfg={"mode": "vst"},
+        start_time_ms=1_760_000_000_000, end_time_ms=1_760_100_000_000,
+    )
+    assert res2["ok"] is True
+    p2 = seen[-1][2]
+    assert p2["startTime"] == 1_760_000_000_000
+    assert p2["endTime"] == 1_760_100_000_000
+
+
+def test_reconcile_closes_vst_tp_hit_with_history_and_with_history_failure(monkeypatch, tmp_path):
+    _patch_tracker_files(monkeypatch, tmp_path)
+    monkeypatch.setattr(market_specs, "fetch_trade_realized_fees", lambda *a, **kw: {"ok": False})
+    monkeypatch.setattr(execution, "cancel_tracked_orders", lambda *a, **kw: [])
+    cfg = _base_config()
+    now_ms = int(time.time() * 1000)
+
+    # Part A: positionHistory succeeds and receives startTime <= entry_wall_ts_ms
+    tracker.log_signal(
+        _sample_sig("LONG"), "SOL-USDT", now_ms - 900_000,
+        exec_mode="vst", order_id="ENT_A", sl_order_id="SL_A", tp_order_id="TP_A",
+        entry_wall_ts_ms=now_ms - 120_000,
+    )
+    hist_calls = []
+    monkeypatch.setattr(execution, "get_open_positions", lambda *a, **kw: {"ok": True, "code": 0, "data": []})
+
+    def fake_hist(sym, limit=20, exec_cfg=None, start_time_ms=None, end_time_ms=None):
+        hist_calls.append((sym, start_time_ms, end_time_ms))
+        return {"ok": True, "code": 0, "data": [{
+            "symbol": "SOL-USDT", "positionSide": "LONG",
+            "avgClosePrice": "63.209", "realisedProfit": "5.344",
+            "closeTime": now_ms - 10_000,
+        }]}
+
+    monkeypatch.setattr(execution, "get_position_history", fake_hist)
+    monkeypatch.setattr(execution, "get_all_orders", lambda *a, **kw: {
+        "ok": True, "code": 0, "data": {"orders": [
+            {"orderId": "TP_A", "positionSide": "LONG", "side": "SELL", "type": "TAKE_PROFIT", "status": "FILLED", "avgPrice": "63.209", "updateTime": now_ms - 10_000},
+        ]}
+    })
+    closed_a = tracker.reconcile_exchange_trades("SOL-USDT", cfg)
+    assert len(closed_a) == 1
+    assert closed_a[0]["status"] == "TP_HIT"
+    assert hist_calls[-1][1] == (now_ms - 120_000) - 60_000
+
+    # Part B: positionHistory fails (code 109400) AND then returns empty -> allOrders fallback still closes as TP_HIT
+    for tag, h_resp in (
+        ("ERR", {"ok": False, "code": 109400, "msg": "startTime required", "data": None}),
+        ("EMPTY", {"ok": True, "code": 0, "data": []}),
+    ):
+        tr_b = tmp_path / f"trades_{tag}.csv"
+        monkeypatch.setattr(tracker, "TRADES_FILE", str(tr_b))
+        tracker._MISSING_POS_CONFIRM.clear()
+        tracker.log_signal(
+            dict(_sample_sig("LONG"), signal_id=f"SIG_{tag}"), "SOL-USDT", now_ms - 900_000,
+            exec_mode="vst", order_id=f"ENT_{tag}", sl_order_id=f"SL_{tag}", tp_order_id=f"TP_{tag}",
+            entry_wall_ts_ms=now_ms - 120_000,
+        )
+        monkeypatch.setattr(execution, "get_position_history", lambda *a, _r=h_resp, **kw: _r)
+        monkeypatch.setattr(execution, "get_all_orders", lambda *a, _t=tag, **kw: {
+            "ok": True, "code": 0, "data": {"orders": [
+                {"orderId": f"TP_{_t}", "positionSide": "LONG", "side": "SELL", "type": "TAKE_PROFIT", "status": "FILLED", "avgPrice": "63.209", "updateTime": now_ms - 10_000},
+            ]}
+        })
+        closed_b = tracker.reconcile_exchange_trades(None, cfg)
+        assert len(closed_b) == 1
+        assert closed_b[0]["status"] == "TP_HIT"
+        assert float(closed_b[0]["exit_price"]) == pytest.approx(63.209, abs=1e-3)
+
+
+def test_time_stop_no_position_to_close_reconciles_to_tp_hit(monkeypatch, tmp_path):
+    _patch_tracker_files(monkeypatch, tmp_path)
+    monkeypatch.setattr(market_specs, "fetch_trade_realized_fees", lambda *a, **kw: {"ok": False})
+    monkeypatch.setattr(execution, "cancel_tracked_orders", lambda *a, **kw: [])
+    cfg = _base_config()
+    now_ms = int(time.time() * 1000)
+    tracker.log_signal(
+        dict(_sample_sig("LONG"), signal_id="SIG_TS_FLAT"), "SOL-USDT", now_ms - 10 * 900_000,
+        exec_mode="vst", order_id="ENT_TS", sl_order_id="SL_TS", tp_order_id="TP_TS",
+        entry_wall_ts_ms=now_ms - 8 * 900_000,
+    )
+
+    monkeypatch.setattr(execution, "close_position_side", lambda *a, **kw: {
+        "ok": False, "code": 101209, "msg": "No position to close", "data": None
+    })
+    monkeypatch.setattr(execution, "get_open_positions", lambda *a, **kw: {"ok": True, "code": 0, "data": []})
+    monkeypatch.setattr(execution, "get_position_history", lambda *a, **kw: {"ok": True, "code": 0, "data": []})
+    monkeypatch.setattr(execution, "get_all_orders", lambda *a, **kw: {
+        "ok": True, "code": 0, "data": {"orders": [
+            {"orderId": "TP_TS", "positionSide": "LONG", "side": "SELL", "type": "TAKE_PROFIT", "status": "FILLED", "avgPrice": "63.209", "updateTime": now_ms - 30_000},
+        ]}
+    })
+
+    sent = []
+    monkeypatch.setattr(telegram_bot, "send_telegram", lambda msg, reply_markup=None, state=None: sent.append(msg))
+    monkeypatch.setattr(telegram_bot, "send_photo", lambda *a, **kw: None)
+    monkeypatch.setattr(main.charting, "render_chart_png", lambda *a, **kw: b"")
+    monkeypatch.setattr(main, "STATE_FILE", str(tmp_path / "bot_state.json"))
+
+    state = main.load_state(initial_capital=50.0, notify_heartbeat=False)
+    ev = {
+        "type": "TIME_STOP_REQ",
+        "signal_id": "SIG_TS_FLAT",
+        "symbol": "SOL-USDT",
+        "side": "LONG",
+        "qty": 4.0,
+        "tracked_order_ids": ["SL_TS", "TP_TS"],
+    }
+    main._handle_time_stop_request(ev, cfg, state, now_ms)
+
+    assert not any("TIME STOP CLOSE FAILED" in m for m in sent)
+    assert any("TP_HIT" in m or "TP" in m for m in sent)
+    rows = tracker._read_rows(tracker.TRADES_FILE)
+    assert rows[0]["status"] == "TP_HIT"
+
+
+def test_fetch_klines_rejects_malformed_rows_missing_close_and_retries(monkeypatch):
+    monkeypatch.setattr(bingx_api.time, "sleep", lambda _: None)
+    base_ts = int(time.time() * 1000) - 5 * 900_000
+    valid_rows = [
+        {"time": base_ts + k * 900_000, "open": "10.0", "high": "10.5", "low": "9.8", "close": "10.2", "volume": "500"}
+        for k in range(3)
+    ]
+
+    responses = iter([
+        {"code": 0, "data": [{"open": "10.0", "high": "10.5"}]},          # dict missing close/time
+        {"code": 0, "data": [[base_ts, "10.0", "10.5", "9.8"]]},          # short list missing close/volume
+        {"code": 0, "data": valid_rows},                                   # valid on 3rd attempt
+    ])
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._p = payload
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return self._p
+
+    monkeypatch.setattr(bingx_api.requests, "get", lambda *a, **kw: FakeResp(next(responses)))
+    df = bingx_api.fetch_klines("SOL-USDT", "15m", limit=10, api_cfg={"max_retries": 4})
+    assert list(df.columns) == ["ts", "open", "high", "low", "close", "volume"]
+    assert len(df) == 3
+
+    # Persistent malformed payload raises ValueError cleanly (never raw KeyError: 'close')
+    monkeypatch.setattr(bingx_api.requests, "get", lambda *a, **kw: FakeResp({"code": 0, "data": [{"open": "10.0"}]}))
+    with pytest.raises(ValueError, match="Empty or malformed klines"):
+        bingx_api.fetch_klines("SOL-USDT", "15m", limit=10, api_cfg={"max_retries": 2})
