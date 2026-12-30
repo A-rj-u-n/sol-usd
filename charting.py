@@ -122,3 +122,83 @@ def render_chart_png(
     plt.close(fig)
     buf.seek(0)
     return buf
+
+
+def render_equity_sparkline(
+    trades_csv: str,
+    shadow_csv: str,
+    out_path: str | None = None,
+) -> io.BytesIO | str:
+    """
+    Renders a clean dark-theme multi-pod cumulative R sparkline PNG comparing
+    VST/LIVE vs SHADOW pods for the 00:00 UTC Daily Digest and /digest.
+    Writes to out_path (and returns out_path) if supplied, else returns BytesIO.
+    """
+    import csv
+    import os
+
+    def _load_closed(path: str) -> list[float]:
+        vals: list[float] = []
+        if not path or not os.path.exists(path):
+            return vals
+        try:
+            with open(path, "r", encoding="utf-8", newline="") as f:
+                for r in csv.DictReader(f):
+                    st = str(r.get("status") or "").upper()
+                    if st in ("OPEN", "PENDING_LIMIT", "TTL_EXPIRED", "POSTONLY_REJECTED", ""):
+                        continue
+                    try:
+                        vals.append(float(r.get("r_multiple") or 0.0))
+                    except Exception:
+                        vals.append(0.0)
+        except Exception:
+            pass
+        return vals
+
+    ex_vals = _load_closed(trades_csv)
+    sh_vals = _load_closed(shadow_csv)
+
+    fig, ax = plt.subplots(figsize=(9.2, 4.0), dpi=135)
+    fig.patch.set_facecolor("#131722")
+    ax.set_facecolor("#131722")
+    ax.axhline(0.0, color="#5c6370", linestyle="--", linewidth=0.9, alpha=0.8)
+
+    plotted = False
+    if ex_vals:
+        cum_ex = np.cumsum(ex_vals)
+        ax.plot(np.arange(1, len(cum_ex) + 1), cum_ex, color="#26a69a", linewidth=2.2, label=f"VST/LIVE ({len(ex_vals)} tr | {cum_ex[-1]:+.2f}R)")
+        plotted = True
+    if sh_vals:
+        cum_sh = np.cumsum(sh_vals)
+        ax.plot(np.arange(1, len(cum_sh) + 1), cum_sh, color="#00bcd4", linewidth=1.8, linestyle="-.", label=f"SHADOW ({len(sh_vals)} tr | {cum_sh[-1]:+.2f}R)")
+        plotted = True
+
+    if not plotted:
+        ax.text(
+            0.5, 0.5, "No closed trades yet — equity sparkline pending",
+            transform=ax.transAxes, ha="center", va="center", color="#b2b5be", fontsize=11,
+        )
+        ax.set_ylim(-1.0, 1.0)
+        ax.set_xlim(0.0, 1.0)
+
+    ax.set_title("Daily Multi-Pod Cumulative R — VST/LIVE vs SHADOW", color="#ffffff", fontsize=11, pad=10, loc="left")
+    ax.set_xlabel("Closed Trade #", color="#b2b5be", fontsize=8.5)
+    ax.set_ylabel("Cumulative R", color="#b2b5be", fontsize=8.5)
+    ax.tick_params(colors="#b2b5be", labelsize=8)
+    ax.grid(True, color="#2a2e39", linestyle=":", linewidth=0.6)
+    for spine in ax.spines.values():
+        spine.set_color("#2a2e39")
+    if plotted:
+        ax.legend(loc="upper left", facecolor="#1e222d", edgecolor="#2a2e39", labelcolor="#d1d4dc", fontsize=8.2)
+
+    if out_path:
+        parent = os.path.dirname(os.path.abspath(out_path))
+        os.makedirs(parent, exist_ok=True)
+        plt.savefig(out_path, format="png", facecolor=fig.get_facecolor(), bbox_inches="tight", pad_inches=0.22)
+        plt.close(fig)
+        return out_path
+    buf = io.BytesIO()
+    plt.savefig(buf, format="png", facecolor=fig.get_facecolor(), bbox_inches="tight", pad_inches=0.22)
+    plt.close(fig)
+    buf.seek(0)
+    return buf

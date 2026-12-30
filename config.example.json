@@ -201,5 +201,14 @@
     "stress_test_days": 60,
     "min_stress_pf": 1.15,
     "min_stress_trades": 8
+  },
+  "news_sentinel": {
+    "enabled": true,
+    "poll_interval_min": 5,
+    "default_shield_minutes": 60,
+    "feeds": []
+  },
+  "alert_router": {
+    "p1_cooldown_sec": 300
   }
 }

@@ -11,13 +11,16 @@ from datetime import datetime, timezone
 import ai_analyst
 ai_analyst.load_dotenv()  # Ensure .env is populated before telegram_bot reads env vars
 
+import alert_router
 import bingx_api
 import charting
+import drift_auditor
 import ephemeral_engine
 import execution
 import indicators
 import intel_feed
 import market_specs
+import news_sentinel
 import regime
 import state_io
 import strategies
@@ -67,6 +70,8 @@ def _default_pair_state(seed_legacy: dict | None = None) -> dict:
         "last_scanned_bar_ts": dict(src.get("last_scanned_bar_ts") or {}) if isinstance(src.get("last_scanned_bar_ts"), dict) else {},
         "ephemeral_breach_bars": int(src.get("ephemeral_breach_bars", 0) or 0),
         "ephemeral_pending_retire": src.get("ephemeral_pending_retire"),
+        "shield_until_ts": int(src.get("shield_until_ts", 0) or 0),
+        "shield_reason": str(src.get("shield_reason") or ""),
     }
 
 
@@ -160,6 +165,9 @@ def _build_daily_heartbeat_text(day_str: str, st: dict, initial_capital: float) 
             )
     else:
         lines.append(f"• Trades: <b>{st.get('alerts_today', 0)}</b> | Losses: <b>{st.get('losses_today', 0)}</b>")
+    p2_items = alert_router.pop_p2_batch(clear=True)
+    if p2_items:
+        lines.append("\n" + alert_router.format_p2_digest_html(p2_items))
     return "\n".join(lines)
 
 
@@ -985,10 +993,17 @@ def run_once(now_utc=None) -> None:
             _sync_primary_state(state, pair_state, symbol, primary_symbol)
             save_json(STATE_FILE, state)
 
-        # 3. Regular strategy signal + SHADOW routing / concurrent stacking / portfolio risk guard
+        # 3. Regular strategy signal + News Sentinel Shield + SHADOW routing / concurrent stacking / portfolio risk guard
         sig = res["signal"]
         if not sig:
             print(f"[{now_str}] {symbol} ({pair_mode}/{pair_tf}) | {res['reason']}")
+            continue
+
+        # Per-pod News Sentinel Shield: skips NEW entries only; open SL/TP brackets are untouched above.
+        shielded, sh_mins, sh_reason = news_sentinel.is_pod_shielded(pair_state, now_ts=now_dt.timestamp())
+        if shielded:
+            tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
+            print(f"[{now_str}] {symbol} | News Sentinel SHIELD active ({sh_mins}m left: {sh_reason}) — skipping new entry.")
             continue
 
         sig["exec_tf"] = pair_tf
@@ -1129,7 +1144,7 @@ if __name__ == "__main__":
         if "--once" in sys.argv:
             run_once()
         else:
-            print("Started SOL-MTF v8.0-p2 Scanner + Execution + Watchdog...")
+            print("Started SOL-MTF v8.0-p3 Scanner + Execution + Watchdog...")
             telegram_bot.register_commands()
             next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
             next_prox = time.time() + 30
@@ -1186,6 +1201,9 @@ if __name__ == "__main__":
                             save_json(STATE_FILE, state)
                         if not state.get("paused", False):
                             telegram_bot.maybe_start_periodic_anomaly_sweep(config, state)
+                            telegram_bot.maybe_start_periodic_news_sentinel(config, state)
+                            if drift_auditor.should_run_weekly_audit():
+                                telegram_bot.start_drift_audit_worker(config, state=state)
                         next_prox = time.time() + 30
 
                     if time.time() >= next_scan:

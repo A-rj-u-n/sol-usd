@@ -14,15 +14,19 @@ except Exception:
     _IST = timezone(timedelta(hours=5, minutes=30))
 
 import ai_analyst
+import alert_router
 import anomaly_radar
 import backtester
 import bingx_api
 import charting
+import drift_auditor
 import ephemeral_engine
 import execution
 import intel_feed
 import market_specs
+import news_sentinel
 import onboard_lab
+import ops_copilot
 import pair_radar
 import state_io
 import strategies
@@ -159,6 +163,10 @@ BOT_COMMANDS = [
     {"command": "onboard", "description": "Fit-to-microstructure lab (/onboard <SYM> [days] [spot])"},
     {"command": "tactical", "description": "AI Regime & Tactical playbook strategist (/tactical [now])"},
     {"command": "playbooks", "description": "Active & retired ephemeral playbooks (/playbooks)"},
+    {"command": "ask", "description": "Read-only Ops Copilot (/ask <question>)"},
+    {"command": "audit", "description": "Drift & autopsy auditor (/audit [SYMBOL])"},
+    {"command": "shield", "description": "Per-pod News Shields (/shield [status|clear|set])"},
+    {"command": "digest", "description": "Daily P2 digest & multi-pod equity sparkline"},
     {"command": "undo", "description": "Restore previous config.json snapshot"},
     {"command": "perf", "description": "Live P&L, WR & PF (/perf vst | paper | all)"},
     {"command": "strategies", "description": "Per-strategy performance (/strategies vst | paper)"},
@@ -555,6 +563,8 @@ def _status_view(config: dict, state: dict, symbol: str | None = None) -> tuple[
 
         reg_st = ps.get("regime_state", (state.get("pair_regimes", {}).get(sym) or {}).get("state", "TREND"))
         reg_mult = float(ps.get("regime_risk_mult", 1.0))
+        sh_badge = news_sentinel.shield_badge(ps)
+        sh_line = f"\n🛡️ <b>News Shield:</b> <b>{html.escape(sh_badge)}</b> — <code>{html.escape(str(ps.get('shield_reason', '')))}</code>" if sh_badge else ""
         eph_block = ""
         if str(p_info.get("lifecycle", "")).lower() == "ephemeral":
             ttl_b = ephemeral_engine.ttl_badge(p_info)
@@ -579,7 +589,7 @@ def _status_view(config: dict, state: dict, symbol: str | None = None) -> tuple[
             f"🌊 <b>Chop:</b> {ctx.get('chop', 0):.1f} | <b>ATR Rank:</b> {ctx.get('atr_rank', 0):.1f}% | <b>4h Regime:</b> <b>{html.escape(str(reg_st))}</b> ({reg_mult:.2f}x)\n"
             f"📉 <b>EMA 21/50/200:</b> <code>{ctx.get('ema21', 0):.3f}</code> / <code>{ctx.get('ema50', 0):.3f}</code> / <code>{ctx.get('ema200', 0):.3f}</code>\n"
             f"🛡️ <b>Pair Anti-Tilt:</b> <b>{'ACTIVE 0.5x' if at_active else 'OFF'}</b> ({cons_l}L streak) | <b>Today Losses:</b> {int(ps.get('losses_today', 0) or 0)}\n"
-            f"⏱ <b>Pair Cooldown:</b> <code>{html.escape(cd_txt)}</code>{eph_block}\n"
+            f"⏱ <b>Pair Cooldown:</b> <code>{html.escape(cd_txt)}</code>{sh_line}{eph_block}\n"
             f"{pos_block}\n"
             f"🕒 <b>Updated:</b> <code>{refreshed_ist}</code>"
         )
@@ -672,8 +682,10 @@ def _status_view(config: dict, state: dict, symbol: str | None = None) -> tuple[
         l_streak = int(ps.get("consecutive_losses", 0) or 0)
         ttl_s = ephemeral_engine.ttl_badge(p_cfg)
         ttl_tag = f" | {ttl_s}" if ttl_s else ""
+        sh_b = news_sentinel.shield_badge(ps)
+        sh_tag = f" | {sh_b}" if sh_b else ""
         lines.append(
-            f"• <b>{html.escape(sym)}</b> | <code>{p_mkt}</code> | <b>{p_mode}</b> | <code>{html.escape(p_strat)}</code> | <code>{p_tf}</code>{ttl_tag}\n"
+            f"• <b>{html.escape(sym)}</b> | <code>{p_mkt}</code> | <b>{p_mode}</b> | <code>{html.escape(p_strat)}</code> | <code>{p_tf}</code>{ttl_tag}{sh_tag}\n"
             f"  {px_s} | 4h <b>{html.escape(reg_s)}</b> | <code>{pos_badge}</code> | {html.escape(key_ctx)} | {l_streak}L"
         )
         drill_btns.append({"text": f"🔎 {sym}", "callback_data": f"view:status:{sym}"})
@@ -963,6 +975,113 @@ _ONBOARD_STATE: dict = {"running": False, "symbol": "", "thread": None, "bluepri
 
 _TACTICAL_LOCK = threading.Lock()
 _TACTICAL_STATE: dict = {"running": False, "thread": None}
+
+_ASK_LOCK = threading.Lock()
+_SENTINEL_LOCK = threading.Lock()
+_SENTINEL_STATE: dict = {"running": False, "last_trigger_ts": 0.0, "thread": None}
+_AUDIT_LOCK = threading.Lock()
+
+
+def _start_ask_worker(question: str, config: dict, state: dict) -> tuple[bool, str]:
+    q = str(question or "").strip()
+    if not q:
+        return False, "❌ Usage: /ask &lt;your question&gt;"
+    if not _ASK_LOCK.acquire(blocking=False):
+        return False, "⏳ Ops Copilot is already answering a question. Please wait."
+    cfg_snap = copy.deepcopy(config)
+    st_snap = copy.deepcopy(state)
+
+    def _worker() -> None:
+        try:
+            res = ops_copilot.ask_copilot(q, cfg_snap, st_snap)
+            send_telegram(ops_copilot.format_copilot_html(q, res), state=state)
+        except Exception as e:
+            send_telegram(f"⚠️ <b>/ask Failed</b>\n<code>{html.escape(str(e))}</code>", state=state)
+        finally:
+            _ASK_LOCK.release()
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True, "💬 Asking Ops Copilot (read-only)..."
+
+
+def start_drift_audit_worker(config: dict, symbol: str | None = None, state: dict | None = None) -> tuple[bool, str]:
+    if not _AUDIT_LOCK.acquire(blocking=False):
+        return False, "⏳ Drift audit is already running."
+    sym_f = normalize_symbol(symbol) if symbol else None
+
+    def _worker() -> None:
+        try:
+            rep = drift_auditor.run_drift_audit(cfg=config, symbol_filter=sym_f, use_ai=True)
+            send_telegram(drift_auditor.format_drift_audit_html(rep), state=state)
+        except Exception as e:
+            send_telegram(f"⚠️ <b>/audit Failed</b>\n<code>{html.escape(str(e))}</code>", state=state)
+        finally:
+            _AUDIT_LOCK.release()
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True, f"🩺 Running read-only Drift &amp; Autopsy Audit{f' for {html.escape(sym_f)}' if sym_f else ''}..."
+
+
+def maybe_start_periodic_news_sentinel(config: dict, state: dict | None = None) -> bool:
+    scfg = news_sentinel.get_sentinel_cfg(config)
+    if not scfg["enabled"]:
+        return False
+    interval_sec = scfg["poll_interval_min"] * 60.0
+    last_ts = max(float(_SENTINEL_STATE.get("last_trigger_ts") or 0.0), float(news_sentinel.load_sentinel_state().get("last_poll_ts") or 0.0))
+    if (time.time() - last_ts) < interval_sec:
+        return False
+    if not _SENTINEL_LOCK.acquire(blocking=False):
+        return False
+    _SENTINEL_STATE["running"] = True
+    _SENTINEL_STATE["last_trigger_ts"] = time.time()
+
+    def _worker() -> None:
+        try:
+            res = news_sentinel.poll_news_sentinel(config, state if state is not None else {})
+            for al in (res.get("alerts") or []):
+                alert_router.route_alert("P0", al["message"], category="news_sentinel", send_fn=send_telegram, state=state, cfg=config)
+        except Exception:
+            pass
+        finally:
+            _SENTINEL_STATE["running"] = False
+            _SENTINEL_LOCK.release()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    _SENTINEL_STATE["thread"] = t
+    t.start()
+    return True
+
+
+def _shield_status_view(state: dict, notice: str = "") -> str:
+    active = news_sentinel.get_active_shields(state)
+    lines = ["🛡️ <b>Per-Pod News Sentinel Shields</b>"]
+    if notice:
+        lines.append(notice)
+    if not active:
+        lines.append("• <i>No active shields — all configured pods clear for entries.</i>")
+    for sh in active:
+        lines.append(
+            f"• <b>{html.escape(sh['symbol'])}</b>: <b>{sh['mins_left']}m left</b> — "
+            f"<code>{html.escape(sh['reason'])}</code>"
+        )
+    lines.append("\n<i>/shield status | /shield clear &lt;SYM&gt; | /shield set &lt;SYM&gt; &lt;MIN&gt;</i>")
+    return "\n".join(lines)
+
+
+def _send_digest_with_sparkline(config: dict, state: dict | None = None, clear_p2: bool = False) -> tuple[str, object]:
+    items = alert_router.pop_p2_batch(clear=clear_p2)
+    eq = float((state or {}).get("equity", (config.get("risk") or {}).get("initial_capital", 50.0)))
+    ds = float((state or {}).get("day_start_equity", eq))
+    pnl = eq - ds
+    shields = news_sentinel.get_active_shields(state or {})
+    txt = (
+        f"📬 <b>P2 Daily Digest</b>\n"
+        f"• Equity: <b>${eq:.2f}</b> | Day P&amp;L: <b>${pnl:+.2f}</b> | Active Shields: <b>{len(shields)}</b>\n\n"
+        f"{alert_router.format_p2_digest_html(items)}"
+    )
+    buf = charting.render_equity_sparkline(tracker.TRADES_FILE, tracker.SHADOW_FILE)
+    send_photo(buf, caption=txt, state=state)
+    return txt, buf
 
 
 def _start_tactical_worker(config: dict, state: dict | None = None) -> tuple[bool, str]:
@@ -2442,6 +2561,36 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
         elif cmd == "/tactical":
             _, info_msg = _start_tactical_worker(config, state=state)
             send_telegram(info_msg, state=state)
+        elif cmd == "/ask":
+            q_txt = text[len(parts[0]):].strip()
+            _, info_msg = _start_ask_worker(q_txt, config, state)
+            send_telegram(info_msg, state=state)
+        elif cmd == "/audit":
+            sym_arg = parts[1] if len(parts) >= 2 else None
+            _, info_msg = start_drift_audit_worker(config, symbol=sym_arg, state=state)
+            send_telegram(info_msg, state=state)
+        elif cmd == "/shield":
+            sub_s = parts[1].lower() if len(parts) >= 2 else "status"
+            if sub_s == "clear" and len(parts) >= 3:
+                sym_c = normalize_symbol(parts[2])
+                had = news_sentinel.clear_pod_shield(state, sym_c)
+                state_changed = True
+                note = f"✅ Cleared shield on <b>{html.escape(sym_c)}</b>." if had else f"ℹ️ No active shield on <b>{html.escape(sym_c)}</b>."
+                send_telegram(_shield_status_view(state, notice=note), state=state)
+            elif sub_s == "set" and len(parts) >= 4:
+                sym_s = normalize_symbol(parts[2])
+                try:
+                    mins_s = int(parts[3])
+                except ValueError:
+                    send_telegram("❌ Usage: /shield set &lt;SYMBOL&gt; &lt;MINUTES 1..180&gt;", state=state)
+                    continue
+                res_sh = news_sentinel.set_pod_shield(state, sym_s, mins_s, reason="Manual /shield override")
+                state_changed = True
+                send_telegram(_shield_status_view(state, notice=f"🛡️ Set <b>{res_sh['shield_minutes']}m</b> shield on <b>{html.escape(sym_s)}</b>."), state=state)
+            else:
+                send_telegram(_shield_status_view(state), state=state)
+        elif cmd == "/digest":
+            _send_digest_with_sparkline(config, state=state, clear_p2=False)
         elif cmd == "/playbooks":
             sub_p = parts[1].lower() if len(parts) >= 2 else "active"
             if sub_p == "retired":
@@ -2740,6 +2889,10 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     "• <code>/onboard &lt;sym&gt; [days=180] [spot]</code> — Read-only microstructure lab &amp; SHADOW blueprint",
                     "• <code>/tactical [now]</code> — AI Market Weather + Track-3 playbook strategist + 60d stress gate",
                     "• <code>/playbooks [active|retired|retire &lt;ID&gt;|renew &lt;ID&gt; [days]]</code> — Manage ephemeral pods",
+                    "• <code>/ask &lt;question&gt;</code> — Read-only AI Ops Copilot",
+                    "• <code>/audit [sym]</code> — Read-only Drift &amp; Autopsy Auditor",
+                    "• <code>/shield [status|clear &lt;sym&gt;|set &lt;sym&gt; &lt;min&gt;]</code> — Manage News Sentinel Shields",
+                    "• <code>/digest</code> — P2 Daily Digest &amp; multi-pod equity sparkline",
                     "• <code>/undo</code> — Restore previous config.json snapshot (last 5 kept)",
                     "• <code>/status [sym]</code> — Portfolio overview or single-pair deep dive",
                 ]
