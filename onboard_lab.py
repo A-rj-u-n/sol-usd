@@ -213,7 +213,7 @@ def _eval_cell_wf(
     eff_days: int,
     entry_mode: str,
 ) -> dict[str, Any]:
-    tot_n = tot_sig = tot_fill = prof_w = 0
+    tot_n = tot_sig = tot_fill = tot_min_qty = prof_w = 0
     tot_gw = tot_gl = tot_net = tot_fees = 0.0
     tot_r_sum = tot_adv1 = tot_adv3 = 0.0
     worst_eq_dd = 0.0
@@ -226,6 +226,7 @@ def _eval_cell_wf(
         tot_n += on
         tot_sig += int(r_oos.get("signals_total", on))
         tot_fill += int(r_oos.get("signals_filled", on))
+        tot_min_qty += int(r_oos.get("signals_min_qty", 0))
         gw, gl = sweep._extract_gross(r_oos)
         tot_gw += gw
         tot_gl += gl
@@ -241,7 +242,8 @@ def _eval_cell_wf(
         if net_v > 0:
             prof_w += 1
 
-    fill_pct = (tot_fill / tot_sig * 100.0) if tot_sig > 0 else 0.0
+    eligible_sig = max(0, tot_sig - tot_min_qty)
+    fill_pct = (tot_fill / eligible_sig * 100.0) if eligible_sig > 0 else (100.0 if tot_n > 0 else 0.0)
     pf = (tot_gw / tot_gl) if tot_gl > 0 else (99.0 if tot_gw > 0 else 0.0)
     exp_r = (tot_r_sum / tot_n) if tot_n > 0 else 0.0
     fee_pct_gr = (tot_fees / tot_gw * 100.0) if tot_gw > 0 else (999.0 if tot_fees > 0 else 0.0)
@@ -282,6 +284,7 @@ def _eval_cell_wf(
         "oos_n": tot_n,
         "n_gate_label": _tf_min_trades_label(tf, eff_days),
         "fill_pct": round(fill_pct, 1),
+        "signals_min_qty": tot_min_qty,
         "oos_pf": round(pf, 2),
         "exp_r": round(exp_r, 3),
         "net": round(tot_net, 2),
@@ -476,10 +479,12 @@ def format_onboard_text(rep: OnboardReport) -> str:
     )
     lines.append("-" * 130)
     for i, r in enumerate(rep.matrix_rows, 1):
+        mq = int(r.get("signals_min_qty", 0) or 0)
+        v_str = f"{r['verdict']} (MinQ:{mq})" if mq > 0 else r["verdict"]
         lines.append(
             f"{i:>4} | {r['tf']:<3} | {r['strategy']:<17} | {r['track']:<6} | {r['oos_n']:>5} | {r['n_gate_label']:<10} | "
             f"{r['fill_pct']:>4.1f}% | {min(r['oos_pf'], 99.0):>6.2f} | {r['exp_r']:>+6.3f} | {r['net']:>+8.2f} | "
-            f"{r['win_str']:>3} | {r['eq_dd_pct']:>4.1f}% | {min(r['fee_pct_gross'], 999.0):>5.1f}% | {r['verdict']}"
+            f"{r['win_str']:>3} | {r['eq_dd_pct']:>4.1f}% | {min(r['fee_pct_gross'], 999.0):>5.1f}% | {v_str}"
         )
 
     lines.append(f"\nStage 3 Verdict: {rep.verdict} — {rep.verdict_reason}")

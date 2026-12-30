@@ -13,3 +13,5 @@ anomaly_state.json
 .cache/
 config.json
 config_backups/
+retired_pods.json
+tactical_proposals.json

@@ -220,6 +220,8 @@ def run_backtest(
     trades = []
     signals_total = 0
     signals_filled = 0
+    signals_min_qty = 0
+    signals_gap_skip = 0
     autopsy_tags = {"CLEAN_TP": 0, "LEFT_MONEY": 0, "WICK_OUT_STOP_HUNT": 0, "NEAR_MISS_TP": 0, "WRONG_DIRECTION": 0}
     blk = {
         "In trade": 0, "Vol/chop": 0, "Regime Chop": 0, "Shock pause": 0, "Cooldown": 0,
@@ -256,23 +258,40 @@ def run_backtest(
                 btc_symbol=config.get("btc_symbol", "BTC-USDT"),
             )
     elif strat_name != "v6.1":
-        # Track-1 donchian_trend & Track-2 custom plugins from strategy_registry
-        meta = strategy_registry.get_strategy_meta(strat_name)
-        merged_p = dict(meta.get("default_params") or {})
-        merged_p.update({k: v for k, v in strat.items() if k != "name"})
-        merged_p.update(ec_cfg)
+        # Track-1 donchian_trend, Track-2 custom plugins, and Track-3 ephemeral:<id> playbooks
         htf_bias = np.array([int(x.get("dir", 0)) for x in ctx2_list], dtype=np.int64)
         if not np.any(htf_bias):
             htf_bias = np.array([int(x.get("dir", 0)) for x in ctx1_list], dtype=np.int64)
-        ec_signals = strategy_registry.generate_strategy_signals_for_backtest(
-            strat_name,
-            df_15m,
-            params=merged_p,
-            htf_bias=htf_bias,
-            taker_fee_pct=taker_fee_pct,
-            maker_fee_pct=maker_fee_pct,
-            maker_tp=maker_tp,
-        )
+        htf_adx = np.array([float(x.get("adx", 0.0)) for x in ctx2_list], dtype=np.float64)
+        if not np.any(htf_adx > 0):
+            htf_adx = np.array([float(x.get("adx", 0.0)) for x in ctx1_list], dtype=np.float64)
+        if strat_name.startswith("ephemeral:"):
+            import ephemeral_engine
+            pb_id = strat_name.split(":", 1)[1].strip()
+            pb_obj = config.get("_ephemeral_playbook") or ephemeral_engine.load_playbook(pb_id)
+            ec_signals = ephemeral_engine.generate_playbook_signals(
+                df_15m,
+                pb_obj,
+                htf_bias=htf_bias,
+                htf_adx=htf_adx,
+                taker_fee_pct=taker_fee_pct,
+                maker_fee_pct=maker_fee_pct,
+                maker_tp=maker_tp,
+            )
+        else:
+            meta = strategy_registry.get_strategy_meta(strat_name)
+            merged_p = dict(meta.get("default_params") or {})
+            merged_p.update({k: v for k, v in strat.items() if k != "name"})
+            merged_p.update(ec_cfg)
+            ec_signals = strategy_registry.generate_strategy_signals_for_backtest(
+                strat_name,
+                df_15m,
+                params=merged_p,
+                htf_bias=htf_bias,
+                taker_fee_pct=taker_fee_pct,
+                maker_fee_pct=maker_fee_pct,
+                maker_tp=maker_tp,
+            )
 
     def _compute_qty(dist_val: float, px_val: float, is_rev_flag: bool, reg_mult: float) -> float:
         if sizing_mode == "percent":
@@ -304,6 +323,7 @@ def run_backtest(
                     if (p_long and o[i] > p_sl) or ((not p_long) and o[i] < p_sl):
                         fill_px = float(o[i])
                     else:
+                        signals_gap_skip += 1
                         pending_ec = None
                 else:
                     lim = float(pending_ec["limit_px"])
@@ -346,6 +366,7 @@ def run_backtest(
                             })
                         else:
                             blk["MinQty"] += 1
+                            signals_min_qty += 1
                     pending_ec = None
 
         # 1. Manage open positions (always active even if regime flips)
@@ -851,7 +872,8 @@ def run_backtest(
         b["pf"] = round((b["gw"] / b["gl"]) if b["gl"] > 0 else (99.0 if b["gw"] > 0 else 0.0), 2)
         b["exp_r"] = round((b["tot_r"] / b["n"]) if b["n"] else 0.0, 4)
 
-    fill_rate = (signals_filled / signals_total * 100.0) if signals_total > 0 else (100.0 if n > 0 else 0.0)
+    eligible_signals = max(0, signals_total - signals_min_qty)
+    fill_rate = (signals_filled / eligible_signals * 100.0) if eligible_signals > 0 else (100.0 if n > 0 else 0.0)
     fee_pct_of_gross = (total_fees / gw * 100.0) if gw > 0 else (999.0 if total_fees > 0 else 0.0)
 
     return {
@@ -866,6 +888,8 @@ def run_backtest(
         "fee_pct_of_gross": round(fee_pct_of_gross, 1),
         "signals_total": signals_total,
         "signals_filled": signals_filled,
+        "signals_min_qty": signals_min_qty,
+        "signals_gap_skip": signals_gap_skip,
         "signal_fill_rate": round(fill_rate, 1),
         "by_brain": by_brain,
         "max_win_streak": max_w, "max_loss_streak": max_l,

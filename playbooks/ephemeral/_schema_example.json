@@ -1,0 +1,53 @@
+{
+  "playbook_id": "example_donchian_btc_4h",
+  "title": "Example BTC 4h Trend Breakout",
+  "symbol": "BTC-USDT",
+  "market": "perp",
+  "exec_tf": "4h",
+  "direction": "BOTH",
+  "entry_primitive": "donchian_breakout",
+  "entry_params": {
+    "donchian_len": 20,
+    "vol_mult": 1.0,
+    "body_atr_mult": 0.5,
+    "bb_len": 20,
+    "bb_std": 2.0,
+    "kc_mult": 1.5,
+    "sqz_min_bars": 4,
+    "vwap_len": 24,
+    "wick_ratio": 0.35,
+    "adx_max": 22.0,
+    "funding_abs_pct": 0.03
+  },
+  "gate_primitive": "htf_ema_aligned",
+  "gate_params": {
+    "adx_threshold": 20.0,
+    "min_abs_funding_pct": 0.03,
+    "vol_mult": 1.2
+  },
+  "execution": {
+    "entry_mode": "taker",
+    "risk_pct": 1.0,
+    "sl_atr_mult": 2.0,
+    "rr_fixed": 2.5,
+    "time_stop_bars": 36,
+    "retest_ttl_bars": 2,
+    "max_fee_to_r_pct": 0.12
+  },
+  "expiry_fuses": {
+    "ttl_days": 14,
+    "regime_invalidation": {
+      "adx_4h_min": 16.0,
+      "adx_4h_max": 0.0,
+      "min_abs_funding": 0.0,
+      "min_bars": 3
+    },
+    "live_decay_kill": {
+      "min_trades": 8,
+      "min_pf_kill": 0.90,
+      "max_dd_pct": 12.0
+    }
+  },
+  "rationale": "Tracked Track-3 ephemeral playbook DSL schema example. Zero eval/exec.",
+  "source": "schema_example"
+}

@@ -462,9 +462,30 @@ def list_strategy_names(track: str | None = None, tf: str | None = None) -> tupl
     return tuple(m["name"] for m in list_strategies(track=track, tf=tf))
 
 
+def _is_ephemeral_name(name: str) -> bool:
+    return str(name or "").strip().lower().startswith("ephemeral:")
+
+
 def get_strategy_meta(name: str) -> dict[str, Any]:
     ensure_initialized()
     key = str(name or "v6.1").strip().lower()
+    if _is_ephemeral_name(key):
+        import ephemeral_engine
+        pb_id = str(name).split(":", 1)[1].strip()
+        pb = ephemeral_engine.load_playbook(pb_id)
+        return {
+            "name": f"ephemeral:{pb['playbook_id']}",
+            "track": "ephemeral",
+            "supported_tfs": (pb["exec_tf"],),
+            "entry_mode": pb["execution"]["entry_mode"],
+            "min_atr_fee_ratio": 2.0,
+            "default_params": dict(pb["execution"]),
+            "description": pb.get("title") or pb["playbook_id"],
+            "allow_spot": pb.get("market") == "spot",
+            "fn": None,
+            "signal_fn": None,
+            "playbook": pb,
+        }
     if key not in _REGISTRY:
         raise ValueError(f"Unknown strategy '{key}'. Available: {sorted(_REGISTRY.keys())}")
     return dict(_REGISTRY[key])
@@ -472,7 +493,16 @@ def get_strategy_meta(name: str) -> dict[str, Any]:
 
 def is_registered_strategy(name: str) -> bool:
     ensure_initialized()
-    return str(name or "").strip().lower() in _REGISTRY
+    key = str(name or "").strip().lower()
+    if _is_ephemeral_name(key):
+        import ephemeral_engine
+        pb_id = str(name).split(":", 1)[1].strip()
+        try:
+            ephemeral_engine.load_playbook(pb_id)
+            return True
+        except Exception:
+            return False
+    return key in _REGISTRY
 
 
 def evaluate_registered_strategy(
@@ -487,6 +517,22 @@ def evaluate_registered_strategy(
     pair_state: dict | None,
     **kwargs: Any,
 ) -> dict:
+    if _is_ephemeral_name(name):
+        import ephemeral_engine
+        pb_id = str(name).split(":", 1)[1].strip()
+        return ephemeral_engine.evaluate_ephemeral_bar(
+            pb_id,
+            symbol,
+            df,
+            ctx1,
+            ctx2,
+            pair_cfg,
+            equity,
+            pair_state,
+            htf_adx=kwargs.get("htf_adx"),
+            funding_rate=kwargs.get("funding_rate"),
+            playbook_obj=kwargs.get("playbook_obj"),
+        )
     meta = get_strategy_meta(name)
     return meta["fn"](symbol, df, ctx1, ctx2, btc_dir, pair_cfg, equity, pair_state, **kwargs)
 
@@ -500,6 +546,18 @@ def generate_strategy_signals_for_backtest(
     maker_fee_pct: float = 0.02,
     maker_tp: bool = True,
 ) -> list[dict | None] | None:
+    if _is_ephemeral_name(name):
+        import ephemeral_engine
+        pb_id = str(name).split(":", 1)[1].strip()
+        pb = ephemeral_engine.load_playbook(pb_id)
+        return ephemeral_engine.generate_playbook_signals(
+            df,
+            pb,
+            htf_bias=htf_bias,
+            taker_fee_pct=taker_fee_pct,
+            maker_fee_pct=maker_fee_pct,
+            maker_tp=maker_tp,
+        )
     meta = get_strategy_meta(name)
     sig_fn = meta.get("signal_fn")
     if sig_fn is None:

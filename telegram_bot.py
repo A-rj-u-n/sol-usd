@@ -18,6 +18,7 @@ import anomaly_radar
 import backtester
 import bingx_api
 import charting
+import ephemeral_engine
 import execution
 import intel_feed
 import market_specs
@@ -27,6 +28,7 @@ import state_io
 import strategies
 import strategy_registry
 import sweep
+import tactical_strategist
 import tracker
 
 _CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
@@ -155,6 +157,8 @@ BOT_COMMANDS = [
     {"command": "chart", "description": "Live 15m chart for any BingX perp (/chart [SYM])"},
     {"command": "replay", "description": "Annotated trade replay PNG (/replay [TRADE_ID|latest])"},
     {"command": "onboard", "description": "Fit-to-microstructure lab (/onboard <SYM> [days] [spot])"},
+    {"command": "tactical", "description": "AI Regime & Tactical playbook strategist (/tactical [now])"},
+    {"command": "playbooks", "description": "Active & retired ephemeral playbooks (/playbooks)"},
     {"command": "undo", "description": "Restore previous config.json snapshot"},
     {"command": "perf", "description": "Live P&L, WR & PF (/perf vst | paper | all)"},
     {"command": "strategies", "description": "Per-strategy performance (/strategies vst | paper)"},
@@ -551,6 +555,22 @@ def _status_view(config: dict, state: dict, symbol: str | None = None) -> tuple[
 
         reg_st = ps.get("regime_state", (state.get("pair_regimes", {}).get(sym) or {}).get("state", "TREND"))
         reg_mult = float(ps.get("regime_risk_mult", 1.0))
+        eph_block = ""
+        if str(p_info.get("lifecycle", "")).lower() == "ephemeral":
+            ttl_b = ephemeral_engine.ttl_badge(p_info)
+            src_csv = tracker.SHADOW_FILE if p_mode == "SHADOW" else tracker.TRADES_FILE
+            pod_rows = [r for r in tracker._read_rows(src_csv) if str(r.get("symbol") or "").upper() == sym]
+            dm = ephemeral_engine._compute_pod_decay_metrics(pod_rows, base_capital=float(risk_cfg.get("initial_capital", 50.0)))
+            fuses_cfg = p_info.get("expiry_fuses") or {}
+            ri_cfg = fuses_cfg.get("regime_invalidation") or {}
+            dk_cfg = fuses_cfg.get("live_decay_kill") or {}
+            eph_block = (
+                f"\n🧪 <b>Ephemeral Fuses:</b> {ttl_b} | "
+                f"Breach <b>{int(ps.get('ephemeral_breach_bars', 0) or 0)}/{int(ri_cfg.get('min_bars', 3) or 3)}</b> | "
+                f"Trades <b>{dm['trade_count']}/{int(dk_cfg.get('min_trades', 8) or 8)}</b> | "
+                f"PF <b>{dm['rolling_pf']:.2f}</b> (kill&lt;{dk_cfg.get('min_pf_kill', 0.90)}) | "
+                f"DD <b>{dm['dd_pct']:.1f}%</b> (max {dk_cfg.get('max_dd_pct', 12.0)}%)"
+            )
         text = (
             f"🔎 <b>{html.escape(sym)} Deep Dive</b> • <code>{p_mkt}</code> | <b>{_pair_mode_badge(p_mode)}</b> | <code>{html.escape(p_strat)}</code> | <code>{html.escape(p_tf)}</code>\n"
             f"💰 <b>Price:</b> {px_line}\n"
@@ -559,7 +579,7 @@ def _status_view(config: dict, state: dict, symbol: str | None = None) -> tuple[
             f"🌊 <b>Chop:</b> {ctx.get('chop', 0):.1f} | <b>ATR Rank:</b> {ctx.get('atr_rank', 0):.1f}% | <b>4h Regime:</b> <b>{html.escape(str(reg_st))}</b> ({reg_mult:.2f}x)\n"
             f"📉 <b>EMA 21/50/200:</b> <code>{ctx.get('ema21', 0):.3f}</code> / <code>{ctx.get('ema50', 0):.3f}</code> / <code>{ctx.get('ema200', 0):.3f}</code>\n"
             f"🛡️ <b>Pair Anti-Tilt:</b> <b>{'ACTIVE 0.5x' if at_active else 'OFF'}</b> ({cons_l}L streak) | <b>Today Losses:</b> {int(ps.get('losses_today', 0) or 0)}\n"
-            f"⏱ <b>Pair Cooldown:</b> <code>{html.escape(cd_txt)}</code>\n"
+            f"⏱ <b>Pair Cooldown:</b> <code>{html.escape(cd_txt)}</code>{eph_block}\n"
             f"{pos_block}\n"
             f"🕒 <b>Updated:</b> <code>{refreshed_ist}</code>"
         )
@@ -650,8 +670,10 @@ def _status_view(config: dict, state: dict, symbol: str | None = None) -> tuple[
         else:
             key_ctx = f"L:{ctx.get('scoreL', 0)}/9 S:{ctx.get('scoreS', 0)}/9"
         l_streak = int(ps.get("consecutive_losses", 0) or 0)
+        ttl_s = ephemeral_engine.ttl_badge(p_cfg)
+        ttl_tag = f" | {ttl_s}" if ttl_s else ""
         lines.append(
-            f"• <b>{html.escape(sym)}</b> | <code>{p_mkt}</code> | <b>{p_mode}</b> | <code>{html.escape(p_strat)}</code> | <code>{p_tf}</code>\n"
+            f"• <b>{html.escape(sym)}</b> | <code>{p_mkt}</code> | <b>{p_mode}</b> | <code>{html.escape(p_strat)}</code> | <code>{p_tf}</code>{ttl_tag}\n"
             f"  {px_s} | 4h <b>{html.escape(reg_s)}</b> | <code>{pos_badge}</code> | {html.escape(key_ctx)} | {l_streak}L"
         )
         drill_btns.append({"text": f"🔎 {sym}", "callback_data": f"view:status:{sym}"})
@@ -938,6 +960,159 @@ _ANOMALY_STATE: dict = {"running": False, "last_trigger_ts": 0.0, "thread": None
 
 _ONBOARD_LOCK = threading.Lock()
 _ONBOARD_STATE: dict = {"running": False, "symbol": "", "thread": None, "blueprints": {}}
+
+_TACTICAL_LOCK = threading.Lock()
+_TACTICAL_STATE: dict = {"running": False, "thread": None}
+
+
+def _start_tactical_worker(config: dict, state: dict | None = None) -> tuple[bool, str]:
+    """Runs Market Weather + AI Tactical Strategist + 60d stress gate under _TACTICAL_LOCK."""
+    if not _TACTICAL_LOCK.acquire(blocking=False):
+        return False, "⏳ A /tactical strategist run is already in progress. Please wait."
+    _TACTICAL_STATE["running"] = True
+
+    def _worker() -> None:
+        try:
+            rep = tactical_strategist.generate_tactical_report(cfg=config, run_stress=True)
+            txt, mk = tactical_strategist.format_tactical_html(rep)
+            send_telegram(txt, reply_markup=mk, state=state)
+        except Exception as e:
+            send_telegram(f"⚠️ <b>/tactical Failed</b>\n<code>{html.escape(str(e))}</code>", state=state)
+        finally:
+            _TACTICAL_STATE["running"] = False
+            _TACTICAL_LOCK.release()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    _TACTICAL_STATE["thread"] = t
+    t.start()
+    return True, "🧠 Running Market Weather + AI Tactical Strategist + 60d stress gate in background..."
+
+
+def _deploy_tactical_proposal(
+    proposal_id: str,
+    config: dict,
+    state: dict | None = None,
+    proposals_path: str | None = None,
+    playbooks_dir: str | None = None,
+    cfg_path: str | None = None,
+) -> tuple[bool, bool, str]:
+    """Deploys a pending tactical proposal as an isolated SHADOW ephemeral pod with /undo snapshot."""
+    prop = tactical_strategist.get_proposal(proposal_id, path=proposals_path)
+    if not prop:
+        return False, False, f"⚠️ Tactical proposal <code>{html.escape(str(proposal_id))}</code> not found or expired."
+    if str(prop.get("status", "pending")) == "dismissed":
+        return False, False, "ℹ️ That tactical proposal was already dismissed."
+
+    eph_cfg = tactical_strategist._get_eph_cfg(config)
+    max_active = int(eph_cfg["max_active_ephemeral"])
+    active_eph = ephemeral_engine.list_active_ephemeral_pods(config)
+    pb = ephemeral_engine.validate_playbook(prop["playbook"])
+    sym_u = pb["symbol"]
+    if sym_u not in active_eph and len(active_eph) >= max_active:
+        return (
+            False,
+            False,
+            f"🛡️ Blocked: active ephemeral pod cap reached (<b>{len(active_eph)}/{max_active}</b>). Retire one via <code>/playbooks</code> first.",
+        )
+
+    target_cfg_path = cfg_path or _CONFIG_FILE
+    state_io.save_config_snapshot(target_cfg_path, data=config, reason=f"tac_deploy_{sym_u}")
+    ephemeral_engine.save_playbook(pb, playbooks_dir=playbooks_dir)
+
+    now_dt = datetime.now(timezone.utc)
+    ttl_days = int(pb["expiry_fuses"]["ttl_days"])
+    exp_dt = now_dt + timedelta(days=ttl_days)
+    pairs_map = tracker.get_configured_pairs(config)
+    pairs_sec = config.setdefault("pairs", {k: dict(v) for k, v in pairs_map.items()})
+    pairs_sec[sym_u] = {
+        "mode": "shadow",
+        "lifecycle": "ephemeral",
+        "strategy": f"ephemeral:{pb['playbook_id']}",
+        "playbook_id": pb["playbook_id"],
+        "market": pb["market"],
+        "exec_tf": pb["exec_tf"],
+        "params": dict(pb["execution"]),
+        "expiry_fuses": copy.deepcopy(pb["expiry_fuses"]),
+        "deployed_at_utc": ephemeral_engine._fmt_utc(now_dt),
+        "expires_at_utc": ephemeral_engine._fmt_utc(exp_dt),
+    }
+    state_io.atomic_write_json(target_cfg_path, config)
+    tactical_strategist.mark_proposal_status(proposal_id, "deployed", path=proposals_path)
+    if state is not None:
+        ps = state.setdefault("pair_states", {}).setdefault(sym_u, {})
+        ps["ephemeral_breach_bars"] = 0
+        ps["ephemeral_pending_retire"] = None
+    return (
+        True,
+        True,
+        f"👌 <b>Deployed Ephemeral Pod (SHADOW) — {html.escape(sym_u)}</b>\n"
+        f"• Playbook: <code>{html.escape(pb['playbook_id'])}</code> (<code>{html.escape(pb['entry_primitive'])}</code> | <code>{html.escape(pb['exec_tf'])}</code>)\n"
+        f"• Expiry: <b>⏳ {ttl_days}d left</b> (<code>{pairs_sec[sym_u]['expires_at_utc']}</code>)\n"
+        f"<i>Config snapshot saved — use /undo to revert or /playbooks to manage.</i>",
+    )
+
+
+def _playbooks_view(config: dict, state: dict, tab: str = "active", notice: str = "", retired_path: str | None = None) -> tuple[str, dict]:
+    t_norm = "retired" if str(tab).lower() == "retired" else "active"
+    active = ephemeral_engine.list_active_ephemeral_pods(config)
+    retired = ephemeral_engine.load_retired_pods(retired_path)
+    base_cap = float((config.get("risk") or {}).get("initial_capital", 50.0))
+
+    lines = [f"📚 <b>Ephemeral Playbooks — {t_norm.upper()}</b> (Active: {len(active)} | Retired: {len(retired)})"]
+    if notice:
+        lines.append(notice)
+    kb_rows: list[list[dict]] = []
+
+    if t_norm == "active":
+        if not active:
+            lines.append("\n• <i>No active ephemeral pods. Run /tactical to generate a proposal.</i>")
+        for sym, info in active.items():
+            pid = str(info.get("playbook_id") or info.get("strategy", "")).replace("ephemeral:", "")
+            ttl_b = ephemeral_engine.ttl_badge(info)
+            ps = _pair_state_for(state, sym)
+            src_csv = tracker.SHADOW_FILE if str(info.get("mode", "shadow")).lower() == "shadow" else tracker.TRADES_FILE
+            pod_rows = [r for r in tracker._read_rows(src_csv) if str(r.get("symbol") or "").upper() == sym.upper()]
+            dm = ephemeral_engine._compute_pod_decay_metrics(pod_rows, base_capital=base_cap)
+            fuses_cfg = info.get("expiry_fuses") or {}
+            ri = fuses_cfg.get("regime_invalidation") or {}
+            dk = fuses_cfg.get("live_decay_kill") or {}
+            lines.append(
+                f"\n• <b>{html.escape(sym)}</b> • <code>{html.escape(pid)}</code> ({html.escape(str(info.get('mode', 'shadow')).upper())} | {html.escape(str(info.get('exec_tf', '15m')))})\n"
+                f"  {ttl_b} | Breach <b>{int(ps.get('ephemeral_breach_bars', 0) or 0)}/{int(ri.get('min_bars', 3) or 3)}</b> | "
+                f"Tr <b>{dm['trade_count']}/{int(dk.get('min_trades', 8) or 8)}</b> | PF <b>{dm['rolling_pf']:.2f}</b> | DD <b>{dm['dd_pct']:.1f}%</b> | Net <b>${dm['net_pnl']:+.2f}</b>"
+            )
+            kb_rows.append([
+                {"text": f"🗑️ Retire {sym}", "callback_data": f"pb:retire:{pid}"},
+                {"text": "🔄 Renew +7d", "callback_data": f"pb:renew:{pid}"},
+            ])
+    else:
+        if not retired:
+            lines.append("\n• <i>No retired ephemeral pods recorded yet.</i>")
+        for r in list(reversed(retired))[:8]:
+            lines.append(
+                f"\n• <b>{html.escape(str(r.get('symbol', '?')))}</b> • <code>{html.escape(str(r.get('playbook_id', '?')))}</code>\n"
+                f"  Reason: <code>{html.escape(str(r.get('reason', '?')))}</code> | "
+                f"Tr <b>{r.get('live_trades', 0)}</b> | Net <b>${float(r.get('net_pnl') or 0):+.2f}</b> | "
+                f"PF <b>{float(r.get('rolling_pf') or 0):.2f}</b> | <code>{html.escape(str(r.get('retired_at_utc', '')))}</code>"
+            )
+
+    kb_rows.append([
+        {"text": "• Active •" if t_norm == "active" else "Active", "callback_data": "pb:active"},
+        {"text": "• Retired •" if t_norm == "retired" else "Retired", "callback_data": "pb:retired"},
+        {"text": "🧠 /tactical", "callback_data": "tac:run"},
+    ])
+    kb_rows.append([{"text": "🤖 Status", "callback_data": "view:status"}])
+    return "\n".join(lines), {"inline_keyboard": kb_rows}
+
+
+def _find_active_ephemeral_symbol(identifier: str, config: dict) -> str | None:
+    ident_u = str(identifier or "").strip().upper()
+    ident_l = str(identifier or "").strip().lower()
+    for sym, info in ephemeral_engine.list_active_ephemeral_pods(config).items():
+        pid = str(info.get("playbook_id") or "").lower()
+        if sym.upper() == ident_u or pid == ident_l or str(info.get("strategy", "")).lower() == f"ephemeral:{ident_l}":
+            return sym
+    return None
 
 
 def _start_onboard_worker(
@@ -2066,6 +2241,52 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     config_changed = True
                 send_telegram(msg_s, reply_markup=mk_s, state=state)
                 answer_callback(cb_id, f"Shadow {sym_s}" if ok_s else "Rejected")
+            elif data == "tac:run":
+                _, info_msg = _start_tactical_worker(config, state=state)
+                send_telegram(info_msg, state=state)
+                answer_callback(cb_id, "Tactical strategist started")
+            elif data.startswith("tac:deploy:"):
+                pid_t = data.split(":", 2)[2]
+                ok_d, chg_d, msg_d = _deploy_tactical_proposal(pid_t, config, state=state)
+                if chg_d:
+                    config_changed = True
+                send_telegram(msg_d, state=state)
+                answer_callback(cb_id, "Deployed SHADOW" if ok_d else "Blocked")
+            elif data.startswith("tac:dismiss:"):
+                pid_x = data.split(":", 2)[2]
+                tactical_strategist.mark_proposal_status(pid_x, "dismissed")
+                edit_telegram(msg_id, orig_txt + "\n\n🗑️ <b>Proposal Dismissed</b>", reply_markup={"inline_keyboard": []})
+                answer_callback(cb_id, "Dismissed")
+            elif data == "pb:active":
+                txt, mk = _playbooks_view(config, state, tab="active")
+                edit_telegram(msg_id, txt, mk)
+                answer_callback(cb_id, "Active playbooks")
+            elif data == "pb:retired":
+                txt, mk = _playbooks_view(config, state, tab="retired")
+                edit_telegram(msg_id, txt, mk)
+                answer_callback(cb_id, "Retired playbooks")
+            elif data.startswith("pb:retire:"):
+                ident_r = data.split(":", 2)[2]
+                sym_r = _find_active_ephemeral_symbol(ident_r, config)
+                if not sym_r:
+                    answer_callback(cb_id, "Already retired")
+                else:
+                    p_info = config["pairs"][sym_r]
+                    src_csv = tracker.SHADOW_FILE if str(p_info.get("mode", "shadow")).lower() == "shadow" else tracker.TRADES_FILE
+                    pod_rows = [r for r in tracker._read_rows(src_csv) if str(r.get("symbol") or "").upper() == sym_r.upper()]
+                    ret_out = ephemeral_engine.retire_ephemeral_pod(sym_r, config, reason="MANUAL_RETIRE", pod_trades=pod_rows, state=state, cfg_path=_CONFIG_FILE)
+                    config_changed = True
+                    txt, mk = _playbooks_view(config, state, tab="active", notice=ret_out["message"])
+                    edit_telegram(msg_id, txt, mk)
+                    answer_callback(cb_id, f"Retired {sym_r}")
+            elif data.startswith("pb:renew:"):
+                ident_n = data.split(":", 2)[2]
+                ok_n, msg_n = ephemeral_engine.renew_ephemeral_pod(ident_n, days=7, config=config, cfg_path=_CONFIG_FILE)
+                if ok_n:
+                    config_changed = True
+                txt, mk = _playbooks_view(config, state, tab="active", notice=msg_n)
+                edit_telegram(msg_id, txt, mk)
+                answer_callback(cb_id, "Renewed +7d" if ok_n else "Not found")
             elif data.startswith("onb:run:"):
                 sym_o = normalize_symbol(data.split(":", 2)[2])
                 _, info_msg = _start_onboard_worker(sym_o, config, days=180, market="perp", state=state)
@@ -2218,6 +2439,39 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     o_days = max(60, min(730, int(tl)))
             _, info_msg = _start_onboard_worker(raw_sym, config, days=o_days, market=o_mkt, state=state)
             send_telegram(info_msg, state=state)
+        elif cmd == "/tactical":
+            _, info_msg = _start_tactical_worker(config, state=state)
+            send_telegram(info_msg, state=state)
+        elif cmd == "/playbooks":
+            sub_p = parts[1].lower() if len(parts) >= 2 else "active"
+            if sub_p == "retired":
+                txt, mk = _playbooks_view(config, state, tab="retired")
+                send_telegram(txt, mk, state=state)
+            elif sub_p == "retire" and len(parts) >= 3:
+                sym_r = _find_active_ephemeral_symbol(parts[2], config)
+                if not sym_r:
+                    send_telegram(f"❌ Active ephemeral pod <code>{html.escape(parts[2])}</code> not found.", state=state)
+                else:
+                    p_info = config["pairs"][sym_r]
+                    src_csv = tracker.SHADOW_FILE if str(p_info.get("mode", "shadow")).lower() == "shadow" else tracker.TRADES_FILE
+                    pod_rows = [r for r in tracker._read_rows(src_csv) if str(r.get("symbol") or "").upper() == sym_r.upper()]
+                    ret_out = ephemeral_engine.retire_ephemeral_pod(sym_r, config, reason="MANUAL_RETIRE", pod_trades=pod_rows, state=state, cfg_path=_CONFIG_FILE)
+                    config_changed = True
+                    send_telegram(ret_out["message"], state=state)
+            elif sub_p == "renew" and len(parts) >= 3:
+                add_d = 7
+                if len(parts) >= 4:
+                    try:
+                        add_d = max(1, min(30, int(parts[3])))
+                    except ValueError:
+                        add_d = 7
+                ok_n, msg_n = ephemeral_engine.renew_ephemeral_pod(parts[2], days=add_d, config=config, cfg_path=_CONFIG_FILE)
+                if ok_n:
+                    config_changed = True
+                send_telegram(msg_n, state=state)
+            else:
+                txt, mk = _playbooks_view(config, state, tab="active")
+                send_telegram(txt, mk, state=state)
         elif cmd == "/scan":
             raw_sym = parts[1] if len(parts) >= 2 else ""
             _, info_msg = _start_scan_worker(raw_sym, config, state=state)
@@ -2484,6 +2738,8 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     "• <code>/chart [sym]</code> — Live 15m chart for any BingX perp",
                     "• <code>/replay [trade_id|latest]</code> — Annotated entry/SL/TP/exit replay PNG",
                     "• <code>/onboard &lt;sym&gt; [days=180] [spot]</code> — Read-only microstructure lab &amp; SHADOW blueprint",
+                    "• <code>/tactical [now]</code> — AI Market Weather + Track-3 playbook strategist + 60d stress gate",
+                    "• <code>/playbooks [active|retired|retire &lt;ID&gt;|renew &lt;ID&gt; [days]]</code> — Manage ephemeral pods",
                     "• <code>/undo</code> — Restore previous config.json snapshot (last 5 kept)",
                     "• <code>/status [sym]</code> — Portfolio overview or single-pair deep dive",
                 ]

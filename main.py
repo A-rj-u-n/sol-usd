@@ -13,6 +13,7 @@ ai_analyst.load_dotenv()  # Ensure .env is populated before telegram_bot reads e
 
 import bingx_api
 import charting
+import ephemeral_engine
 import execution
 import indicators
 import intel_feed
@@ -64,6 +65,8 @@ def _default_pair_state(seed_legacy: dict | None = None) -> dict:
         "shock_allow_sw": bool(src.get("shock_allow_sw", False)),
         "last_context": dict(src.get("last_context") or {}),
         "last_scanned_bar_ts": dict(src.get("last_scanned_bar_ts") or {}) if isinstance(src.get("last_scanned_bar_ts"), dict) else {},
+        "ephemeral_breach_bars": int(src.get("ephemeral_breach_bars", 0) or 0),
+        "ephemeral_pending_retire": src.get("ephemeral_pending_retire"),
     }
 
 
@@ -666,7 +669,7 @@ def run_once(now_utc=None) -> None:
             time.sleep(spacing)
             break
 
-    for symbol, pair_info in pairs.items():
+    for symbol, pair_info in list(pairs.items()):
         pair_mode = str(pair_info.get("mode", "shadow")).lower()
         if pair_mode == "off":
             continue
@@ -783,7 +786,64 @@ def run_once(now_utc=None) -> None:
             )
 
         pair_strat_name = strategies.resolve_strategy_name(pair_cfg)
-        is_pure_early = pair_strat_name in ("early_ifvg", "squeeze_ignition")
+        is_ephemeral_pod = str(pair_info.get("lifecycle", "")).lower() == "ephemeral"
+        eph_funding_rate: float | None = None
+        if is_ephemeral_pod:
+            # Fetch production funding rate when ephemeral pod monitors funding fuse/primitive
+            f_cfg = ((pair_info.get("expiry_fuses") or {}).get("regime_invalidation") or {})
+            if float(f_cfg.get("min_abs_funding", 0.0) or 0.0) > 0.0 or pair_strat_name.startswith("ephemeral:"):
+                try:
+                    prem = bingx_api.fetch_premium_index(symbol, exec_cfg={"mode": "live"})
+                    if prem.get("ok") and prem.get("funding_rate") is not None:
+                        eph_funding_rate = float(prem["funding_rate"])
+                except Exception:
+                    eph_funding_rate = None
+
+            pod_trades = (
+                tracker.get_trades_for_symbol(symbol, shadow=True)
+                if (is_shadow_pair and hasattr(tracker, "get_trades_for_symbol"))
+                else [
+                    r for r in tracker._read_rows(tracker.SHADOW_FILE if is_shadow_pair else tracker.TRADES_FILE)
+                    if str(r.get("symbol") or "").upper() == symbol.upper()
+                ]
+            )
+            fuse_res = ephemeral_engine.evaluate_expiry_fuses(
+                pair_info,
+                pair_state,
+                htf_metrics={"adx_4h": cur_adx4, "funding_rate": eph_funding_rate},
+                pod_trades=pod_trades,
+                now_utc=now_dt,
+                base_capital=float(pair_risk.get("initial_capital", 50.0)),
+            )
+            if fuse_res.get("tripped") or pair_state.get("ephemeral_pending_retire"):
+                retire_reason = str(pair_state.get("ephemeral_pending_retire") or fuse_res.get("reason") or "EXPIRED")
+                open_ex_pod = [] if is_shadow_pair else tracker.get_open_trades(symbol, include_pending=True)
+                if open_ex_pod:
+                    if not pair_state.get("ephemeral_pending_retire"):
+                        pair_state["ephemeral_pending_retire"] = retire_reason
+                        telegram_bot.send_telegram(
+                            f"⏸ <b>Ephemeral Pod Expiry Armed — {html.escape(symbol)}</b>\n"
+                            f"Reason: <code>{html.escape(retire_reason)}</code>\n"
+                            f"Open exchange position detected — pausing new entries; will auto-retire once flat.",
+                            state=state,
+                        )
+                    _sync_primary_state(state, pair_state, symbol, primary_symbol)
+                    save_json(STATE_FILE, state)
+                    continue
+                ret_out = ephemeral_engine.retire_ephemeral_pod(
+                    symbol,
+                    config,
+                    reason=retire_reason,
+                    pod_trades=pod_trades,
+                    state=state,
+                    cfg_path=CONFIG_FILE,
+                    now_utc=now_dt,
+                )
+                telegram_bot.send_telegram(ret_out["message"], state=state)
+                save_json(STATE_FILE, state)
+                continue
+
+        is_pure_early = pair_strat_name in ("early_ifvg", "squeeze_ignition") or pair_strat_name.startswith("ephemeral:")
         if (not is_pure_early) and chop_mode == "pause" and cur_regime == "CHOP":
             pair_state["trigger_mem"] = {"LONG": None, "SHORT": None}
             _sync_primary_state(state, pair_state, symbol, primary_symbol)
@@ -815,6 +875,8 @@ def run_once(now_utc=None) -> None:
             pair_state,
             cur_regime=cur_regime,
             df_btc_15m=df_btc_15m if pair_tf == "15m" else None,
+            htf_adx=cur_adx4,
+            funding_rate=eph_funding_rate if is_ephemeral_pod else None,
         )
         ctx = res["context"]
         ctx["exec_tf"] = pair_tf
@@ -1067,7 +1129,7 @@ if __name__ == "__main__":
         if "--once" in sys.argv:
             run_once()
         else:
-            print("Started SOL-MTF v8.0-p1 Scanner + Execution + Watchdog...")
+            print("Started SOL-MTF v8.0-p2 Scanner + Execution + Watchdog...")
             telegram_bot.register_commands()
             next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
             next_prox = time.time() + 30

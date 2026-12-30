@@ -193,5 +193,13 @@
     "max_retries": 4,
     "request_spacing_sec": 1.1,
     "timeout_sec": 15
+  },
+  "ephemeral_playbooks": {
+    "enabled": true,
+    "default_mode": "shadow",
+    "max_active_ephemeral": 3,
+    "stress_test_days": 60,
+    "min_stress_pf": 1.15,
+    "min_stress_trades": 8
   }
 }

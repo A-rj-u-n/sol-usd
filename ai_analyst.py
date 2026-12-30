@@ -643,3 +643,139 @@ def generate_anomaly_dossier(
         return _validate_anomaly_dossier(parsed, hl, fb)
     except Exception:
         return fb
+
+
+_TACTICAL_REGIMES = (
+    "TRENDING_RISK_ON",
+    "TRENDING_RISK_OFF",
+    "CHOPPY_RANGE",
+    "SHORT_SQUEEZE_SEASON",
+)
+
+
+def generate_tactical_proposal(market_weather_ctx: dict, cfg: dict) -> dict | None:
+    """
+    Calls Gemini (gemini-3.5-flash-lite) with a flat compact JSON response_schema to propose
+    one bounded Track-3 Ephemeral Playbook, validated strictly client-side via ephemeral_engine.validate_playbook().
+    Returns None on missing key, timeout, HTTP error, malformed JSON, or invalid bounds so caller falls back cleanly.
+    """
+    import ephemeral_engine
+
+    load_dotenv()
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return None
+
+    model = cfg.get("shock_and_ai", {}).get("gemini_model", "gemini-3.5-flash-lite")
+    timeout_sec = float(cfg.get("ephemeral_playbooks", {}).get("ai_timeout_sec", 12.0))
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+    # Flat, compact responseSchema (avoids deeply nested arrays/optional bloat that truncate outputs)
+    response_schema = {
+        "type": "OBJECT",
+        "properties": {
+            "regime": {"type": "STRING", "enum": list(_TACTICAL_REGIMES)},
+            "summary": {"type": "STRING"},
+            "playbook_id": {"type": "STRING"},
+            "title": {"type": "STRING"},
+            "symbol": {"type": "STRING"},
+            "exec_tf": {"type": "STRING", "enum": ["15m", "1h", "4h"]},
+            "direction": {"type": "STRING", "enum": ["BOTH", "LONG_ONLY", "SHORT_ONLY"]},
+            "entry_primitive": {"type": "STRING", "enum": list(ephemeral_engine.ENTRY_PRIMITIVES)},
+            "gate_primitive": {"type": "STRING", "enum": list(ephemeral_engine.GATE_PRIMITIVES)},
+            "entry_mode": {"type": "STRING", "enum": ["taker", "maker_retest"]},
+            "risk_pct": {"type": "NUMBER"},
+            "sl_atr_mult": {"type": "NUMBER"},
+            "rr_fixed": {"type": "NUMBER"},
+            "time_stop_bars": {"type": "INTEGER"},
+            "ttl_days": {"type": "INTEGER"},
+            "adx_4h_min": {"type": "NUMBER"},
+            "adx_4h_max": {"type": "NUMBER"},
+            "min_abs_funding": {"type": "NUMBER"},
+            "min_pf_kill": {"type": "NUMBER"},
+            "max_dd_pct": {"type": "NUMBER"},
+        },
+        "required": [
+            "regime", "summary", "playbook_id", "title", "symbol", "exec_tf", "direction",
+            "entry_primitive", "gate_primitive", "entry_mode", "risk_pct", "sl_atr_mult",
+            "rr_fixed", "time_stop_bars", "ttl_days", "min_pf_kill", "max_dd_pct",
+        ],
+    }
+
+    prompt = (
+        "You are a disciplined crypto perp tactical strategist. Propose ONE bounded Track-3 JSON playbook "
+        "using ONLY the allowed entry_primitive and gate_primitive enums based on this live market weather.\n"
+        f"Market Weather: {json.dumps(market_weather_ctx)}\n\n"
+        "Hard Bounds: risk_pct [0.5..2.0], sl_atr_mult [1.0..3.5], rr_fixed [1.2..4.0], "
+        "time_stop_bars [4..72], ttl_days [3..30], max_dd_pct [5.0..15.0], min_pf_kill [0.75..1.05].\n"
+        "Pick a liquid USDT perp symbol present in the weather context (or BTC-USDT/ETH-USDT/SOL-USDT)."
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": response_schema,
+            "maxOutputTokens": 1024,
+        },
+    }
+    try:
+        r = requests.post(
+            url,
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+            json=payload,
+            timeout=timeout_sec,
+        )
+        if not r.ok:
+            return None
+        parsed = json.loads(_extract_json_text(r.json()))
+        if not isinstance(parsed, dict):
+            return None
+        regime = str(parsed.get("regime") or "").upper().strip()
+        if regime not in _TACTICAL_REGIMES:
+            return None
+        pb_raw = {
+            "playbook_id": parsed.get("playbook_id"),
+            "title": parsed.get("title"),
+            "symbol": parsed.get("symbol"),
+            "market": "perp",
+            "exec_tf": parsed.get("exec_tf"),
+            "direction": parsed.get("direction"),
+            "entry_primitive": parsed.get("entry_primitive"),
+            "entry_params": {},
+            "gate_primitive": parsed.get("gate_primitive"),
+            "gate_params": {},
+            "execution": {
+                "entry_mode": parsed.get("entry_mode"),
+                "risk_pct": parsed.get("risk_pct"),
+                "sl_atr_mult": parsed.get("sl_atr_mult"),
+                "rr_fixed": parsed.get("rr_fixed"),
+                "time_stop_bars": parsed.get("time_stop_bars"),
+                "retest_ttl_bars": 2,
+                "max_fee_to_r_pct": 0.12,
+            },
+            "expiry_fuses": {
+                "ttl_days": parsed.get("ttl_days"),
+                "regime_invalidation": {
+                    "adx_4h_min": float(parsed.get("adx_4h_min") or 0.0),
+                    "adx_4h_max": float(parsed.get("adx_4h_max") or 0.0),
+                    "min_abs_funding": float(parsed.get("min_abs_funding") or 0.0),
+                    "min_bars": 3,
+                },
+                "live_decay_kill": {
+                    "min_trades": 8,
+                    "min_pf_kill": parsed.get("min_pf_kill"),
+                    "max_dd_pct": parsed.get("max_dd_pct"),
+                },
+            },
+            "rationale": str(parsed.get("summary") or "")[:280],
+            "source": "gemini",
+        }
+        clean_pb = ephemeral_engine.validate_playbook(pb_raw)
+        return {
+            "ai_status": "ok",
+            "regime": regime,
+            "summary": str(parsed.get("summary") or "").strip()[:360],
+            "playbooks": [clean_pb],
+        }
+    except Exception:
+        return None

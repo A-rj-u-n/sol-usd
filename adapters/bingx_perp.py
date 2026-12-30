@@ -12,6 +12,10 @@ import market_specs
 from adapters.base import IPRateLimiter, MarketAdapter, SHARED_BINGX_LIMITER, register_adapter
 
 
+PROD_BINGX_BASE = "https://open-api.bingx.com"
+PROD_EXEC_CFG = {"mode": "live"}
+
+
 def _norm_perp_symbol(raw: str) -> str:
     s = str(raw or "").upper().strip().replace("/", "-").replace("_", "-")
     if not s:
@@ -40,6 +44,7 @@ class BingXPerpAdapter(MarketAdapter):
     def get_contract_specs(self, symbol: str, refresh: bool = False) -> dict[str, Any]:
         sym_u = self.normalize_symbol(symbol)
         self.limiter.acquire(endpoint_key="bingx_perp_specs", min_interval_sec=0.05)
+        # Always query production public contract specs regardless of execution.mode (vst/live)
         spec = dict(market_specs.get_contract_spec(sym_u, refresh=refresh) or {})
         spec.setdefault("symbol", sym_u)
         spec.setdefault("market", "perp")
@@ -58,6 +63,7 @@ class BingXPerpAdapter(MarketAdapter):
         sym_u = self.normalize_symbol(symbol)
         lim = min(int(limit), self.max_kline_limit)
         api_cfg = dict(self.cfg.get("api") or {})
+        api_cfg["bingx_base_url"] = PROD_BINGX_BASE
         self.limiter.acquire(endpoint_key="bingx_perp_klines", min_interval_sec=1.05)
         if end_ms is not None or int(limit) > self.max_kline_limit:
             return bingx_api.fetch_klines_paginated(sym_u, tf, int(limit), api_cfg=api_cfg, use_disk_cache=True)
@@ -66,13 +72,14 @@ class BingXPerpAdapter(MarketAdapter):
     def fetch_ticker(self, symbol: str) -> dict[str, Any]:
         sym_u = self.normalize_symbol(symbol)
         self.limiter.acquire(endpoint_key="bingx_perp_ticker", min_interval_sec=1.05)
-        tk = dict(bingx_api.fetch_live_ticker(sym_u, exec_cfg={"mode": "live"}) or {})
+        # Always read production public ticker/volume even when execution.mode == "vst"
+        tk = dict(bingx_api.fetch_live_ticker(sym_u, exec_cfg=PROD_EXEC_CFG) or {})
         tk.setdefault("symbol", sym_u)
         if tk.get("quote_volume_usd") is None:
             try:
                 import requests
                 r = requests.get(
-                    "https://open-api.bingx.com/openApi/swap/v2/quote/ticker",
+                    f"{PROD_BINGX_BASE}/openApi/swap/v2/quote/ticker",
                     params={"symbol": sym_u},
                     timeout=8,
                 )
@@ -89,11 +96,24 @@ class BingXPerpAdapter(MarketAdapter):
         tk.setdefault("quote_volume_usd", None)
         return tk
 
+    def fetch_funding(self, symbol: str) -> dict[str, Any]:
+        sym_u = self.normalize_symbol(symbol)
+        self.limiter.acquire(endpoint_key="bingx_perp_funding", min_interval_sec=0.2)
+        return bingx_api.fetch_premium_index(sym_u, exec_cfg=PROD_EXEC_CFG)
+
     def fetch_book_ticker(self, symbol: str) -> dict[str, Any]:
         sym_u = self.normalize_symbol(symbol)
-        exec_cfg = self.cfg.get("execution") or {}
         self.limiter.acquire(endpoint_key="bingx_perp_book", min_interval_sec=0.1)
-        return bingx_api.fetch_book_ticker(sym_u, exec_cfg=exec_cfg)
+        # Always use production orderbook so /onboard & anomaly spreads never inherit thin VST demo books
+        return bingx_api.fetch_book_ticker(sym_u, exec_cfg=PROD_EXEC_CFG)
+
+    def fetch_universe_tickers(self) -> dict[str, Any]:
+        self.limiter.acquire(endpoint_key="bingx_perp_univ_tickers", min_interval_sec=1.05)
+        return bingx_api.fetch_universe_tickers(exec_cfg=PROD_EXEC_CFG)
+
+    def fetch_universe_premium_index(self) -> dict[str, Any]:
+        self.limiter.acquire(endpoint_key="bingx_perp_univ_prem", min_interval_sec=1.05)
+        return bingx_api.fetch_premium_index(None, exec_cfg=PROD_EXEC_CFG)
 
     def place_bracket(self, symbol: str, sig: dict[str, Any], cfg: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         sym_u = self.normalize_symbol(symbol)
