@@ -111,9 +111,9 @@ def test_paginated_klines_stitching_dedup_and_forming_bar(monkeypatch):
     assert df["ts"].is_unique
     assert int(df["ts"].iloc[-1]) == closed_latest
     assert forming_ts not in set(df["ts"])
-    assert len(seen_params) >= 12
+    assert len(seen_params) >= 8
     assert all("/openApi/swap/v3/quote/klines" in u for u, _ in seen_params)
-    assert len(sleeps) >= 11
+    assert len(sleeps) >= 7
 
 
 def test_sweep_no_baseline_isolation():

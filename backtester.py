@@ -69,11 +69,21 @@ def run_backtest(
     ec_cfg = strategies.get_early_cfg(config)
 
     htf_fast, htf_slow = strat.get("htf_fast", 20), strat.get("htf_slow", 50)
+    exec_tf = str(config.get("exec_tf") or strat.get("exec_tf") or "15m").lower().strip()
+    if exec_tf == "1h":
+        entry_bar_ms, htf1_bar_ms, htf2_bar_ms, btc_bar_ms, reg_bar_ms = (
+            3_600_000, 14_400_000, 86_400_000, 14_400_000, 14_400_000
+        )
+    else:
+        entry_bar_ms, htf1_bar_ms, htf2_bar_ms, btc_bar_ms, reg_bar_ms = (
+            900_000, 3_600_000, 14_400_000, 3_600_000, 14_400_000
+        )
+
     ts_15m = df_15m["ts"].to_numpy(dtype=np.int64)
-    ctx1_list = _align_htf(ts_15m, indicators.compute_htf_series(df_1h, htf_fast, htf_slow), 3_600_000)
-    ctx2_list = _align_htf(ts_15m, indicators.compute_htf_series(df_4h, htf_fast, htf_slow), 14_400_000)
+    ctx1_list = _align_htf(ts_15m, indicators.compute_htf_series(df_1h, htf_fast, htf_slow), htf1_bar_ms, entry_bar_ms=entry_bar_ms)
+    ctx2_list = _align_htf(ts_15m, indicators.compute_htf_series(df_4h, htf_fast, htf_slow), htf2_bar_ms, entry_bar_ms=entry_bar_ms)
     btc_list = (
-        _align_htf(ts_15m, indicators.compute_htf_series(df_btc_1h, htf_fast, htf_slow), 3_600_000)
+        _align_htf(ts_15m, indicators.compute_htf_series(df_btc_1h, htf_fast, htf_slow), btc_bar_ms, entry_bar_ms=entry_bar_ms)
         if df_btc_1h is not None
         else [{"dir": 0}] * len(df_15m)
     )
@@ -82,7 +92,13 @@ def run_backtest(
     chop_mode = reg_cfg.get("chop_mode", "off")  # "off" | "pause" | "half_size" | "profile"
     chop_risk_mult = float(reg_cfg.get("chop_risk_mult", 0.5))
     chop_overrides = reg_cfg.get("chop_overrides", {})
-    reg_states, _, _ = regime.align_regime_to_15m(ts_15m, df_4h, reg_cfg)
+    df_reg_4h = df_1h if (exec_tf == "1h" and df_1h is not None and not df_1h.empty) else df_4h
+    if exec_tf == "1h":
+        reg_states, _, _ = regime.align_regime_to_15m(
+            ts_15m, df_reg_4h, reg_cfg, bar_15m_ms=entry_bar_ms, bar_4h_ms=reg_bar_ms
+        )
+    else:
+        reg_states, _, _ = regime.align_regime_to_15m(ts_15m, df_reg_4h, reg_cfg)
 
     # Dynamic BingX contract specs & live API commission rates
     sym = config.get("symbols", ["SOL-USDT"])[0]

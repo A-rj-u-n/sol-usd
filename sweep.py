@@ -141,28 +141,54 @@ def apply_overrides(base_cfg: dict, overrides: dict) -> dict:
     return cfg
 
 
-def _load_or_fetch(symbol: str, interval: str, bars: int, days: int, api_cfg: dict, refresh: bool) -> pd.DataFrame:
-    os.makedirs(CACHE_DIR, exist_ok=True)
+def _load_or_fetch(symbol: str, interval: str, bars: int, days: int, api_cfg: dict, refresh: bool, ttl_sec: int = 21600) -> pd.DataFrame:
     safe_sym = symbol.replace("/", "-")
-    path = os.path.join(CACHE_DIR, f"{safe_sym}_{interval}_{days}d.csv")
-    if not refresh and os.path.exists(path):
-        df = pd.read_csv(path)
-        df["ts"] = df["ts"].astype("int64")
-        for col in ("open", "high", "low", "close", "volume"):
-            if col in df.columns:
-                df[col] = df[col].astype("float64")
-        return df
+    disk_cache_dir = bingx_api.KLINE_DISK_CACHE_DIR
+    os.makedirs(disk_cache_dir, exist_ok=True)
+    cache_path = os.path.join(disk_cache_dir, f"{safe_sym}_{interval}_{days}d.csv")
+    if not refresh and os.path.exists(cache_path):
+        if (time.time() - os.path.getmtime(cache_path)) < ttl_sec:
+            df = pd.read_csv(cache_path)
+            df["ts"] = df["ts"].astype("int64")
+            for col in ("open", "high", "low", "close", "volume"):
+                if col in df.columns:
+                    df[col] = df[col].astype("float64")
+            return df
+
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    legacy_path = os.path.join(CACHE_DIR, f"{safe_sym}_{interval}_{days}d.csv")
+    if not refresh and os.path.exists(legacy_path):
+        df = pd.read_csv(legacy_path)
+        if len(df) >= min(bars, int(days * (96 if interval == "15m" else (24 if interval == "1h" else (6 if interval == "4h" else 1))) * 0.9)):
+            df["ts"] = df["ts"].astype("int64")
+            for col in ("open", "high", "low", "close", "volume"):
+                if col in df.columns:
+                    df[col] = df[col].astype("float64")
+            df.to_csv(cache_path, index=False)
+            return df
 
     print(f"[FETCH] {symbol} {interval} (~{bars} bars for {days}d)...")
-    df = bingx_api.fetch_klines_paginated(symbol, interval, bars, api_cfg)
-    df.to_csv(path, index=False)
+    df = bingx_api.fetch_klines_paginated(symbol, interval, bars, api_cfg, use_disk_cache=False, refresh=refresh)
+    df.to_csv(cache_path, index=False)
+    df.to_csv(legacy_path, index=False)
     return df
 
 
-def load_dataset(config: dict, days: int, need_btc: bool, refresh: bool):
+def load_dataset(config: dict, days: int, need_btc: bool, refresh: bool, exec_tf: str | None = None):
     sym = config.get("symbols", ["SOL-USDT"])[0]
     btc_sym = config.get("btc_symbol", "BTC-USDT")
     api_cfg = config.get("api", {})
+    tf = str(exec_tf or config.get("exec_tf") or config.get("strategy", {}).get("exec_tf") or "15m").lower().strip()
+
+    if tf == "1h":
+        bars_entry = days * 24 + 250
+        bars_htf1 = days * 6 + 250     # 4h warmup for EMA200
+        bars_htf2 = days * 1 + 250     # 1d warmup for EMA200
+        df_entry = _load_or_fetch(sym, "1h", bars_entry, days, api_cfg, refresh)
+        df_htf1 = _load_or_fetch(sym, "4h", bars_htf1, days, api_cfg, refresh)
+        df_htf2 = _load_or_fetch(sym, "1d", bars_htf2, days, api_cfg, refresh)
+        df_btc = _load_or_fetch(btc_sym, "4h", bars_htf1, days, api_cfg, refresh) if need_btc else None
+        return df_entry, df_htf1, df_htf2, df_btc
 
     bars_15m = days * 96 + 250
     bars_1h = days * 24 + 250
@@ -933,10 +959,190 @@ def run_screen_ifvg(
     return results
 
 
+def run_screen_matrix(
+    base_cfg: dict,
+    symbols: list[str],
+    strategies_list: list[str],
+    tfs: list[str],
+    days: int = 180,
+    wf_windows: int = 5,
+    wf_ratio: float = 3.0,
+    wf_type: str = "rolling",
+    out_path: str = "",
+    refresh: bool = False,
+) -> list[dict]:
+    """
+    Universal multi-symbol, multi-TF ('15m' | '1h'), multi-strategy rolling WF screener.
+    Uses strict 0.05% queue penetration (same-bar TP disallowed) for maker_retest strategies
+    and standard taker entry + maker_tp for squeeze_ignition / v6.1.
+    Evaluates every cell through all 5 promotion gates in pair_radar.check_promotion_gates.
+    """
+    import pair_radar
+
+    clean_syms = [s.strip().upper() for s in symbols if str(s).strip()]
+    clean_strats = [s.strip().lower() for s in strategies_list if str(s).strip()]
+    clean_tfs = [t.strip().lower() for t in tfs if str(t).strip() in ("15m", "1h")]
+
+    print(
+        f"\n=== MULTI-STRATEGY / MULTI-TF MATRIX ({len(clean_syms)} syms x {clean_tfs} x {clean_strats} | "
+        f"{days}d | {wf_windows}w {wf_type} | --no-baseline) ==="
+    )
+    comm = market_specs.get_live_commission_rates(base_cfg.get("execution", {}).get("mode", "live"), refresh=refresh)
+    results: list[dict] = []
+
+    for sym in clean_syms:
+        spec = market_specs.get_contract_spec(sym, refresh=refresh)
+        for tf in clean_tfs:
+            data_cfg = copy.deepcopy(base_cfg)
+            data_cfg["symbols"] = [sym]
+            data_cfg["exec_tf"] = tf
+            try:
+                full_data = load_dataset(data_cfg, days=days, need_btc=False, refresh=refresh, exec_tf=tf)
+                df_e, df_h1, df_h2, _ = full_data
+                bars_per_day = 24.0 if tf == "1h" else 96.0
+                eff_days = max(1, int(round(len(df_e) / bars_per_day)))
+                windows = _build_wf_windows(df_e, df_h1, df_h2, None, n_windows=wf_windows, is_oos_ratio=wf_ratio, wf_type=wf_type)
+            except (Exception, SystemExit) as e:
+                for strat_n in clean_strats:
+                    results.append({
+                        "symbol": sym, "tf": tf, "strategy": strat_n, "days": 0, "oos_n": 0,
+                        "fill_pct": 0.0, "oos_pf": -1.0, "exp_r": 0.0, "net": 0.0, "fees": 0.0,
+                        "fee_pct_gross": 0.0, "win_str": "0/0", "min_win_pf": 0.0, "eq_dd_pct": 0.0,
+                        "adv_1b": 0.0, "adv_3b": 0.0, "passed": False, "verdict": "SKIP", "failed_gates": str(e)[:120],
+                    })
+                print(f"  [SKIP] {sym:<11} {tf:<3} ({e})")
+                continue
+
+            for strat_n in clean_strats:
+                cfg = copy.deepcopy(base_cfg)
+                cfg["symbols"] = [sym]
+                cfg["exec_tf"] = tf
+                cfg["timeframes"] = {"entry": "1h", "htf_1": "4h", "htf_2": "1d"} if tf == "1h" else {"entry": "15m", "htf_1": "1h", "htf_2": "4h"}
+                cfg.setdefault("risk", {})["sizing_mode"] = "percent"
+                cfg["risk"]["risk_pct"] = 3.0
+                cfg["risk"]["maker_tp"] = True
+                cfg["risk"]["max_open_trades"] = 1
+                cfg["risk"]["mintick"] = float(spec["mintick"])
+                cfg["risk"]["min_qty"] = float(spec["min_qty"])
+                cfg["risk"]["fee_pct_side"] = float(comm["taker_pct"])
+                cfg["risk"]["maker_fee_pct"] = float(comm["maker_pct"])
+                cfg.setdefault("strategy", {})["name"] = strat_n
+                cfg["strategy"]["exec_tf"] = tf
+                cfg["strategy"]["btc_mode"] = "Off"
+
+                if strat_n == "early_ifvg":
+                    cfg["early_catcher"] = {
+                        "strategy": "early_ifvg", "entry_mode": "maker_retest", "retest_ttl_bars": 2,
+                        "time_stop_bars": 6, "rr_fixed": 1.6, "max_fee_to_r_pct": 0.10,
+                        "maker_fill_penetration_pct": 0.05, "speed_filter_on": False, "rs_btc_mode": "off", "regime_filter": "all",
+                    }
+                elif strat_n == "squeeze_ignition":
+                    cfg["early_catcher"] = {
+                        "strategy": "squeeze_ignition", "entry_mode": "taker", "retest_ttl_bars": 2,
+                        "time_stop_bars": 6, "rr_fixed": 1.8, "max_fee_to_r_pct": 0.10,
+                        "maker_fill_penetration_pct": 0.0, "speed_filter_on": False, "rs_btc_mode": "off", "regime_filter": "all",
+                    }
+                elif strat_n == "two_brain":
+                    cfg["strategy"]["mem_bars"] = 0
+                    cfg["risk"]["allow_opp_rb"] = False
+                    cfg["early_catcher"] = {
+                        "strategy": "two_brain", "early_brain": "early_ifvg", "entry_mode": "maker_retest",
+                        "retest_ttl_bars": 2, "time_stop_bars": 6, "rr_fixed": 1.6, "max_fee_to_r_pct": 0.10,
+                        "maker_fill_penetration_pct": 0.05, "speed_filter_on": False, "rs_btc_mode": "off", "regime_filter": "all",
+                    }
+                else:
+                    cfg["strategy"]["mem_bars"] = 0
+                    cfg["strategy"]["min_score"] = 6
+                    cfg["risk"]["allow_opp_rb"] = False
+                    cfg["risk"]["rr_fixed"] = 2.0
+
+                tot_n = tot_sig = tot_fill = prof_w = 0
+                tot_gw = tot_gl = tot_net = tot_fees = 0.0
+                tot_r_sum = tot_adv1 = tot_adv3 = 0.0
+                worst_eq_dd = 0.0
+                min_win_pf = 99.0
+                for win in windows:
+                    oos_d = win["oos"][0]
+                    r_oos = backtester.run_backtest(oos_d[0], oos_d[1], oos_d[2], cfg, None)
+                    on = int(r_oos.get("n", 0))
+                    tot_n += on
+                    tot_sig += int(r_oos.get("signals_total", on))
+                    tot_fill += int(r_oos.get("signals_filled", on))
+                    gw, gl = _extract_gross(r_oos)
+                    tot_gw += gw
+                    tot_gl += gl
+                    net_v = float(r_oos.get("net", 0.0))
+                    tot_net += net_v
+                    tot_fees += float(r_oos.get("total_fees", 0.0))
+                    tot_r_sum += on * float(r_oos.get("exp_r", 0.0))
+                    tot_adv1 += on * float(r_oos.get("avg_adv_sel_1b_r", 0.0))
+                    tot_adv3 += on * float(r_oos.get("avg_adv_sel_3b_r", 0.0))
+                    worst_eq_dd = max(worst_eq_dd, float(r_oos.get("max_eq_dd_pct", r_oos.get("max_dd_pct", 0.0))))
+                    win_pf = float(r_oos.get("pf", 0.0)) if on > 0 else 0.0
+                    min_win_pf = min(min_win_pf, win_pf)
+                    if net_v > 0:
+                        prof_w += 1
+
+                fill_pct = (tot_fill / tot_sig * 100.0) if tot_sig > 0 else 0.0
+                pf = (tot_gw / tot_gl) if tot_gl > 0 else (99.0 if tot_gw > 0 else 0.0)
+                exp_r = (tot_r_sum / tot_n) if tot_n > 0 else 0.0
+                fee_pct_gr = (tot_fees / tot_gw * 100.0) if tot_gw > 0 else (999.0 if tot_fees > 0 else 0.0)
+                adv1 = (tot_adv1 / tot_n) if tot_n > 0 else 0.0
+                adv3 = (tot_adv3 / tot_n) if tot_n > 0 else 0.0
+                metrics = {
+                    "symbol": sym, "days": eff_days, "oos_trades": tot_n,
+                    "stitched_oos_pf": round(pf, 2), "profitable_windows": prof_w,
+                    "n_windows": len(windows), "min_window_pf": round(min_win_pf if windows else 0.0, 2),
+                    "worst_eq_dd_pct": round(worst_eq_dd, 1), "fee_pct_gross": round(fee_pct_gr, 1),
+                }
+                passed, failed_gates, gate_map = pair_radar.check_promotion_gates(metrics, days=eff_days)
+                if passed:
+                    verdict = "PASS"
+                else:
+                    tags = [lbl for gk, lbl in (("pf_gate", "PF"), ("windows_gate", "WIN"), ("eq_dd_gate", "DD"), ("trades_gate", "N"), ("fees_gate", "FEE")) if not gate_map.get(gk, True)]
+                    verdict = f"FAIL({','.join(tags)})"
+
+                row = {
+                    "symbol": sym, "tf": tf, "strategy": strat_n, "days": eff_days, "oos_n": tot_n,
+                    "fill_pct": round(fill_pct, 1), "oos_pf": round(pf, 2), "exp_r": round(exp_r, 3),
+                    "net": round(tot_net, 2), "fees": round(tot_fees, 2), "fee_pct_gross": round(fee_pct_gr, 1),
+                    "win_str": f"{prof_w}/{len(windows)}", "min_win_pf": round(min_win_pf if windows else 0.0, 2),
+                    "eq_dd_pct": round(worst_eq_dd, 1), "adv_1b": round(adv1, 2), "adv_3b": round(adv3, 2),
+                    "passed": passed, "verdict": verdict, "failed_gates": "; ".join(failed_gates),
+                }
+                results.append(row)
+                print(f"  {sym:<11} {tf:<3} {strat_n:<16} {eff_days:>3}d | N={tot_n:>3} | PF={min(pf,99):>5.2f} | Net=${tot_net:>+7.2f} | {verdict}")
+
+    results.sort(key=lambda r: (r["oos_pf"], r["exp_r"], r["net"]), reverse=True)
+    print(
+        f"\n{'Rank':>4} | {'Symbol':<11} | {'TF':<3} | {'Strategy':<16} | {'Days':>4} | {'OOS N':>5} | {'Fill%':>5} | "
+        f"{'OOS PF':>6} | {'ExpR':>6} | {'Net$':>8} | {'Win':>3} | {'EqDD%':>5} | {'Fee%Gr':>6} | {'Adv1b/3b':>11} | Verdict"
+    )
+    print("-" * 138)
+    for rank, r in enumerate(results, 1):
+        pf_disp = "  N/A " if r["oos_pf"] < 0 else f"{min(r['oos_pf'], 99.0):>6.2f}"
+        adv_s = f"{r['adv_1b']:+.2f}/{r['adv_3b']:+.2f}"
+        print(
+            f"{rank:>4} | {r['symbol']:<11} | {r['tf']:<3} | {r['strategy']:<16} | {r['days']:>4} | {r['oos_n']:>5} | "
+            f"{r['fill_pct']:>4.1f}% | {pf_disp} | {r['exp_r']:>+6.3f} | {r['net']:>+8.2f} | {r['win_str']:>3} | "
+            f"{r['eq_dd_pct']:>4.1f}% | {min(r['fee_pct_gross'], 999.0):>5.1f}% | {adv_s:>11} | {r['verdict']}"
+        )
+
+    if out_path:
+        with open(out_path, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(results[0].keys()) if results else ["symbol", "tf", "strategy", "verdict"])
+            w.writeheader()
+            w.writerows(results)
+        print(f"\nMatrix CSV exported to: {out_path}")
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="SOL-MTF Multi-Config Backtester & Rolling Walk-Forward Engine")
-    parser.add_argument("--mode", choices=["presets", "grid", "compare", "wf", "ablation", "screen-ifvg"], default="presets")
-    parser.add_argument("--symbols", type=str, default="", help="Comma-separated symbols for --mode screen-ifvg")
+    parser.add_argument("--mode", choices=["presets", "grid", "compare", "wf", "ablation", "screen-ifvg", "screen-matrix"], default="presets")
+    parser.add_argument("--symbols", type=str, default="", help="Comma-separated symbols for screen-ifvg / screen-matrix")
+    parser.add_argument("--strategies", type=str, default="early_ifvg,squeeze_ignition,v6.1,two_brain", help="Comma-separated strategies for --mode screen-matrix")
+    parser.add_argument("--tfs", type=str, default="15m,1h", help="Comma-separated execution timeframes for --mode screen-matrix")
     parser.add_argument("--from-radar", action="store_true", help="Pull eligible crypto pairs from pair_radar.scan_universe() for --mode screen-ifvg")
     parser.add_argument("--days", type=int, default=90, help="Historical days to fetch/cache (e.g., 60, 90, 150)")
     parser.add_argument("--strategy", choices=["", "v6.1", "early_ifvg", "squeeze_ignition", "two_brain"], default="")
@@ -958,7 +1164,7 @@ def main() -> None:
     parser.add_argument("--symbol", type=str, default="", help="Override trading symbol (e.g., ETH-USDT, BTC-USDT)")
     parser.add_argument("--override", nargs="*", default=[], help="Inline key=val overrides (e.g. regime.chop_mode=pause)")
     parser.add_argument("--refresh", action="store_true", help="Ignore disk cache and re-download BingX candles")
-    parser.add_argument("--out", type=str, default="sweep_results.csv", help="CSV output path")
+    parser.add_argument("--out", type=str, default="", help="CSV output path (optional; omitted by default for screen-matrix)")
     args = parser.parse_args()
 
     with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -977,7 +1183,26 @@ def main() -> None:
     comm = market_specs.get_live_commission_rates(base_cfg.get("execution", {}).get("mode", "live"), refresh=args.refresh)
     print(f"[SPEC] {sym} | mintick={spec['mintick']} | min_qty={spec['min_qty']} | fees ({comm['source']}): taker {comm['taker_pct']:.4f}% / maker {comm['maker_pct']:.4f}%")
 
-    out_path = os.path.join(BASE_DIR, args.out)
+    if args.mode == "screen-matrix":
+        syms = [s.strip().upper() for s in args.symbols.split(",") if s.strip()] if args.symbols else [sym]
+        strats = [s.strip().lower() for s in args.strategies.split(",") if s.strip()]
+        tfs = [t.strip().lower() for t in args.tfs.split(",") if t.strip()]
+        matrix_out = os.path.join(BASE_DIR, args.out) if args.out else ""
+        run_screen_matrix(
+            base_cfg=base_cfg,
+            symbols=syms,
+            strategies_list=strats,
+            tfs=tfs,
+            days=args.days,
+            wf_windows=args.wf_windows,
+            wf_ratio=args.wf_ratio,
+            wf_type=args.wf_type,
+            out_path=matrix_out,
+            refresh=args.refresh,
+        )
+        return
+
+    out_path = os.path.join(BASE_DIR, args.out or "sweep_results.csv")
     if args.mode == "screen-ifvg":
         if args.from_radar:
             import pair_radar

@@ -43,7 +43,13 @@ COLUMNS = [
     "ai_mult", "ai_reason", "spread_bps", "funding_rate", "mins_to_funding",
     # Early Catcher runtime order & time-stop metadata
     "entry_mode", "retest_ttl_bars", "time_stop_bars",
+    # Per-pair execution timeframe ("15m" | "1h")
+    "exec_tf",
 ]
+
+
+def _bar_ms_for_tf(exec_tf: str | None) -> int:
+    return 3_600_000 if str(exec_tf or "15m").lower().strip() == "1h" else 900_000
 
 
 def _ensure_file(path: str = TRADES_FILE) -> None:
@@ -245,10 +251,21 @@ def get_pair_config(config: dict, symbol: str) -> dict:
     else:
         ex["enabled"] = False
 
-    # Forward configured strategy into both strategy.name and early_catcher.strategy
+    # Forward configured strategy & exec_tf ("15m" | "1h") with zero-lookahead HTF pairing
     strat_name = str(p_cfg.get("strategy") or cfg.get("strategy", {}).get("name") or "v6.1").strip().lower()
     cfg.setdefault("strategy", {})["name"] = strat_name
     cfg.setdefault("early_catcher", {})["strategy"] = strat_name
+
+    exec_tf = str(p_cfg.get("exec_tf") or cfg.get("exec_tf") or "15m").strip().lower()
+    if exec_tf not in ("15m", "1h"):
+        exec_tf = "15m"
+    cfg["exec_tf"] = exec_tf
+    cfg["strategy"]["exec_tf"] = exec_tf
+    cfg.setdefault("risk", {})["exec_tf"] = exec_tf
+    if exec_tf == "1h":
+        cfg["timeframes"] = {"entry": "1h", "htf_1": "4h", "htf_2": "1d"}
+    else:
+        cfg["timeframes"] = {"entry": "15m", "htf_1": "1h", "htf_2": "4h"}
 
     # Apply nested params/overrides and flat per-pair overrides (e.g., risk_pct, rr_fixed, time_stop_bars)
     ov_items: dict = {}
@@ -408,6 +425,7 @@ def _build_signal_row(
         "entry_mode": str(sig.get("entry_mode") or ""),
         "retest_ttl_bars": str(int(sig["retest_ttl_bars"])) if sig.get("retest_ttl_bars") else "",
         "time_stop_bars": str(int(sig["time_stop_bars"])) if sig.get("time_stop_bars") else "",
+        "exec_tf": str(sig.get("exec_tf") or ctx.get("exec_tf") or "15m"),
     }
 
 
@@ -1073,7 +1091,8 @@ def reconcile_exchange_trades(
         else:
             p_ts = _parse_ts_ms(prow.get("timestamp_utc", ""))
             ttl_b = max(1, int(_f(prow.get("retest_ttl_bars"), 2)))
-            elapsed_b = (now_ms - p_ts) // 900_000 if p_ts > 0 else 0
+            p_bar_ms = _bar_ms_for_tf(prow.get("exec_tf") or cfg.get("exec_tf"))
+            elapsed_b = (now_ms - p_ts) // p_bar_ms if p_ts > 0 else 0
             if elapsed_b >= ttl_b:
                 c_res = execution.cancel_order_by_id(symbol, oid, exec_cfg)
                 if c_res.get("ok"):
@@ -1575,10 +1594,11 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
         if risk_dist <= 0:
             continue
 
+        row_bar_ms = _bar_ms_for_tf(row.get("exec_tf") or risk_cfg.get("exec_tf"))
         entry_ts_ms = _parse_ts_ms(row.get("timestamp_utc", ""))
         if entry_ts_ms > 0 and (row.get("adv_sel_1b_r", "") == "" or row.get("adv_sel_3b_r", "") == ""):
             first_bar_ts = int(df_15m["ts"].iloc[0])
-            if first_bar_ts <= entry_ts_ms + 900_000:
+            if first_bar_ts <= entry_ts_ms + row_bar_ms:
                 after_bars = df_15m[df_15m["ts"] > entry_ts_ms]
                 if len(after_bars) >= 1 and row.get("adv_sel_1b_r", "") == "":
                     c1 = float(after_bars.iloc[0]["close"])

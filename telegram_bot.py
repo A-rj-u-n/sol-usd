@@ -605,7 +605,7 @@ def _pairs_view(config: dict, state: dict, notice: str = "") -> tuple[str, dict]
         sym_open = tracker.get_open_trades(sym)
         pos_str = f"{len(sym_open)} OPEN ({sym_open[0]['side']})" if sym_open else "FLAT"
         lines.append(
-            f"\n<b>{html.escape(sym)}</b> • {_pair_mode_badge(mode)} (<code>{strat_v}</code>)\n"
+            f"\n<b>{html.escape(sym)}</b> • {_pair_mode_badge(mode)} (<code>{strat_v}</code> | <code>{html.escape(str(p_cfg.get('exec_tf', '15m')))}</code>)\n"
             f"  4h Regime: <b>{html.escape(reg_str)}</b> | Pos: <code>{pos_str}</code>"
         )
         kb_rows.append([
@@ -640,6 +640,7 @@ def normalize_symbol(raw: str) -> str:
 
 _PAIR_PARAM_SCHEMA = {
     "strategy":         ("root", str, lambda x: x in strategies.STRATEGY_REGISTRY, "v6.1|early_ifvg|squeeze_ignition|two_brain"),
+    "exec_tf":          ("root", str, lambda x: x in ("15m", "1h"), "15m|1h"),
     "entry_mode":       ("params", str, lambda x: x in ("taker", "maker_retest"), "taker|maker_retest"),
     "risk_pct":         ("params", float, lambda x: 0.5 <= x <= 5.0, "0.5..5.0"),
     "rr_fixed":         ("params", float, lambda x: 1.0 <= x <= 4.0, "1.0..4.0"),
@@ -696,15 +697,20 @@ def _start_pair_test_worker(
     rr_fixed: float = 2.0,
     mem_bars: int = 0,
     strategy: str = "",
+    exec_tf: str = "",
     state: dict | None = None,
 ) -> tuple[bool, str]:
     sym_u = normalize_symbol(symbol)
     if not sym_u:
-        return False, "❌ Usage: /pair test &lt;SYMBOL&gt; [strategy=v6.1|early_ifvg|squeeze_ignition] [days=150] [risk=3.0] [rr=2.0] [mem=0]"
+        return False, "❌ Usage: /pair test &lt;SYMBOL&gt; [strategy=v6.1|early_ifvg|squeeze_ignition] [tf=15m|1h] [days=180] [risk=3.0] [rr=2.0] [mem=0]"
 
     strat_req = str(strategy or "").strip().lower()
     if strat_req and strat_req not in strategies.STRATEGY_REGISTRY:
         return False, f"❌ Unknown strategy <code>{html.escape(strat_req)}</code>. Choices: <code>{', '.join(strategies.STRATEGY_REGISTRY)}</code>"
+
+    tf_req = str(exec_tf or "").strip().lower()
+    if tf_req and tf_req not in ("15m", "1h"):
+        return False, "❌ Invalid tf. Use <code>15m</code> or <code>1h</code>."
 
     if not _PAIR_TEST_LOCK.acquire(blocking=False):
         running_sym = html.escape(str(_PAIR_TEST_STATE.get("symbol") or "another pair"))
@@ -721,7 +727,12 @@ def _start_pair_test_worker(
         cfg_snap["strategy"]["name"] = strat_req
         cfg_snap.setdefault("early_catcher", {})["strategy"] = strat_req
         cfg_snap["early_catcher"]["rr_fixed"] = float(rr_fixed)
+    if tf_req:
+        cfg_snap["exec_tf"] = tf_req
+        cfg_snap["strategy"]["exec_tf"] = tf_req
+        cfg_snap["timeframes"] = {"entry": "1h", "htf_1": "4h", "htf_2": "1d"} if tf_req == "1h" else {"entry": "15m", "htf_1": "1h", "htf_2": "4h"}
     eff_strat = strategies.resolve_strategy_name(cfg_snap)
+    eff_tf = str(cfg_snap.get("exec_tf") or "15m")
 
     def _worker() -> None:
         try:
@@ -748,7 +759,7 @@ def _start_pair_test_worker(
             oos_str = f"{r_oos['pf']:.2f} ({r_oos['n']}tr)" if r_oos else "N/A"
 
             msg = (
-                f"📊 <b>Backtest Scorecard — {html.escape(sym_u)} ({days}d | {html.escape(eff_strat)})</b>\n"
+                f"📊 <b>Backtest Scorecard — {html.escape(sym_u)} ({days}d | {html.escape(eff_tf)} | {html.escape(eff_strat)})</b>\n"
                 f"• Params: <code>risk={risk_pct}%</code> | <code>rr={rr_fixed}</code> | <code>mem={mem_bars}</code> | Bars: <b>{len(df15)}</b>\n"
                 f"• Full: <b>{full['n']}</b> tr | WR <b>{full['wr']:.1f}%</b> | PF <b>{full['pf']:.2f}</b> | Exp <b>{full['exp_r']:+.2f}R</b> | Net <b>${full['net']:+.2f}</b>\n"
                 f"• IS / OOS PF: <b>{is_str}</b> / <b>{oos_str}</b>\n"
@@ -770,7 +781,7 @@ def _start_pair_test_worker(
     t = threading.Thread(target=_worker, daemon=True)
     _PAIR_TEST_STATE["thread"] = t
     t.start()
-    return True, f"⏳ Started {days}d backtest for <b>{html.escape(sym_u)}</b> (<code>{html.escape(eff_strat)}</code>) in background (risk={risk_pct}%, rr={rr_fixed}, mem={mem_bars})."
+    return True, f"⏳ Started {days}d backtest for <b>{html.escape(sym_u)}</b> (<code>{html.escape(eff_tf)}</code> | <code>{html.escape(eff_strat)}</code>) in background (risk={risk_pct}%, rr={rr_fixed}, mem={mem_bars})."
 
 
 _RADAR_LOCK = threading.Lock()
@@ -1253,13 +1264,14 @@ def _config_view(config: dict, tab: str = "triggers", diff_txt: str = "") -> tup
         n_exec = sum(1 for p in pairs.values() if str(p.get("mode", "")).lower() in ("vst", "live"))
         n_sh = sum(1 for p in pairs.values() if str(p.get("mode", "")).lower() == "shadow")
         n_off = sum(1 for p in pairs.values() if str(p.get("mode", "")).lower() == "off")
+        pair_tfs = ", ".join(f"{s}:{p.get('exec_tf', '15m')}" for s, p in pairs.items())
         body = (
-            f"⚙️ <b>v7.2 — AI Governor, Portfolio Caps, Pairs &amp; Anomaly Radar</b>\n"
+            f"⚙️ <b>v7.3 — AI Governor, Portfolio Caps, Pairs &amp; Anomaly Radar</b>\n"
             f"• AI Risk Governor: <code>enabled={gov.get('enabled', True)}</code> | <code>mode={html.escape(str(gov.get('mode', 'shadow')))}</code> | <code>min_shadow_trades={gov.get('min_shadow_trades', 30)}</code>\n"
             f"• Portfolio Caps: <code>max_portfolio_risk_pct={r.get('max_portfolio_risk_pct', 6.0)}%</code> | <code>max_total_open_positions={r.get('max_total_open_positions', 2)}</code>\n"
             f"• Anomaly Radar: <code>enabled={anom['enabled']}</code> | <code>1h≥{anom['min_1h_pct']}%</code> | <code>vol≥${anom['min_vol_24h_usd']/1e6:.1f}M</code> | <code>{anom['scan_interval_min']}m</code>\n"
-            f"• Pair Registry: <b>{n_exec}</b> VST/LIVE | <b>{n_sh}</b> SHADOW | <b>{n_off}</b> OFF\n"
-            f"<i>Set: /set anomaly_enabled true | /set anomaly_min_1h_pct 6.0 | /pair set HYPE rr_fixed 1.8</i>"
+            f"• Pair Registry: <b>{n_exec}</b> VST/LIVE | <b>{n_sh}</b> SHADOW | <b>{n_off}</b> OFF (<code>{html.escape(pair_tfs)}</code>)\n"
+            f"<i>Set: /pair set HYPE exec_tf 1h | /pair test HYPE tf=1h strategy=squeeze_ignition days=180</i>"
         )
         rows = tabs + [
             [
@@ -1882,7 +1894,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 send_telegram(msg_s, state=state)
             elif sub == "test" and len(parts) >= 3:
                 sym_t = normalize_symbol(parts[2])
-                t_days, t_risk, t_rr, t_mem, t_strat = 150, 3.0, 2.0, 0, ""
+                t_days, t_risk, t_rr, t_mem, t_strat, t_tf = 180, 3.0, 2.0, 0, "", ""
                 for tok in parts[3:]:
                     if "=" not in tok:
                         continue
@@ -1899,10 +1911,12 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                             t_mem = max(0, min(6, int(v_t)))
                         elif k_tl == "strategy":
                             t_strat = v_t.strip().lower()
+                        elif k_tl in ("tf", "exec_tf"):
+                            t_tf = v_t.strip().lower()
                     except ValueError:
                         pass
                 _, info_msg = _start_pair_test_worker(
-                    sym_t, config, days=t_days, risk_pct=t_risk, rr_fixed=t_rr, mem_bars=t_mem, strategy=t_strat, state=state
+                    sym_t, config, days=t_days, risk_pct=t_risk, rr_fixed=t_rr, mem_bars=t_mem, strategy=t_strat, exec_tf=t_tf, state=state
                 )
                 send_telegram(info_msg, state=state)
             elif sub == "mode" and len(parts) >= 4:

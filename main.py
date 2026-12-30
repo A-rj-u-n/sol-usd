@@ -453,8 +453,9 @@ def _handle_time_stop_request(
     )
 
 
-def run_once() -> None:
-    now_str = datetime.now(timezone.utc).strftime("%H:%M")
+def run_once(now_utc=None) -> None:
+    now_dt = now_utc or datetime.now(timezone.utc)
+    now_str = now_dt.strftime("%H:%M")
     config = load_json(CONFIG_FILE, {})
     risk_cfg = config.get("risk", {})
     strat_cfg = config.get("strategy", {})
@@ -538,6 +539,11 @@ def run_once() -> None:
         pair_strat = pair_cfg.get("strategy", {})
         pair_shock = pair_cfg.get("shock_and_ai", {})
         pair_exec = pair_cfg.get("execution", {})
+        pair_tf = str(pair_cfg.get("exec_tf") or "15m").lower()
+        pair_tfs = pair_cfg.get("timeframes", tf_cfg)
+        pair_bar_ms = 3_600_000 if pair_tf == "1h" else 900_000
+        if pair_tf == "1h" and now_dt.minute >= 15:
+            continue
         pair_state = _get_pair_state(state, symbol, primary_symbol)
         is_shadow_pair = pair_mode == "shadow"
 
@@ -547,9 +553,9 @@ def run_once() -> None:
             pair_risk["maker_fee_pct"] = float(live_comm["maker_pct"])
 
         try:
-            df_15m = bingx_api.fetch_klines(symbol, tf_cfg["entry"], limits.get("15m", 1000), api_cfg)
+            df_15m = bingx_api.fetch_klines(symbol, pair_tfs["entry"], limits.get(pair_tfs["entry"], 1000), api_cfg)
         except Exception as e:
-            print(f"[{now_str}] {symbol} | 15m kline fetch error: {e}")
+            print(f"[{now_str}] {symbol} | {pair_tfs['entry']} kline fetch error: {e}")
             traceback.print_exc()
             continue
         bar_ts = int(df_15m["ts"].iloc[-1])
@@ -575,11 +581,11 @@ def run_once() -> None:
         # 2. Fetch HTF context & evaluate closed bar
         try:
             time.sleep(spacing)
-            df_1h = bingx_api.fetch_klines(symbol, tf_cfg["htf_1"], limits.get("1h", 300), api_cfg)
+            df_1h = bingx_api.fetch_klines(symbol, pair_tfs["htf_1"], limits.get(pair_tfs["htf_1"], 300), api_cfg)
             ctx1 = indicators.compute_htf_context(df_1h, pair_strat.get("htf_fast", 20), pair_strat.get("htf_slow", 50))
 
             time.sleep(spacing)
-            df_4h = bingx_api.fetch_klines(symbol, tf_cfg["htf_2"], limits.get("4h", 300), api_cfg)
+            df_4h = bingx_api.fetch_klines(symbol, pair_tfs["htf_2"], limits.get(pair_tfs["htf_2"], 300), api_cfg)
             ctx2 = indicators.compute_htf_context(df_4h, pair_strat.get("htf_fast", 20), pair_strat.get("htf_slow", 50))
         except Exception as e:
             print(f"[{now_str}] {symbol} | HTF kline fetch error: {e}")
@@ -589,7 +595,8 @@ def run_once() -> None:
         reg_cfg = pair_cfg.get("regime", {})
         chop_mode = reg_cfg.get("chop_mode", "off")
         prev_regime = pair_state.get("regime_state", "TREND")
-        reg_series = regime.compute_4h_regime_series(df_4h, reg_cfg)
+        reg_df = df_1h if pair_tf == "1h" else df_4h
+        reg_series = regime.compute_4h_regime_series(reg_df, reg_cfg)
         cur_regime = str(reg_series["state"][-1]) if len(reg_series["state"]) else "TREND"
         raw_adx4 = float(reg_series["adx"][-1]) if len(reg_series["adx"]) else 0.0
         raw_er4 = float(reg_series["er"][-1]) if len(reg_series["er"]) else 0.0
@@ -626,21 +633,24 @@ def run_once() -> None:
             continue
 
         # Deduplicate repeated scans of the exact same closed bar (e.g., restart or double --once)
+        scan_key = symbol if pair_tf == "15m" else f"{symbol}:{pair_tf}"
         scanned_map = state.setdefault("last_scanned_bar_ts", {})
-        if scanned_map.get(symbol) == bar_ts:
+        if scanned_map.get(scan_key) == bar_ts:
             _sync_primary_state(state, pair_state, symbol, primary_symbol)
-            print(f"[{now_str}] {symbol} | Bar {bar_ts} already scanned — skipping duplicate entry check.")
+            print(f"[{now_str}] {symbol} ({pair_tf}) | Bar {bar_ts} already scanned — skipping duplicate entry check.")
             continue
-        scanned_map[symbol] = bar_ts
+        scanned_map[scan_key] = bar_ts
         save_json(STATE_FILE, state)
 
         if is_pure_early or (pair_strat_name == "two_brain" and cur_regime == "CHOP"):
             res = strategies.evaluate_early_bar(
-                symbol, df_15m, cur_regime, pair_cfg, state["equity"], pair_state, df_btc_15m=df_btc_15m
+                symbol, df_15m, cur_regime, pair_cfg, state["equity"], pair_state,
+                df_btc_15m=df_btc_15m if pair_tf == "15m" else None,
             )
         else:
             res = indicators.evaluate_bar(df_15m, ctx1, ctx2, btc_dir, pair_cfg, state["equity"], pair_state)
         ctx = res["context"]
+        ctx["exec_tf"] = pair_tf
         ctx["regime_state"] = cur_regime
         ctx["adx4"] = round(cur_adx4, 1)
         ctx["er4"] = round(cur_er4, 2)
@@ -653,7 +663,7 @@ def run_once() -> None:
         if (not is_shadow_pair) and ctx.get("shock_detected") and pair_shock.get("enabled", True) and pair_state.get("last_shock_bar_ts") != bar_ts:
             pair_state["last_shock_bar_ts"] = bar_ts
             pause_bars = int(pair_shock.get("shock_pause_bars", 2))
-            pair_state["shock_pause_until_ts"] = bar_ts + pause_bars * 900_000
+            pair_state["shock_pause_until_ts"] = bar_ts + pause_bars * pair_bar_ms
 
             tk = bingx_api.fetch_live_ticker(symbol, exec_cfg=pair_exec)
             ai_res = ai_analyst.analyze_market_with_gemini(symbol, ctx, tk.get("funding_rate"), pair_cfg, is_shock=True)
@@ -743,9 +753,10 @@ def run_once() -> None:
         # 3. Regular strategy signal + SHADOW routing / concurrent stacking / portfolio risk guard
         sig = res["signal"]
         if not sig:
-            print(f"[{now_str}] {symbol} ({pair_mode}) | {res['reason']}")
+            print(f"[{now_str}] {symbol} ({pair_mode}/{pair_tf}) | {res['reason']}")
             continue
 
+        sig["exec_tf"] = pair_tf
         _attach_ai_governor_telemetry(symbol, sig, ctx, pair_exec, config)
 
         if is_shadow_pair:
@@ -819,7 +830,7 @@ def run_once() -> None:
         # 4. Directional cooldown check
         cd_loss_same, cd_loss_opp, cd_win = pair_risk.get("cd_loss", 5), pair_risk.get("cd_loss_opp", 2), pair_risk.get("cd_win", 2)
         cd_req = (cd_loss_same if sig["side"] == state.get("last_exit_side") else cd_loss_opp) if state.get("last_was_loss") else cd_win
-        bars_since = (bar_ts - state.get("last_exit_ts", 0)) // 900_000
+        bars_since = (bar_ts - state.get("last_exit_ts", 0)) // pair_bar_ms
         if state.get("last_exit_ts", 0) > 0 and bars_since < cd_req:
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
             print(f"[{now_str}] {symbol} | Cooldown active ({bars_since}/{cd_req} bars) — logged as shadow.")
@@ -877,7 +888,7 @@ if __name__ == "__main__":
         if "--once" in sys.argv:
             run_once()
         else:
-            print("Started SOL-MTF v7.2 Scanner + Execution + Watchdog...")
+            print("Started SOL-MTF v7.3 Scanner + Execution + Watchdog...")
             telegram_bot.register_commands()
             next_scan = (math.floor(time.time() / 900) + 1) * 900 + 3
             next_prox = time.time() + 30

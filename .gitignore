@@ -10,3 +10,4 @@ intel_cache.json
 macro_cache.json
 radar_cache.json
 anomaly_state.json
+.cache/

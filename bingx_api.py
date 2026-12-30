@@ -1,8 +1,23 @@
+import os
 import time
 import numpy as np
 import pandas as pd
 import requests
 _INTERVAL_MS = {"1m": 60_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+KLINE_DISK_CACHE_DIR = os.path.join(BASE_DIR, ".cache", "klines")
+BINANCE_SYMBOL_MAP = {
+    "HYPE-USDT": "HYPEUSDT",
+    "1000PEPE-USDT": "1000PEPEUSDT",
+    "1000BONK-USDT": "1000BONKUSDT",
+    "1000SHIB-USDT": "1000SHIBUSDT",
+    "1000FLOKI-USDT": "1000FLOKIUSDT",
+}
+
+
+def _to_binance_symbol(symbol: str) -> str:
+    sym_u = str(symbol or "").upper().strip()
+    return BINANCE_SYMBOL_MAP.get(sym_u, sym_u.replace("-", ""))
 
 
 def fetch_klines(
@@ -305,14 +320,14 @@ def _backfill_binance_klines(
     spacing: float,
     timeout: int,
 ) -> list[pd.DataFrame]:
-    """Backfills older bars (< end_ts) from Binance USDT-M Futures when BingX hits its 9,600-bar server cap."""
-    b_sym = symbol.replace("-", "").upper()
+    """Backfills older bars (< end_ts) from Binance USDS-M Futures when BingX runs out of older history."""
+    b_sym = _to_binance_symbol(symbol)
     url = "https://fapi.binance.com/fapi/v1/klines"
     chunks: list[pd.DataFrame] = []
     seen_ts: set[int] = set()
     cur_end = end_ts
     while len(seen_ts) < needed_bars:
-        batch = min(1000, needed_bars - len(seen_ts) + 10)
+        batch = min(1500, needed_bars - len(seen_ts) + 10)
         try:
             r = requests.get(
                 url,
@@ -344,13 +359,42 @@ def _backfill_binance_klines(
     return chunks
 
 
-def fetch_klines_paginated(symbol: str, interval: str, total_bars: int = 3000, api_cfg: dict | None = None) -> pd.DataFrame:
-    """Chains BingX kline calls backwards via endTime with retries, deduplicating by ts and dropping any incomplete live bar."""
+def fetch_klines_paginated(
+    symbol: str,
+    interval: str,
+    total_bars: int = 3000,
+    api_cfg: dict | None = None,
+    use_disk_cache: bool = False,
+    cache_ttl_sec: int = 21600,
+    refresh: bool = False,
+) -> pd.DataFrame:
+    """
+    Chains BingX kline calls backwards via endTime (limit=1440, >=1.05s default pacing),
+    stitches strictly older bars from Binance USDS-M Futures when BingX runs out of history,
+    deduplicates on open timestamp, validates stitch coherence, and drops forming bars.
+    """
     api_cfg = api_cfg or {}
     base = api_cfg.get("bingx_base_url", "https://open-api.bingx.com")
-    spacing = float(api_cfg.get("request_spacing_sec", 0.4))
+    spacing = float(api_cfg.get("request_spacing_sec", 1.05))
     timeout = int(api_cfg.get("timeout_sec", 15))
     max_retries = int(api_cfg.get("max_retries", 4))
+
+    cache_path = os.path.join(
+        KLINE_DISK_CACHE_DIR,
+        f"{symbol.upper().replace('/', '-')}_{interval}_{int(total_bars)}.csv",
+    )
+    if use_disk_cache and not refresh and os.path.exists(cache_path):
+        age_sec = time.time() - os.path.getmtime(cache_path)
+        if age_sec < cache_ttl_sec:
+            try:
+                cached = pd.read_csv(cache_path)
+                if not cached.empty and set(_REQUIRED_KLINE_COLS).issubset(cached.columns):
+                    cached["ts"] = cached["ts"].astype(np.int64)
+                    for col in ("open", "high", "low", "close", "volume"):
+                        cached[col] = cached[col].astype(float)
+                    return cached[list(_REQUIRED_KLINE_COLS)].reset_index(drop=True)
+            except Exception:
+                pass
 
     chunks: list[pd.DataFrame] = []
     seen_ts: set[int] = set()
@@ -358,7 +402,7 @@ def fetch_klines_paginated(symbol: str, interval: str, total_bars: int = 3000, a
     target_bars = total_bars + 1  # +1 so dropping forming bar still yields total_bars
 
     while len(seen_ts) < target_bars:
-        batch = min(1000, max(100, target_bars - len(seen_ts)))
+        batch = min(1440, max(100, target_bars - len(seen_ts)))
         params = {"symbol": symbol, "interval": interval, "limit": batch}
         if end_ts is not None:
             params["endTime"] = end_ts
@@ -408,21 +452,34 @@ def fetch_klines_paginated(symbol: str, interval: str, total_bars: int = 3000, a
     if not chunks:
         return fetch_klines(symbol, interval, min(total_bars, 1000), api_cfg)
 
-    # BingX swap v3/quote/klines enforces a ~9,600-bar rolling retention cap per interval (100d on 15m).
-    # When more history is requested and BingX hit that wall, backfill strictly older bars from Binance USDT-M Futures.
+    # Whenever BingX stops short of target_bars (whether at ~8,900 / 93d or ~9,600 / 100d),
+    # backfill strictly older bars from Binance USDS-M Futures.
     if (
         len(seen_ts) < target_bars
-        and len(seen_ts) >= 9000
         and end_ts is not None
         and api_cfg.get("backfill_binance", True)
         and "bingx.com" in base
     ):
+        bingx_df = pd.concat(chunks, ignore_index=True).drop_duplicates(subset=["ts"]).sort_values("ts")
+        bingx_first_open = float(bingx_df["open"].iloc[0]) if not bingx_df.empty else 0.0
         bf_chunks = _backfill_binance_klines(symbol, interval, end_ts, target_bars - len(seen_ts), spacing, timeout)
-        chunks.extend(bf_chunks)
+        if bf_chunks:
+            bf_df = pd.concat(bf_chunks, ignore_index=True).drop_duplicates(subset=["ts"]).sort_values("ts")
+            bf_df = bf_df[bf_df["ts"] <= end_ts]
+            if not bf_df.empty and bingx_first_open > 0:
+                ratio = float(bf_df["close"].iloc[-1]) / bingx_first_open
+                if 0.25 <= ratio <= 4.0:
+                    chunks.append(bf_df)
+                else:
+                    print(f"[BACKFILL WARN] {symbol} {interval} stitch price mismatch (ratio={ratio:.2f}) — skipping Binance stitch")
 
     df = pd.concat(chunks, ignore_index=True).drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
     bar_ms = _INTERVAL_MS.get(interval, 900_000)
     now_ms = int(time.time() * 1000)
     if not df.empty and (now_ms - int(df["ts"].iloc[-1])) < bar_ms:
         df = df.iloc[:-1].reset_index(drop=True)
-    return df.iloc[-total_bars:].reset_index(drop=True)
+    out = df.iloc[-total_bars:].reset_index(drop=True)
+    if use_disk_cache and not out.empty:
+        os.makedirs(KLINE_DISK_CACHE_DIR, exist_ok=True)
+        out.to_csv(cache_path, index=False)
+    return out
