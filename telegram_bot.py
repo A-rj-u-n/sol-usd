@@ -15,6 +15,7 @@ except Exception:
 
 import ai_analyst
 import alert_router
+import analog_search
 import anomaly_radar
 import backtester
 import bingx_api
@@ -28,6 +29,7 @@ import market_specs
 import news_sentinel
 import onboard_lab
 import ops_copilot
+import ops_tools
 import pair_radar
 import state_io
 import strategies
@@ -36,6 +38,7 @@ import sweep
 import tactical_strategist
 import tracker
 import vm_hygiene
+import vlm_jury
 
 _CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 _CHART_LOCK = threading.Lock()
@@ -168,6 +171,7 @@ BOT_COMMANDS = [
     {"command": "playbooks", "description": "Active & retired ephemeral playbooks (/playbooks)"},
     {"command": "ask", "description": "Read-only Ops Copilot (/ask <question>)"},
     {"command": "audit", "description": "Drift & autopsy auditor (/audit [SYMBOL])"},
+    {"command": "dna", "description": "Historical analog DNA match (/dna <SYM> [LONG|SHORT] | refresh)"},
     {"command": "shield", "description": "Per-pod News Shields (/shield [status|clear|set])"},
     {"command": "digest", "description": "Daily P2 digest & multi-pod equity sparkline"},
     {"command": "hygiene", "description": "Run 1GB VM cache/buffer hygiene & disk stats"},
@@ -1018,8 +1022,12 @@ def _start_ask_worker(question: str, config: dict, state: dict) -> tuple[bool, s
 
     def _worker() -> None:
         try:
-            res = ops_copilot.ask_copilot(q, cfg_snap, st_snap)
-            send_telegram(ops_copilot.format_copilot_html(q, res), state=state)
+            res = ops_tools.run_tool_calling_ask(q, cfg_snap, st_snap)
+            out_txt = ops_copilot.format_copilot_html(q, res)
+            t_used = res.get("tools_used") or []
+            if t_used:
+                out_txt += f"\n<i>Tools: <code>{html.escape(', '.join(t_used))}</code></i>"
+            send_telegram(out_txt, state=state)
         except Exception as e:
             send_telegram(f"⚠️ <b>/ask Failed</b>\n<code>{html.escape(str(e))}</code>", state=state)
         finally:
@@ -1038,7 +1046,12 @@ def start_drift_audit_worker(config: dict, symbol: str | None = None, state: dic
         try:
             rep = drift_auditor.run_drift_audit(cfg=config, symbol_filter=sym_f, use_ai=True)
             gh_sum = ghost_tracker.summarize_ghosts(csv_path=tracker.SHADOW_FILE, days=30)
-            msg = drift_auditor.format_drift_audit_html(rep) + ghost_tracker.format_ghost_audit_html(gh_sum)
+            vlm_sum = vlm_jury.summarize_vlm_grades(trades_csv=tracker.TRADES_FILE, shadow_csv=tracker.SHADOW_FILE, days=30)
+            msg = (
+                drift_auditor.format_drift_audit_html(rep)
+                + ghost_tracker.format_ghost_audit_html(gh_sum)
+                + vlm_jury.format_vlm_audit_html(vlm_sum)
+            )
             send_telegram(msg, state=state)
         except Exception as e:
             send_telegram(f"⚠️ <b>/audit Failed</b>\n<code>{html.escape(str(e))}</code>", state=state)
@@ -2612,6 +2625,36 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
             sym_arg = parts[1] if len(parts) >= 2 else None
             _, info_msg = start_drift_audit_worker(config, symbol=sym_arg, state=state)
             send_telegram(info_msg, state=state)
+        elif cmd == "/dna":
+            sub_d = parts[1].lower() if len(parts) >= 2 else ""
+            if sub_d == "refresh":
+                pairs_d = tracker.get_configured_pairs(config)
+                lines_d = ["🧬 <b>DNA Analog Index Refresh</b>"]
+                for s_k, p_info in pairs_d.items():
+                    tf_k = str(p_info.get("exec_tf") or "15m").lower()
+                    idx_d = analog_search.build_analog_index(s_k, tf_k)
+                    if idx_d is None:
+                        lines_d.append(f"• <b>{html.escape(s_k)}</b> ({tf_k}): <i>no cached klines</i>")
+                    else:
+                        lines_d.append(f"• <b>{html.escape(s_k)}</b> ({tf_k}): <b>{int(idx_d['Z'].shape[0])}</b> indexed bars")
+                send_telegram("\n".join(lines_d), state=state)
+            elif len(parts) >= 2:
+                sym_d = normalize_symbol(parts[1])
+                side_arg = parts[2].upper() if len(parts) >= 3 else ""
+                sides = [side_arg] if side_arg in ("LONG", "SHORT") else ["LONG", "SHORT"]
+                p_info = tracker.get_configured_pairs(config).get(sym_d) or {}
+                tf_d = str(p_info.get("exec_tf") or "15m").lower()
+                idx_d = analog_search.load_or_build_index(sym_d, tf_d)
+                try:
+                    df_cur = bingx_api.fetch_klines(sym_d, tf_d, 250, config.get("api", {}))
+                    df_4h_cur = bingx_api.fetch_klines(sym_d, "4h", 120, config.get("api", {})) if tf_d != "4h" else None
+                    feats_cur = analog_search.compute_bar_features(df_cur, df_4h=df_4h_cur, tf=tf_d)
+                    res_d = {sd: analog_search.query_analogs(idx_d, feats_cur, sd, top_k=10, min_gap_bars=24) for sd in sides}
+                    send_telegram(analog_search.format_dna_command_html(sym_d, tf_d, res_d), state=state)
+                except Exception as e:
+                    send_telegram(f"⚠️ <b>/dna Failed — {html.escape(sym_d)}</b>\n<code>{html.escape(str(e))}</code>", state=state)
+            else:
+                send_telegram("Usage: <code>/dna &lt;SYM&gt; [LONG|SHORT]</code> or <code>/dna refresh</code>", state=state)
         elif cmd == "/shield":
             sub_s = parts[1].lower() if len(parts) >= 2 else "status"
             fresh_sh_st = _reload_fresh_state(state)
@@ -2955,6 +2998,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     "• <code>/playbooks [active|retired|retire &lt;ID&gt;|renew &lt;ID&gt; [days]]</code> — Manage ephemeral pods",
                     "• <code>/ask &lt;question&gt;</code> — Read-only AI Ops Copilot",
                     "• <code>/audit [sym]</code> — Read-only Drift &amp; Autopsy Auditor",
+                    "• <code>/dna &lt;sym&gt; [LONG|SHORT] | /dna refresh</code> — Historical analog DNA match",
                     "• <code>/shield [status|clear &lt;sym&gt;|set &lt;sym&gt; &lt;min&gt;]</code> — Manage News Sentinel Shields",
                     "• <code>/digest</code> — P2 Daily Digest &amp; multi-pod equity sparkline",
                     "• <code>/hygiene</code> — Run 1GB VM cache/buffer hygiene &amp; disk stats",

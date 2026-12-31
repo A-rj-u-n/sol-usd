@@ -6,12 +6,14 @@ import time
 import traceback
 import uuid
 import html
+import io
 from datetime import datetime, timezone
 
 import ai_analyst
 ai_analyst.load_dotenv()  # Ensure .env is populated before telegram_bot reads env vars
 
 import alert_router
+import analog_search
 import bingx_api
 import charting
 import drift_auditor
@@ -22,12 +24,14 @@ import indicators
 import intel_feed
 import market_specs
 import news_sentinel
+import prosecutor
 import regime
 import state_io
 import strategies
 import strategy_registry
 import telegram_bot
 import tracker
+import vlm_jury
 import vm_hygiene
 import ws_bus
 
@@ -1060,6 +1064,47 @@ def run_once(now_utc=None) -> None:
             print(f"[{now_str}] {symbol} | News Sentinel SHIELD active ({sh_mins}m left: {sh_reason}) — skipping new entry.")
             continue
 
+        # Phase 2B DNA Analog Match (strictly advisory / telemetry — NEVER blocks or resizes live trades)
+        dna_res = {"count": 0, "win_rate": 0.0, "avg_net_r": 0.0, "summary_line": ""}
+        try:
+            dna_idx = analog_search.load_or_build_index(symbol, pair_tf)
+            if dna_idx is not None:
+                cur_dna_feats = analog_search.compute_bar_features(df_15m, df_4h=(df_4h if pair_tf != "4h" else None), tf=pair_tf)
+                dna_res = analog_search.query_analogs(dna_idx, cur_dna_feats, sig["side"], top_k=10, min_gap_bars=24)
+                if dna_res.get("count", 0) > 0:
+                    ctx["dna_win_rate"] = dna_res["win_rate"]
+                    ctx["dna_avg_r"] = dna_res["avg_net_r"]
+                    sig["dna_win_rate"] = dna_res["win_rate"]
+                    sig["dna_avg_r"] = dna_res["avg_net_r"]
+        except Exception:
+            pass
+
+        # Phase 3 Adversarial Devil's Advocate Prosecutor (fail-open; SHADOW = 1.0x, HALF_RISK = 0.5x on trap)
+        pros_res = {"trap_score": 0, "verdict": "PASS", "red_flags": [], "case": "", "risk_mult": 1.0}
+        try:
+            pros_payload = {
+                "symbol": symbol,
+                "side": sig["side"],
+                "strategy": pair_strat_name,
+                "entry_px": float(sig["entry"]),
+                "sl_px": float(sig["sl"]),
+                "tp_px": float(sig.get("tp2") or sig.get("tp1") or sig["entry"]),
+                "regime_4h": cur_regime,
+                "atr_rank": ctx.get("atr_rank"),
+                "funding_rate": eph_funding_rate if is_ephemeral_pod else ctx.get("funding_rate"),
+                "oi_delta": ctx.get("oi_delta"),
+                "spread_bps": ctx.get("spread_bps"),
+                "recent_headlines": [],
+                "dna_summary": dna_res.get("summary_line", ""),
+            }
+            pros_res = prosecutor.evaluate_setup(pros_payload, pair_cfg)
+            ctx["trap_score"] = pros_res.get("trap_score", 0)
+            ctx["trap_verdict"] = pros_res.get("verdict", "")
+            sig["trap_score"] = pros_res.get("trap_score", 0)
+            sig["trap_verdict"] = pros_res.get("verdict", "")
+        except Exception:
+            pass
+
         sig["exec_tf"] = pair_tf
         _attach_ai_governor_telemetry(symbol, sig, ctx, pair_exec, config)
 
@@ -1199,11 +1244,35 @@ def run_once(now_utc=None) -> None:
                 msg += f" | SL <code>{ex_out['sl_order_id']}</code>"
             if ex_out.get("warning"):
                 msg += f"\n⚠️ <code>{html.escape(str(ex_out['warning']))}</code>"
+        if dna_res.get("count", 0) > 0 and dna_res.get("summary_line"):
+            msg += f"\n{html.escape(dna_res['summary_line'])}"
+        pros_line = prosecutor.format_prosecutor_line(pros_res, escape_html=True)
+        if pros_line:
+            msg += f"\n{pros_line}"
 
         print(msg)
         telegram_bot.send_telegram(msg, reply_markup=telegram_bot.signal_keyboard(sig), state=state)
         if notif_cfg.get("send_chart_on_sig", True):
-            telegram_bot.send_photo(charting.render_chart_png(df_15m, symbol, pair_cfg, tracker.get_open_trades(symbol)), state=state)
+            chart_buf = charting.render_chart_png(df_15m, symbol, pair_cfg, tracker.get_open_trades(symbol))
+            chart_bytes = chart_buf.getvalue() if hasattr(chart_buf, "getvalue") else b""
+            telegram_bot.send_photo(io.BytesIO(chart_bytes) if chart_bytes else chart_buf, state=state)
+            if vlm_jury.get_vlm_cfg(pair_cfg)["enabled"] and chart_bytes:
+                vlm_jury.grade_setup_async(
+                    chart_bytes,
+                    {
+                        "ts": bar_ts,
+                        "symbol": symbol,
+                        "timeframe": pair_tf,
+                        "strategy": pair_strat_name,
+                        "side": sig["side"],
+                        "entry_px": sig["entry"],
+                        "sl_px": sig["sl"],
+                        "tp_px": sig.get("tp2") or sig.get("tp1"),
+                        "trap_score": pros_res.get("trap_score", 0),
+                        "trap_verdict": pros_res.get("verdict", ""),
+                    },
+                    pair_cfg,
+                )
         save_json(STATE_FILE, state)
 
 

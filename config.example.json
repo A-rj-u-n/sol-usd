@@ -228,5 +228,14 @@
     "cache_max_age_hours": 48,
     "cache_max_mb": 50.0,
     "max_config_backups": 5
+  },
+  "ai_meta_layer": {
+    "prosecutor_enabled": true,
+    "prosecutor_mode": "SHADOW",
+    "prosecutor_trap_threshold": 80,
+    "prosecutor_timeout_sec": 5,
+    "vlm_jury_enabled": true,
+    "vlm_timeout_sec": 10,
+    "ask_max_tool_rounds": 3
   }
 }
