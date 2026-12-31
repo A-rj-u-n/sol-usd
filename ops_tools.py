@@ -21,6 +21,7 @@ import analog_search
 import ephemeral_engine
 import ghost_tracker
 import hive_mind
+import ml_scorer
 import news_sentinel
 import ops_copilot
 import state_io
@@ -128,6 +129,10 @@ def get_whale_signals(symbol: str | None = None) -> dict[str, Any]:
     return {"signals": latest, "count": len(latest)}
 
 
+def get_ml_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    return ml_scorer.get_model_status(cfg)
+
+
 TOOL_REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
     "get_live_status": get_live_status,
     "get_active_shields": get_active_shields,
@@ -137,6 +142,7 @@ TOOL_REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
     "get_retired_pods": get_retired_pods,
     "get_hive_regime": get_hive_regime,
     "get_whale_signals": get_whale_signals,
+    "get_ml_status": get_ml_status,
 }
 
 

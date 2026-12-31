@@ -260,5 +260,14 @@
     "split_ratio": 0.7,
     "min_oos_trades": 10,
     "out_dir": ".cache/mutations"
+  },
+  "ml_brain": {
+    "enabled": true,
+    "mode": "SHADOW",
+    "model_path": ".cache/models/meta_lgbm.json",
+    "veto_threshold": 0.45,
+    "full_risk_threshold": 0.60,
+    "min_train_samples": 100,
+    "embargo_bars": 48
   }
 }

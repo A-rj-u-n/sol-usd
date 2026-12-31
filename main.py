@@ -24,6 +24,7 @@ import hive_mind
 import indicators
 import intel_feed
 import market_specs
+import ml_scorer
 import news_sentinel
 import prosecutor
 import regime
@@ -1146,6 +1147,27 @@ def run_once(now_utc=None) -> None:
         except Exception:
             pass
 
+        # Phase 4D Lightweight ML Meta-Labeler (fail-open; SHADOW = 1.0x advisory only)
+        ml_res = {"ml_prob": None, "ml_tier": "UNAVAILABLE", "risk_mult": 1.0, "mode": "SHADOW"}
+        try:
+            ml_feats = dict(analog_search.compute_bar_features(df_15m, df_4h=(df_4h if pair_tf != "4h" else None), tf=pair_tf))
+            ml_feats["oi_delta"] = float(whale_res.get("oi_delta_pct", 0.0) or 0.0)
+            ml_feats["funding_z"] = float(whale_res.get("funding_z", 0.0) or 0.0)
+            ml_feats["side_flag"] = 1.0 if str(sig.get("side") or "").upper() == "LONG" else -1.0
+            ml_feats["regime_4h_code"] = ml_scorer.regime_to_code(cur_regime)
+            h_sin, h_cos = ml_scorer.utc_hour_cyclic(bar_ts)
+            ml_feats["utc_hour_sin"] = h_sin
+            ml_feats["utc_hour_cos"] = h_cos
+            ml_feats["strategy_id"] = ml_scorer.strategy_to_id(pair_strat_name)
+            ml_res = ml_scorer.score_setup(ml_feats, pair_cfg)
+            if ml_res.get("ml_prob") is not None:
+                ctx["ml_prob"] = ml_res["ml_prob"]
+                ctx["ml_tier"] = ml_res["ml_tier"]
+                sig["ml_prob"] = ml_res["ml_prob"]
+                sig["ml_tier"] = ml_res["ml_tier"]
+        except Exception:
+            pass
+
         sig["exec_tf"] = pair_tf
         _attach_ai_governor_telemetry(symbol, sig, ctx, pair_exec, config)
 
@@ -1290,6 +1312,9 @@ def run_once(now_utc=None) -> None:
         pros_line = prosecutor.format_prosecutor_line(pros_res, escape_html=True)
         if pros_line:
             msg += f"\n{pros_line}"
+        ml_badge = ml_scorer.format_ml_badge(ml_res)
+        if ml_badge:
+            msg += f"\n{html.escape(ml_badge)}"
 
         print(msg)
         telegram_bot.send_telegram(msg, reply_markup=telegram_bot.signal_keyboard(sig), state=state)
