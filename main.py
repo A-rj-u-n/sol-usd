@@ -17,6 +17,7 @@ import charting
 import drift_auditor
 import ephemeral_engine
 import execution
+import ghost_tracker
 import indicators
 import intel_feed
 import market_specs
@@ -193,6 +194,8 @@ def load_state(
         "pending_ai_signals": {}, "proximity_alerted": [],
         "regime_state": "TREND", "regime_risk_mult": 1.0,
         "last_scanned_bar_ts": {}, "pair_states": {}, "pair_regimes": {},
+        "sentinel_cooldowns": {},
+        "open_ghosts": [],
         "_pair_state_migrated": False,
     }
     st = load_json(STATE_FILE, defaults)
@@ -723,6 +726,18 @@ def run_once(now_utc=None) -> None:
             continue
         bar_ts = int(df_15m["ts"].iloc[-1])
 
+        # Ghost Mode: advance open counterfactuals for this symbol on every closed bar (zero extra API calls)
+        ghost_tracker.update_ghosts(
+            state,
+            symbol,
+            float(df_15m["high"].iloc[-1]),
+            float(df_15m["low"].iloc[-1]),
+            float(df_15m["close"].iloc[-1]),
+            bar_ts,
+            csv_path=tracker.SHADOW_FILE,
+            bot_state_path=STATE_FILE,
+        )
+
         # 1a. Reconcile BingX VST/live positions first so exchange SL/TP hits sync immediately
         if not is_shadow_pair:
             ex_closed = tracker.reconcile_exchange_trades(symbol, pair_cfg)
@@ -855,6 +870,26 @@ def run_once(now_utc=None) -> None:
 
         is_pure_early = pair_strat_name in ("early_ifvg", "squeeze_ignition") or pair_strat_name.startswith("ephemeral:")
         if (not is_pure_early) and chop_mode == "pause" and cur_regime == "CHOP":
+            try:
+                probe_state = dict(pair_state)
+                probe_state["trigger_mem"] = dict(pair_state.get("trigger_mem") or {"LONG": None, "SHORT": None})
+                probe_res = strategy_registry.evaluate_registered_strategy(
+                    pair_strat_name, symbol, df_15m, ctx1, ctx2, btc_dir, pair_cfg, state["equity"], probe_state,
+                    cur_regime=cur_regime, df_btc_15m=df_btc_15m if pair_tf == "15m" else None,
+                    htf_adx=cur_adx4, funding_rate=eph_funding_rate if is_ephemeral_pod else None,
+                )
+                p_sig = probe_res.get("signal")
+                if p_sig:
+                    ghost_tracker.spawn_ghost(
+                        state, symbol, pair_tf, pair_strat_name, "CHOP",
+                        f"ADX4={cur_adx4:.1f}, ER4={cur_er4:.2f}",
+                        p_sig["side"], float(p_sig["entry"]), float(p_sig["sl"]),
+                        float(p_sig.get("tp2") or p_sig.get("tp1") or p_sig["entry"]),
+                        float(p_sig.get("risk_usd") or 0.0), cur_regime, bar_ts,
+                        bot_state_path=STATE_FILE,
+                    )
+            except Exception:
+                pass
             pair_state["trigger_mem"] = {"LONG": None, "SHORT": None}
             _sync_primary_state(state, pair_state, symbol, primary_symbol)
             print(f"[{now_str}] {symbol} | 4h Regime CHOP pause active (ADX4={cur_adx4:.1f}, ER4={cur_er4:.2f}).")
@@ -998,13 +1033,30 @@ def run_once(now_utc=None) -> None:
         # 3. Regular strategy signal + News Sentinel Shield + SHADOW routing / concurrent stacking / portfolio risk guard
         sig = res["signal"]
         if not sig:
-            print(f"[{now_str}] {symbol} ({pair_mode}/{pair_tf}) | {res['reason']}")
+            rsn_s = str(res.get("reason") or "")
+            blk_sig = res.get("blocked_signal")
+            if blk_sig and "feegate" in rsn_s.lower():
+                ghost_tracker.spawn_ghost(
+                    state, symbol, pair_tf, pair_strat_name, "FeeGate", rsn_s,
+                    blk_sig["side"], float(blk_sig["entry"]), float(blk_sig["sl"]),
+                    float(blk_sig.get("tp2") or blk_sig.get("tp1") or blk_sig["entry"]),
+                    float(blk_sig.get("risk_usd") or 0.0), cur_regime, bar_ts,
+                    bot_state_path=STATE_FILE,
+                )
+            print(f"[{now_str}] {symbol} ({pair_mode}/{pair_tf}) | {rsn_s}")
             continue
 
         # Per-pod News Sentinel Shield: skips NEW entries only; open SL/TP brackets are untouched above.
         shielded, sh_mins, sh_reason = news_sentinel.is_pod_shielded(pair_state, now_ts=now_dt.timestamp())
         if shielded:
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
+            ghost_tracker.spawn_ghost(
+                state, symbol, pair_tf, pair_strat_name, "SHIELD", f"{sh_mins}m left: {sh_reason}",
+                sig["side"], float(sig["entry"]), float(sig["sl"]),
+                float(sig.get("tp2") or sig.get("tp1") or sig["entry"]),
+                float(sig.get("risk_usd") or 0.0), cur_regime, bar_ts,
+                bot_state_path=STATE_FILE,
+            )
             print(f"[{now_str}] {symbol} | News Sentinel SHIELD active ({sh_mins}m left: {sh_reason}) — skipping new entry.")
             continue
 
@@ -1068,6 +1120,14 @@ def run_once(now_utc=None) -> None:
         )
         if not can_open:
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
+            if "max" in str(stack_reason).lower():
+                ghost_tracker.spawn_ghost(
+                    state, symbol, pair_tf, pair_strat_name, "MAX_POS", str(stack_reason),
+                    sig["side"], float(sig["entry"]), float(sig["sl"]),
+                    float(sig.get("tp2") or sig.get("tp1") or sig["entry"]),
+                    float(sig.get("risk_usd") or 0.0), cur_regime, bar_ts,
+                    bot_state_path=STATE_FILE,
+                )
             print(f"[{now_str}] {symbol} | {stack_reason} — logged as shadow.")
             continue
 
@@ -1076,6 +1136,16 @@ def run_once(now_utc=None) -> None:
         )
         if not port_ok:
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
+            pr_s = str(port_reason or "")
+            g_rsn = "BUCKET_CAP" if "BUCKET_CAP" in pr_s else ("MAX_POS" if "max open positions" in pr_s.lower() else "")
+            if g_rsn:
+                ghost_tracker.spawn_ghost(
+                    state, symbol, pair_tf, pair_strat_name, g_rsn, pr_s,
+                    sig["side"], float(sig["entry"]), float(sig["sl"]),
+                    float(sig.get("tp2") or sig.get("tp1") or sig["entry"]),
+                    float(sig.get("risk_usd") or 0.0), cur_regime, bar_ts,
+                    bot_state_path=STATE_FILE,
+                )
             print(f"[{now_str}] {symbol} | {port_reason} — logged as shadow.")
             continue
 

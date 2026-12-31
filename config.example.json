@@ -208,6 +208,9 @@
     "enabled": true,
     "poll_interval_min": 5,
     "default_shield_minutes": 60,
+    "max_article_age_hours": 8,
+    "topic_cooldown_minutes": 180,
+    "shield_on_macro_high": false,
     "feeds": []
   },
   "alert_router": {

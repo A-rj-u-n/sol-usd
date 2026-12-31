@@ -17,6 +17,19 @@ except ImportError:
     fcntl = None
 
 
+DEFAULT_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_state.json")
+
+
+def load_state(path: str | None = None, default: dict | None = None) -> dict:
+    """Loads bot_state.json safely."""
+    return load_json_safe(path or DEFAULT_STATE_FILE, default if isinstance(default, dict) else {})
+
+
+def save_state(state: dict, path: str | None = None) -> None:
+    """Atomically persists bot_state.json via temp file + fsync + os.replace."""
+    atomic_write_json(path or DEFAULT_STATE_FILE, state)
+
+
 def atomic_write_json(path: str, data: dict) -> None:
     """Atomically writes JSON via temp file + fsync + os.replace."""
     abs_path = os.path.abspath(path)

@@ -12,6 +12,29 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MACRO_CACHE_FILE = os.path.join(BASE_DIR, "macro_cache.json")
 MACRO_FEED_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
+
+def trim_summary(text: str, max_len: int = 200) -> str:
+    """
+    Collapses whitespace and trims cleanly at a word boundary BEFORE HTML escaping.
+    Strips trailing punctuation '.,;:-(' and appends '...' when truncated.
+    """
+    cleaned = " ".join(str(text or "").split())
+    limit = max(0, int(max_len))
+    if not cleaned or len(cleaned) <= limit:
+        return cleaned
+    if limit <= 3:
+        return "..."[:limit]
+    budget = limit - 3
+    cut = cleaned[:budget]
+    # If we landed inside a word (next char is not whitespace), back up to last space
+    if budget < len(cleaned) and not cleaned[budget].isspace() and " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    cut = cut.rstrip().rstrip(".,;:-(").rstrip()
+    if not cut:
+        # Single token longer than budget: fall back to hard slice to respect max_len
+        return cleaned[:budget] + "..."
+    return f"{cut}..."
+
 RSS_FEEDS = [
     "https://www.coindesk.com/arc/outboundfeeds/rss/",
     "https://cointelegraph.com/rss",
@@ -545,13 +568,13 @@ def _fallback_anomaly_dossier(symbol: str, tape_metrics: dict, headlines: list[s
         "driver": driver,
         "chase_verdict": verdict,
         "strategy_fit": strat_fit,
-        "summary": summary[:280],
+        "summary": trim_summary(summary, 200),
         "catalysts_or_risks": risks[:4],
         "key_levels": {
             "pullback_zone": pullback,
             "invalidation": invalidation,
         },
-        "news_note": NO_NEWS_TEXT if not hl else hl[0][:140],
+        "news_note": NO_NEWS_TEXT if not hl else trim_summary(hl[0], 140),
     }
 
 
@@ -580,13 +603,13 @@ def _validate_anomaly_dossier(parsed: dict, headlines: list[str], fallback: dict
         "driver": driver,
         "chase_verdict": verdict,
         "strategy_fit": strat_fit,
-        "summary": summary[:320],
+        "summary": trim_summary(summary, 200),
         "catalysts_or_risks": risks or fallback["catalysts_or_risks"],
         "key_levels": {
             "pullback_zone": str(kl.get("pullback_zone") or fallback["key_levels"]["pullback_zone"])[:100],
             "invalidation": str(kl.get("invalidation") or fallback["key_levels"]["invalidation"])[:100],
         },
-        "news_note": NO_NEWS_TEXT if not headlines else headlines[0][:140],
+        "news_note": NO_NEWS_TEXT if not headlines else trim_summary(headlines[0], 140),
     }
 
 
@@ -827,7 +850,7 @@ def _fallback_classify_news(headlines: list[str], tracked_symbols: list[str], de
             "category": "EXPLOIT_DELIST",
             "affected_symbols": aff,
             "shield_minutes": max(0, min(180, int(default_shield_min))),
-            "summary": str(hit_hl)[:200],
+            "summary": trim_summary(hit_hl, 200),
         }
     if any(k in low for k in ("fomc", "cpi", "powell", "fed rate", "nonfarm", "nfp", "rate hike", "emergency cut")):
         hit_hl = next((h for h in headlines if any(k in h.lower() for k in ("fomc", "cpi", "powell", "fed rate", "nonfarm", "nfp", "rate hike", "emergency cut"))), headlines[0] if headlines else "")
@@ -837,7 +860,7 @@ def _fallback_classify_news(headlines: list[str], tracked_symbols: list[str], de
             "category": "MACRO_SHOCK",
             "affected_symbols": ["ALL"],
             "shield_minutes": max(0, min(180, int(default_shield_min))),
-            "summary": str(hit_hl)[:200],
+            "summary": trim_summary(hit_hl, 200),
         }
     if any(k in low for k in ("token unlock", "cliff unlock", "major unlock")):
         aff = _find_syms() or tracked_u[:1] or ["ALL"]
@@ -848,7 +871,7 @@ def _fallback_classify_news(headlines: list[str], tracked_symbols: list[str], de
             "category": "UNLOCK_DILUTION",
             "affected_symbols": aff,
             "shield_minutes": max(0, min(180, int(default_shield_min))),
-            "summary": str(hit_hl)[:200],
+            "summary": trim_summary(hit_hl, 200),
         }
     if any(k in low for k in ("listing", "listed on", "binance lists")):
         aff = _find_syms()
@@ -858,7 +881,7 @@ def _fallback_classify_news(headlines: list[str], tracked_symbols: list[str], de
             "category": "LISTING_CATALYST",
             "affected_symbols": aff,
             "shield_minutes": 0,
-            "summary": str(headlines[0] if headlines else "Listing headline detected")[:200],
+            "summary": trim_summary(headlines[0] if headlines else "Listing headline detected", 200),
         }
     return {
         "ai_status": "fallback",
@@ -894,7 +917,7 @@ def _validate_sentinel_event(raw: dict, default_shield_min: int = 60) -> dict | 
     sm = max(0, min(180, sm))
     if sev in ("MEDIUM", "NOISE"):
         sm = 0
-    summary = str(raw.get("summary") or "").strip()[:200]
+    summary = trim_summary(str(raw.get("summary") or ""), 200)
     if not summary:
         summary = f"{cat} ({sev})"
     return {

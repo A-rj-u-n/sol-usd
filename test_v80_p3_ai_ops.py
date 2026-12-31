@@ -38,6 +38,7 @@ def _write_csv(path: str, fieldnames: list[str], rows: list[dict]) -> None:
 # ---------------------------------------------------------------------------
 
 def test_news_sentinel_firewall_validation_dedupe_and_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(state_io, "DEFAULT_STATE_FILE", str(tmp_path / "bot_state.json"))
     cfg = _example_cfg()
     s_file = str(tmp_path / "news_sentinel_state.json")
 
@@ -152,6 +153,9 @@ def test_main_shield_blocks_new_entry_without_closing_open_positions(tmp_path, m
     shadow_logged: list = []
 
     monkeypatch.setattr(main, "_load_config", lambda: cfg)
+    monkeypatch.setattr(main, "STATE_FILE", str(tmp_path / "bot_state.json"))
+    monkeypatch.setattr(state_io, "DEFAULT_STATE_FILE", str(tmp_path / "bot_state.json"))
+    monkeypatch.setattr(main.tracker, "SHADOW_FILE", str(tmp_path / "shadow_signals.csv"))
     monkeypatch.setattr(main, "load_state", lambda *a, **kw: st)
     monkeypatch.setattr(main, "save_json", lambda *a, **kw: None)
     monkeypatch.setattr(main.telegram_bot, "process_commands", lambda c, s: (False, False))
@@ -317,6 +321,7 @@ def test_alert_router_tiers_and_sparkline_png(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_telegram_commands_and_status_shield_badge(tmp_path, monkeypatch):
+    monkeypatch.setattr(state_io, "DEFAULT_STATE_FILE", str(tmp_path / "bot_state.json"))
     cmds = {c["command"] for c in telegram_bot.BOT_COMMANDS}
     assert {"ask", "audit", "shield", "digest"}.issubset(cmds)
 

@@ -22,6 +22,7 @@ import charting
 import drift_auditor
 import ephemeral_engine
 import execution
+import ghost_tracker
 import intel_feed
 import market_specs
 import news_sentinel
@@ -506,8 +507,23 @@ def _live_control_view(config: dict, notice: str = "") -> tuple[str, dict]:
     }
 
 
+def _reload_fresh_state(fallback_state: dict | None = None) -> dict:
+    """Reloads latest bot_state.json from disk so /shield, /digest, and /status stay 100% synced."""
+    target = state_io.DEFAULT_STATE_FILE
+    if os.path.exists(target):
+        disk = state_io.load_state(path=target)
+        if isinstance(disk, dict) and disk:
+            if isinstance(fallback_state, dict):
+                merged = dict(fallback_state)
+                merged.update(disk)
+                return merged
+            return disk
+    return dict(fallback_state) if isinstance(fallback_state, dict) else {}
+
+
 def _status_view(config: dict, state: dict, symbol: str | None = None) -> tuple[str, dict]:
     """Tiered multi-pair portfolio /status overview, or /status <SYMBOL> deep dive."""
+    state = _reload_fresh_state(state)
     pairs = tracker.get_configured_pairs(config)
     risk_cfg = config.get("risk", {})
     paused = state.get("paused", False)
@@ -637,6 +653,9 @@ def _status_view(config: dict, state: dict, symbol: str | None = None) -> tuple[
         shields.append(f"Macro in {macro['mins_to_event']}m")
     if day_locked:
         shields.append("Daily Lock")
+    active_news_shields = news_sentinel.get_active_shields(state)
+    for sh in active_news_shields:
+        shields.append(f"🛡️ {html.escape(sh['symbol'])} ({sh['mins_left']}m)")
     shield_str = " | ".join(shields) if shields else "Clear"
 
     lines = [
@@ -1018,7 +1037,9 @@ def start_drift_audit_worker(config: dict, symbol: str | None = None, state: dic
     def _worker() -> None:
         try:
             rep = drift_auditor.run_drift_audit(cfg=config, symbol_filter=sym_f, use_ai=True)
-            send_telegram(drift_auditor.format_drift_audit_html(rep), state=state)
+            gh_sum = ghost_tracker.summarize_ghosts(csv_path=tracker.SHADOW_FILE, days=30)
+            msg = drift_auditor.format_drift_audit_html(rep) + ghost_tracker.format_ghost_audit_html(gh_sum)
+            send_telegram(msg, state=state)
         except Exception as e:
             send_telegram(f"⚠️ <b>/audit Failed</b>\n<code>{html.escape(str(e))}</code>", state=state)
         finally:
@@ -1043,9 +1064,22 @@ def maybe_start_periodic_news_sentinel(config: dict, state: dict | None = None) 
 
     def _worker() -> None:
         try:
-            res = news_sentinel.poll_news_sentinel(config, state if state is not None else {})
+            fresh_st = _reload_fresh_state(state)
+            res = news_sentinel.poll_news_sentinel(config, fresh_st)
+            if isinstance(state, dict) and isinstance(fresh_st.get("pair_states"), dict):
+                state["pair_states"] = fresh_st["pair_states"]
+            if isinstance(state, dict) and isinstance(fresh_st.get("sentinel_cooldowns"), dict):
+                state["sentinel_cooldowns"] = fresh_st["sentinel_cooldowns"]
             for al in (res.get("alerts") or []):
-                alert_router.route_alert("P0", al["message"], category="news_sentinel", send_fn=send_telegram, state=state, cfg=config)
+                prio = str(al.get("priority") or "P0").upper()
+                alert_router.route_alert(
+                    prio,
+                    al["message"],
+                    category="news_sentinel",
+                    send_fn=send_telegram,
+                    state=fresh_st,
+                    cfg=config,
+                )
         except Exception:
             pass
         finally:
@@ -1058,8 +1092,9 @@ def maybe_start_periodic_news_sentinel(config: dict, state: dict | None = None) 
     return True
 
 
-def _shield_status_view(state: dict, notice: str = "") -> str:
-    active = news_sentinel.get_active_shields(state)
+def _shield_status_view(state: dict | None = None, notice: str = "") -> str:
+    fresh_state = _reload_fresh_state(state)
+    active = news_sentinel.get_active_shields(fresh_state)
     lines = ["🛡️ <b>Per-Pod News Sentinel Shields</b>"]
     if notice:
         lines.append(notice)
@@ -1070,23 +1105,25 @@ def _shield_status_view(state: dict, notice: str = "") -> str:
             f"• <b>{html.escape(sh['symbol'])}</b>: <b>{sh['mins_left']}m left</b> — "
             f"<code>{html.escape(sh['reason'])}</code>"
         )
-    lines.append("\n<i>/shield status | /shield clear &lt;SYM&gt; | /shield set &lt;SYM&gt; &lt;MIN&gt;</i>")
+    lines.append("\n<i>/shield status | /shield clear &lt;SYM|ALL&gt; | /shield set &lt;SYM&gt; &lt;MIN&gt;</i>")
     return "\n".join(lines)
 
 
 def _send_digest_with_sparkline(config: dict, state: dict | None = None, clear_p2: bool = False) -> tuple[str, object]:
+    fresh_state = _reload_fresh_state(state)
     items = alert_router.pop_p2_batch(clear=clear_p2)
-    eq = float((state or {}).get("equity", (config.get("risk") or {}).get("initial_capital", 50.0)))
-    ds = float((state or {}).get("day_start_equity", eq))
+    eq = float(fresh_state.get("equity", (config.get("risk") or {}).get("initial_capital", 50.0)))
+    ds = float(fresh_state.get("day_start_equity", eq))
     pnl = eq - ds
-    shields = news_sentinel.get_active_shields(state or {})
+    shields = news_sentinel.get_active_shields(fresh_state)
+    sh_detail = f" ({', '.join(html.escape(s['symbol']) for s in shields)})" if shields else ""
     txt = (
         f"📬 <b>P2 Daily Digest</b>\n"
-        f"• Equity: <b>${eq:.2f}</b> | Day P&amp;L: <b>${pnl:+.2f}</b> | Active Shields: <b>{len(shields)}</b>\n\n"
+        f"• Equity: <b>${eq:.2f}</b> | Day P&amp;L: <b>${pnl:+.2f}</b> | Active Shields: <b>{len(shields)}</b>{sh_detail}\n\n"
         f"{alert_router.format_p2_digest_html(items)}"
     )
     buf = charting.render_equity_sparkline(tracker.TRADES_FILE, tracker.SHADOW_FILE)
-    send_photo(buf, caption=txt, state=state)
+    send_photo(buf, caption=txt, state=fresh_state)
     return txt, buf
 
 
@@ -2577,12 +2614,29 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
             send_telegram(info_msg, state=state)
         elif cmd == "/shield":
             sub_s = parts[1].lower() if len(parts) >= 2 else "status"
-            if sub_s == "clear" and len(parts) >= 3:
-                sym_c = normalize_symbol(parts[2])
-                had = news_sentinel.clear_pod_shield(state, sym_c)
-                state_changed = True
-                note = f"✅ Cleared shield on <b>{html.escape(sym_c)}</b>." if had else f"ℹ️ No active shield on <b>{html.escape(sym_c)}</b>."
-                send_telegram(_shield_status_view(state, notice=note), state=state)
+            fresh_sh_st = _reload_fresh_state(state)
+            if sub_s == "clear":
+                if len(parts) < 3:
+                    send_telegram("Usage: <code>/shield clear &lt;SYM&gt;</code> or <code>/shield clear ALL</code>", state=state)
+                    continue
+                target_raw = parts[2].strip()
+                if target_raw.upper() == "ALL":
+                    cleared_syms = news_sentinel.clear_all_shields(fresh_sh_st)
+                    state["pair_states"] = fresh_sh_st.get("pair_states", {})
+                    state_changed = True
+                    note = (
+                        f"✅ Cleared shields on: <code>{html.escape(', '.join(cleared_syms))}</code>."
+                        if cleared_syms
+                        else "ℹ️ No active shields to clear."
+                    )
+                    send_telegram(_shield_status_view(fresh_sh_st, notice=note), state=state)
+                else:
+                    sym_c = normalize_symbol(target_raw)
+                    had = news_sentinel.clear_pod_shield(fresh_sh_st, sym_c)
+                    state["pair_states"] = fresh_sh_st.get("pair_states", {})
+                    state_changed = True
+                    note = f"✅ Cleared shield on <b>{html.escape(sym_c)}</b>." if had else f"ℹ️ No active shield on <b>{html.escape(sym_c)}</b>."
+                    send_telegram(_shield_status_view(fresh_sh_st, notice=note), state=state)
             elif sub_s == "set" and len(parts) >= 4:
                 sym_s = normalize_symbol(parts[2])
                 try:
@@ -2590,11 +2644,12 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                 except ValueError:
                     send_telegram("❌ Usage: /shield set &lt;SYMBOL&gt; &lt;MINUTES 1..180&gt;", state=state)
                     continue
-                res_sh = news_sentinel.set_pod_shield(state, sym_s, mins_s, reason="Manual /shield override")
+                res_sh = news_sentinel.set_pod_shield(fresh_sh_st, sym_s, mins_s, reason="Manual /shield override")
+                state["pair_states"] = fresh_sh_st.get("pair_states", {})
                 state_changed = True
-                send_telegram(_shield_status_view(state, notice=f"🛡️ Set <b>{res_sh['shield_minutes']}m</b> shield on <b>{html.escape(sym_s)}</b>."), state=state)
+                send_telegram(_shield_status_view(fresh_sh_st, notice=f"🛡️ Set <b>{res_sh['shield_minutes']}m</b> shield on <b>{html.escape(sym_s)}</b>."), state=state)
             else:
-                send_telegram(_shield_status_view(state), state=state)
+                send_telegram(_shield_status_view(fresh_sh_st), state=state)
         elif cmd == "/digest":
             _send_digest_with_sparkline(config, state=state, clear_p2=False)
         elif cmd == "/hygiene":

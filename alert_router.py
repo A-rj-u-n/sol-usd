@@ -113,11 +113,12 @@ def route_alert(
 def format_p2_digest_html(items: list[dict[str, Any]], max_items: int = 12) -> str:
     if not items:
         return "<i>No batched P2 events since last digest.</i>"
+    import ai_analyst
     lines = [f"<b>Batched P2 Events ({len(items)}):</b>"]
     for it in items[-max_items:]:
         ts_s = html.escape(str(it.get("ts_utc") or ""))
         cat = html.escape(str(it.get("category") or "info"))
-        txt = html.escape(str(it.get("text") or "").replace("\n", " ")[:140])
+        txt = html.escape(ai_analyst.trim_summary(str(it.get("text") or ""), 140))
         lines.append(f"• <code>{ts_s}</code> [<code>{cat}</code>] {txt}")
     if len(items) > max_items:
         lines.append(f"• <i>…and {len(items) - max_items} earlier event(s)</i>")
