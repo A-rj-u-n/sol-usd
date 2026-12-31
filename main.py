@@ -20,6 +20,7 @@ import drift_auditor
 import ephemeral_engine
 import execution
 import ghost_tracker
+import hive_mind
 import indicators
 import intel_feed
 import market_specs
@@ -33,6 +34,7 @@ import telegram_bot
 import tracker
 import vlm_jury
 import vm_hygiene
+import whale_whisperer
 import ws_bus
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -200,6 +202,9 @@ def load_state(
         "last_scanned_bar_ts": {}, "pair_states": {}, "pair_regimes": {},
         "sentinel_cooldowns": {},
         "open_ghosts": [],
+        "whale_telemetry": {},
+        "whale_cooldowns": {},
+        "hive_matrix": {},
         "_pair_state_migrated": False,
     }
     st = load_json(STATE_FILE, defaults)
@@ -806,6 +811,35 @@ def run_once(now_utc=None) -> None:
             "er4": round(cur_er4, 2),
         }
 
+        # Phase 4A Whale Whisperer (fail-open) + Phase 4B Hive Mind Regime Matrix
+        whale_res = {"oi_delta_pct": 0.0, "funding_rate": 0.0, "funding_z": 0.0, "flags": [], "should_alert_p1": False, "message": ""}
+        hive_res = {"regime": "NORMAL", "risk_mult": 1.0}
+        try:
+            w_cfg = whale_whisperer.get_whale_cfg(pair_cfg)
+            micro = whale_whisperer.fetch_bingx_microstructure(symbol, timeout_sec=w_cfg["timeout_sec"]) if w_cfg["enabled"] else None
+            bar_rng = float(df_15m["high"].iloc[-1]) - float(df_15m["low"].iloc[-1])
+            bar_atr = float(indicators.atr(df_15m, 14).iloc[-1]) if len(df_15m) >= 15 else 0.0
+            if math.isnan(bar_atr):
+                bar_atr = 0.0
+            whale_res = whale_whisperer.evaluate_whale_signals(
+                state, symbol, bar_rng, bar_atr, micro, pair_cfg, now_ts=now_dt.timestamp(), bot_state_path=STATE_FILE
+            )
+            if whale_res.get("should_alert_p1") and whale_res.get("message"):
+                alert_router.route_alert(
+                    "P1",
+                    f"🐋 {html.escape(whale_res['message'])}",
+                    category="whale_whisperer",
+                    dedupe_key=f"whale:{symbol}",
+                    send_fn=telegram_bot.send_telegram,
+                    state=state,
+                    cfg=config,
+                )
+            fr_vote = float((micro or {}).get("funding_rate") if (micro or {}).get("funding_rate") is not None else whale_res.get("funding_rate", 0.0))
+            hive_mind.update_pod_vote(state, symbol, int(ctx1.get("dir", 0)), cur_regime, fr_vote, now_ts=now_dt.timestamp(), bot_state_path=STATE_FILE)
+            hive_res = hive_mind.compute_hive_regime(state, config, now_ts=now_dt.timestamp())
+        except Exception:
+            pass
+
         if chop_mode != "off" and cur_regime != prev_regime and not is_shadow_pair:
             telegram_bot.send_telegram(
                 f"🧭 <b>4H REGIME SHIFT — {symbol}</b>\n"
@@ -932,6 +966,10 @@ def run_once(now_utc=None) -> None:
         ctx["regime_state"] = cur_regime
         ctx["adx4"] = round(cur_adx4, 1)
         ctx["er4"] = round(cur_er4, 2)
+        ctx["oi_delta"] = whale_res.get("oi_delta_pct", 0.0)
+        ctx["funding_z"] = whale_res.get("funding_z", 0.0)
+        ctx["funding_rate"] = whale_res.get("funding_rate", 0.0)
+        ctx["hive_regime"] = hive_res.get("regime", "NORMAL")
         pair_state["last_context"] = ctx
         _sync_primary_state(state, pair_state, symbol, primary_symbol)
         save_json(STATE_FILE, state)
@@ -1070,6 +1108,8 @@ def run_once(now_utc=None) -> None:
             dna_idx = analog_search.load_or_build_index(symbol, pair_tf)
             if dna_idx is not None:
                 cur_dna_feats = analog_search.compute_bar_features(df_15m, df_4h=(df_4h if pair_tf != "4h" else None), tf=pair_tf)
+                cur_dna_feats["oi_delta"] = float(whale_res.get("oi_delta_pct", 0.0) or 0.0)
+                cur_dna_feats["funding_z"] = float(whale_res.get("funding_z", 0.0) or 0.0)
                 dna_res = analog_search.query_analogs(dna_idx, cur_dna_feats, sig["side"], top_k=10, min_gap_bars=24)
                 if dna_res.get("count", 0) > 0:
                     ctx["dna_win_rate"] = dna_res["win_rate"]
@@ -1102,6 +1142,7 @@ def run_once(now_utc=None) -> None:
             ctx["trap_verdict"] = pros_res.get("verdict", "")
             sig["trap_score"] = pros_res.get("trap_score", 0)
             sig["trap_verdict"] = pros_res.get("verdict", "")
+            sig["hive_regime"] = hive_res.get("regime", "NORMAL")
         except Exception:
             pass
 

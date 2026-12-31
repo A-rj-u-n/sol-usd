@@ -24,6 +24,7 @@ import drift_auditor
 import ephemeral_engine
 import execution
 import ghost_tracker
+import hive_mind
 import intel_feed
 import market_specs
 import news_sentinel
@@ -172,6 +173,7 @@ BOT_COMMANDS = [
     {"command": "ask", "description": "Read-only Ops Copilot (/ask <question>)"},
     {"command": "audit", "description": "Drift & autopsy auditor (/audit [SYMBOL])"},
     {"command": "dna", "description": "Historical analog DNA match (/dna <SYM> [LONG|SHORT] | refresh)"},
+    {"command": "hive", "description": "Cross-pod Hive Mind regime matrix & whale alerts"},
     {"command": "shield", "description": "Per-pod News Shields (/shield [status|clear|set])"},
     {"command": "digest", "description": "Daily P2 digest & multi-pod equity sparkline"},
     {"command": "hygiene", "description": "Run 1GB VM cache/buffer hygiene & disk stats"},
@@ -662,11 +664,13 @@ def _status_view(config: dict, state: dict, symbol: str | None = None) -> tuple[
         shields.append(f"🛡️ {html.escape(sh['symbol'])} ({sh['mins_left']}m)")
     shield_str = " | ".join(shields) if shields else "Clear"
 
+    hive_info = hive_mind.compute_hive_regime(state, config)
+    hive_lbl = html.escape(str(hive_info.get("regime", "NORMAL")))
     lines = [
         f"🤖 <b>SOL-MTF v7.4:</b> {'⏸ PAUSED' if paused else '✅ ACTIVE'} • <b>{_exec_badge(config)}</b>",
         f"💼 <b>Equity:</b> <b>${eq:.2f}</b> | <b>Day:</b> <b>${day_pnl:+.2f}</b> ({day_pct:+.2f}%) | <b>Lock:</b> {'🔒' if day_locked else '✅'}",
         f"📦 <b>Positions:</b> <b>{len(open_ex)}/{max_pos}</b> | <b>Active Risk:</b> <b>{active_risk_pct:.1f}%/{max_port_risk:.1f}%</b>",
-        f"🧠 <b>AI Gov:</b> <code>{gov_lbl}</code> | <b>Radar:</b> <code>{anom_lbl}</code> | <b>Shields:</b> {shield_str}",
+        f"🧠 <b>AI Gov:</b> <code>{gov_lbl}</code> | <b>Radar:</b> <code>{anom_lbl}</code> | <b>Hive:</b> <code>{hive_lbl}</code> | <b>Shields:</b> {shield_str}",
         "",
         "<b>Configured Pairs:</b>",
     ]
@@ -2625,6 +2629,9 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
             sym_arg = parts[1] if len(parts) >= 2 else None
             _, info_msg = start_drift_audit_worker(config, symbol=sym_arg, state=state)
             send_telegram(info_msg, state=state)
+        elif cmd == "/hive":
+            fresh_hv = _reload_fresh_state(state)
+            send_telegram(hive_mind.format_hive_html(fresh_hv, config), state=state)
         elif cmd == "/dna":
             sub_d = parts[1].lower() if len(parts) >= 2 else ""
             if sub_d == "refresh":
@@ -2999,6 +3006,7 @@ def process_commands(config: dict, state: dict) -> tuple[bool, bool]:
                     "• <code>/ask &lt;question&gt;</code> — Read-only AI Ops Copilot",
                     "• <code>/audit [sym]</code> — Read-only Drift &amp; Autopsy Auditor",
                     "• <code>/dna &lt;sym&gt; [LONG|SHORT] | /dna refresh</code> — Historical analog DNA match",
+                    "• <code>/hive</code> — Cross-pod Hive Mind regime matrix &amp; whale alerts",
                     "• <code>/shield [status|clear &lt;sym&gt;|set &lt;sym&gt; &lt;min&gt;]</code> — Manage News Sentinel Shields",
                     "• <code>/digest</code> — P2 Daily Digest &amp; multi-pod equity sparkline",
                     "• <code>/hygiene</code> — Run 1GB VM cache/buffer hygiene &amp; disk stats",

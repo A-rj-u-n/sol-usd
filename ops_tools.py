@@ -20,6 +20,7 @@ import ai_analyst
 import analog_search
 import ephemeral_engine
 import ghost_tracker
+import hive_mind
 import news_sentinel
 import ops_copilot
 import state_io
@@ -113,6 +114,20 @@ def get_retired_pods(retired_path: str | None = None) -> dict[str, Any]:
     return {"retired_pods": compact, "count": len(compact)}
 
 
+def get_hive_regime(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    st = state_io.load_state()
+    return hive_mind.compute_hive_regime(st, cfg)
+
+
+def get_whale_signals(symbol: str | None = None) -> dict[str, Any]:
+    st = state_io.load_state()
+    latest = st.get("whale_latest") or {}
+    if symbol:
+        sym_u = str(symbol).upper().strip()
+        return {"symbol": sym_u, "data": latest.get(sym_u)}
+    return {"signals": latest, "count": len(latest)}
+
+
 TOOL_REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
     "get_live_status": get_live_status,
     "get_active_shields": get_active_shields,
@@ -120,6 +135,8 @@ TOOL_REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
     "get_recent_trades": get_recent_trades,
     "get_dna_snapshot": get_dna_snapshot,
     "get_retired_pods": get_retired_pods,
+    "get_hive_regime": get_hive_regime,
+    "get_whale_signals": get_whale_signals,
 }
 
 

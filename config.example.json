@@ -237,5 +237,22 @@
     "vlm_jury_enabled": true,
     "vlm_timeout_sec": 10,
     "ask_max_tool_rounds": 3
+  },
+  "whale_whisperer": {
+    "enabled": true,
+    "oi_spike_pct": 4.0,
+    "price_compression_atr": 0.8,
+    "extreme_funding_rate": 0.0005,
+    "funding_evader_mins": 15,
+    "alert_cooldown_minutes": 180,
+    "webhook_url": "",
+    "timeout_sec": 5
+  },
+  "hive_mind": {
+    "enabled": true,
+    "mode": "SHADOW",
+    "consensus_threshold": 0.75,
+    "min_active_pods": 3,
+    "stale_pod_minutes": 90
   }
 }
