@@ -254,5 +254,11 @@
     "consensus_threshold": 0.75,
     "min_active_pods": 3,
     "stale_pod_minutes": 90
+  },
+  "mutation_lab": {
+    "enabled": true,
+    "split_ratio": 0.7,
+    "min_oos_trades": 10,
+    "out_dir": ".cache/mutations"
   }
 }

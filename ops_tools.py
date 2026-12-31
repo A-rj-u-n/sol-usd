@@ -175,6 +175,9 @@ def run_tool_calling_ask(
             "role": "system",
             "content": (
                 f"Read-only trading bot ops copilot. Available tools: [{tools_desc}]. "
+                "Never tell the user to run a tool themselves. If the user's question requires multiple tools "
+                "(e.g., shields AND open positions), call all needed tools within your tool-call budget before "
+                "writing your final answer. "
                 'Reply with JSON: {"tool_call": {"name": "...", "args": {...}}} OR {"answer": "..."}.'
             ),
         },
