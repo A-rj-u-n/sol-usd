@@ -28,6 +28,8 @@ import numpy as np
 import pandas as pd
 
 import analog_search
+import mimir_ood
+import mimir_router
 import ml_scorer
 import ml_trainer
 import state_io
@@ -407,7 +409,7 @@ def compute_scorecard(
 
 def compute_ghost_regret_audit(candidates: list[dict[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for tier in ("FULL_RISK", "HALF_RISK", "VETO"):
+    for tier in ("FULL_RISK", "HALF_RISK", "ABSTAIN", "VETO"):
         grp = [float(t["net_r"]) for t in candidates if t.get("decision") == tier]
         out[tier] = {
             "count": len(grp),
@@ -760,15 +762,23 @@ def _collect_cohort_candidates(
                 row_vec = np.concatenate(parts)
                 f_dict = {fn: float(row_vec[j]) for j, fn in enumerate(base_fnames)}
                 prob = _score_model_artifact(model_art, f_dict)
+                ood_res = mimir_ood.evaluate_ood(f_dict, list(model_art["feature_names"]), model_art.get("ood_profile"))
                 risk_pct = sl_dist / float(tr["entry_raw"])
                 dec, s_mult, ev_r = _tier_and_mult(
                     prob, veto_thr=veto_thr, full_thr=full_thr, art=model_art, risk_pct=risk_pct
                 )
                 tr["symbol"] = sym
                 tr["cohort"] = cohort_name
+                tr["specialist_id"] = cohort_name
                 tr["strategy_id"] = strat_name
                 tr["mimir_prob"] = round(prob, 4)
                 tr["expected_net_r"] = round(ev_r, 4) if ev_r is not None else None
+                tr["ood_status"] = ood_res["ood_status"]
+                tr["ood_score"] = ood_res["ood_score"]
+                tr["ood_caution"] = ood_res["ood_caution"]
+                tr["ood_abstain"] = ood_res["ood_abstain"]
+                tr["atr_14_to_100_ratio"] = f_dict.get("atr_14_to_100_ratio")
+                tr["basket_funding_dispersion"] = f_dict.get("basket_funding_dispersion")
                 tr["decision"] = dec
                 tr["size_mult"] = s_mult
                 all_cands.append(tr)
@@ -781,19 +791,48 @@ def _summarize_window(
     start_ms: int,
     end_ms: int,
     max_concurrent: int,
+    router_mode: str = "legacy_fifo",
+    max_same_side: int = 2,
+    half_risk_min_ev: float = mimir_router.DEFAULT_HALF_RISK_MIN_EV,
+    full_risk_min_ev: float = mimir_router.DEFAULT_FULL_RISK_MIN_EV,
+    full_risk_only: bool = False,
+    enable_ood: bool = False,
+    enable_edge_decay: bool = False,
+    enable_macro_breaker: bool = False,
 ) -> dict[str, Any]:
     win_cands = [t for t in candidates if start_ms <= int(t["ts_open_ms"]) <= end_ms]
     base_tr = run_portfolio_simulation(win_cands, max_concurrent=max_concurrent, use_mimir=False)
-    filt_tr = run_portfolio_simulation(win_cands, max_concurrent=max_concurrent, use_mimir=True)
-    vetoed_n = sum(1 for t in win_cands if t.get("decision") == "VETO")
+    transitions: list[dict[str, Any]] = []
+    if str(router_mode).lower() == "ev_priority":
+        filt_tr, eval_cands, transitions = mimir_router.route_candidates(
+            win_cands,
+            max_concurrent=max_concurrent,
+            max_same_side=max_same_side,
+            half_risk_min_ev=half_risk_min_ev,
+            full_risk_min_ev=full_risk_min_ev,
+            full_risk_only=full_risk_only,
+            enable_ood=enable_ood,
+            enable_edge_decay=enable_edge_decay,
+            enable_macro_breaker=enable_macro_breaker,
+        )
+    else:
+        filt_tr = run_portfolio_simulation(win_cands, max_concurrent=max_concurrent, use_mimir=True)
+        eval_cands = win_cands
+
+    vetoed_n = sum(1 for t in eval_cands if t.get("decision") in ("VETO", "ABSTAIN"))
+    ood_abstain_n = sum(1 for t in eval_cands if t.get("ood_abstain") and t.get("decision") == "ABSTAIN")
+    macro_abstain_n = sum(1 for t in eval_cands if t.get("macro_shock_phase") == "SHOCK_ACTIVE" and t.get("decision") == "ABSTAIN")
     return {
         "status": "evaluated",
         "start_utc": _ms_to_iso(start_ms),
         "end_utc": _ms_to_iso(end_ms),
-        "n_candidates": len(win_cands),
-        "baseline": compute_scorecard(base_tr, total_candidates=len(win_cands), vetoed_count=0),
-        "filtered": compute_scorecard(filt_tr, total_candidates=len(win_cands), vetoed_count=vetoed_n),
-        "ghost_regret": compute_ghost_regret_audit(win_cands),
+        "n_candidates": len(eval_cands),
+        "ood_abstain_count": int(ood_abstain_n),
+        "macro_abstain_count": int(macro_abstain_n),
+        "edge_decay_transitions": transitions,
+        "baseline": compute_scorecard(base_tr, total_candidates=len(eval_cands), vetoed_count=0),
+        "filtered": compute_scorecard(filt_tr, total_candidates=len(eval_cands), vetoed_count=vetoed_n),
+        "ghost_regret": compute_ghost_regret_audit(eval_cands),
     }
 
 
@@ -820,6 +859,14 @@ def run_causal_replay(
     bundle_id: str = "mimir_v25_replay",
     reports_dir: str = ".cache/reports",
     oot_start_ms: int | None = None,
+    router_mode: str = "legacy_fifo",
+    max_same_side: int = 2,
+    half_risk_min_ev: float = mimir_router.DEFAULT_HALF_RISK_MIN_EV,
+    full_risk_min_ev: float = mimir_router.DEFAULT_FULL_RISK_MIN_EV,
+    full_risk_only: bool = False,
+    enable_ood: bool = False,
+    enable_edge_decay: bool = False,
+    enable_macro_breaker: bool = False,
 ) -> dict[str, Any]:
     """Runs full causal replay across cohorts, unseen OOT, pinned 2026 slices, and auto extremes."""
     cohort_cands: dict[str, list[dict[str, Any]]] = {}
@@ -869,17 +916,28 @@ def run_causal_replay(
     if not oot_cands:
         oot_cands = [t for t in combined if int(t["ts_open_ms"]) >= eff_oot_ms]
 
+    win_kw = {
+        "router_mode": router_mode,
+        "max_same_side": max_same_side,
+        "half_risk_min_ev": half_risk_min_ev,
+        "full_risk_min_ev": full_risk_min_ev,
+        "full_risk_only": full_risk_only,
+        "enable_ood": enable_ood,
+        "enable_edge_decay": enable_edge_decay,
+        "enable_macro_breaker": enable_macro_breaker,
+    }
+
     # Per-cohort + combined full & unseen OOT scorecards
     per_cohort_summary: dict[str, Any] = {}
     for c_name, c_list in cohort_cands.items():
         c_oot = [t for t in c_list if int(t["ts_open_ms"]) >= eff_oot_ms and (not holdout_union or str(t["symbol"]).upper() in holdout_union)]
         per_cohort_summary[c_name] = {
-            "full": _summarize_window(c_list, data_min_ms, data_max_ms, max_concurrent=max_concurrent),
-            "unseen_oot": _summarize_window(c_oot, eff_oot_ms, data_max_ms, max_concurrent=max_concurrent),
+            "full": _summarize_window(c_list, data_min_ms, data_max_ms, max_concurrent=max_concurrent, **win_kw),
+            "unseen_oot": _summarize_window(c_oot, eff_oot_ms, data_max_ms, max_concurrent=max_concurrent, **win_kw),
         }
 
-    comb_full = _summarize_window(combined, data_min_ms, data_max_ms, max_concurrent=max_concurrent)
-    comb_oot = _summarize_window(oot_cands, eff_oot_ms, data_max_ms, max_concurrent=max_concurrent)
+    comb_full = _summarize_window(combined, data_min_ms, data_max_ms, max_concurrent=max_concurrent, **win_kw)
+    comb_oot = _summarize_window(oot_cands, eff_oot_ms, data_max_ms, max_concurrent=max_concurrent, **win_kw)
 
     # Pinned 2026 stress slices
     pinned_results: dict[str, dict[str, Any]] = {}
@@ -893,14 +951,14 @@ def run_causal_replay(
                 "end_utc": e_iso,
             }
         else:
-            pinned_results[name] = _summarize_window(combined, s_ms, e_ms, max_concurrent=max_concurrent)
+            pinned_results[name] = _summarize_window(combined, s_ms, e_ms, max_concurrent=max_concurrent, **win_kw)
 
     # Auto-discovered 7-day rolling extreme windows
     df_btc_15m = ml_trainer._find_largest_kline_csv(klines_dir, "BTC-USDT", tf)
     df_btc_fund = ml_trainer._load_funding_csv(funding_dir, "BTC-USDT")
     auto_results: dict[str, dict[str, Any]] = {}
     for w in discover_extreme_windows(df_btc_15m, df_btc_fund, window_days=7):
-        auto_results[w["name"]] = _summarize_window(combined, int(w["start_ms"]), int(w["end_ms"]), max_concurrent=max_concurrent)
+        auto_results[w["name"]] = _summarize_window(combined, int(w["start_ms"]), int(w["end_ms"]), max_concurrent=max_concurrent, **win_kw)
 
     min_oot_trades = 30 if len(cohort_models) > 1 else 15
     gate = evaluate_replay_gate(
@@ -910,9 +968,13 @@ def run_causal_replay(
         pinned_slice_results=pinned_results,
         min_oot_trades=min_oot_trades,
     )
+    gate["router_mode"] = str(router_mode)
+    gate["active_specialists"] = sorted(cohort_models.keys())
 
     report = {
         "bundle_id": str(bundle_id),
+        "router_mode": str(router_mode),
+        "active_specialists": sorted(cohort_models.keys()),
         "generated_ts_utc": _ms_to_iso(int(datetime.now(timezone.utc).timestamp() * 1000)),
         "data_range_utc": [_ms_to_iso(data_min_ms), _ms_to_iso(data_max_ms)],
         "oot_start_utc": _ms_to_iso(eff_oot_ms),
@@ -971,7 +1033,14 @@ def print_replay_summary(report: dict[str, Any]) -> None:
     print(
         f"\nGhost Regret (OOT): FULL={gr['FULL_RISK']['avg_net_r']:+.3f}R (n={gr['FULL_RISK']['count']}) | "
         f"HALF={gr['HALF_RISK']['avg_net_r']:+.3f}R (n={gr['HALF_RISK']['count']}) | "
+        f"ABSTAIN={gr['ABSTAIN']['avg_net_r']:+.3f}R (n={gr['ABSTAIN']['count']}) | "
         f"VETO={gr['VETO']['avg_net_r']:+.3f}R (n={gr['VETO']['count']}) | monotonic={gr['monotonic_ok']}"
+    )
+    print(
+        f"Router: {report.get('router_mode', 'legacy_fifo')} | Active specialists: {report.get('active_specialists', [])} | "
+        f"OOD abstains={report['combined_unseen_oot'].get('ood_abstain_count', 0)} | "
+        f"Macro abstains={report['combined_unseen_oot'].get('macro_abstain_count', 0)} | "
+        f"Health transitions={len(report['combined_unseen_oot'].get('edge_decay_transitions', []))}"
     )
     gate = report["replay_gate"]
     print(f"REPLAY GATE: passed={gate['replay_gate_passed']} | ceiling={gate['recommended_mode_ceiling']} | checks={gate['checks']}")
@@ -979,21 +1048,29 @@ def print_replay_summary(report: dict[str, Any]) -> None:
 
 
 def _build_cli() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Mimir Phase 2B — Pinned Causal Replay Stress-Test Engine")
-    p.add_argument("--donchian-model", default=".cache/models/mimir_v25_donchian.json")
-    p.add_argument("--pullback-model", default=".cache/models/mimir_v25_v61_ifvg.json")
-    p.add_argument("--donchian-1h-model", default=None, help="Optional 1h trend specialist model JSON")
+    p = argparse.ArgumentParser(description="Mimir Phase 2B / Phase 3 — Pinned Causal Replay & EV-Priority MoE Engine")
+    p.add_argument("--donchian-model", default=None, help="Optional 15m donchian_trend specialist model JSON")
+    p.add_argument("--pullback-model", default=None, help="Optional 15m v6.1,early_ifvg specialist model JSON")
+    p.add_argument("--donchian-1h-model", default=None, help="Optional 1h donchian_trend specialist model JSON")
     p.add_argument("--klines-dir", default=".cache/klines")
     p.add_argument("--funding-dir", default=".cache/funding")
     p.add_argument("--derivatives-dir", default=".cache/derivatives")
     p.add_argument("--symbols", default=None, help="Optional comma-separated symbols")
     p.add_argument("--tf", default="15m")
     p.add_argument("--max-concurrent", type=int, default=3)
+    p.add_argument("--max-same-side", type=int, default=2)
+    p.add_argument("--router-mode", default="legacy_fifo", choices=("legacy_fifo", "ev_priority"))
+    p.add_argument("--half-risk-min-ev", type=float, default=mimir_router.DEFAULT_HALF_RISK_MIN_EV)
+    p.add_argument("--full-risk-min-ev", type=float, default=mimir_router.DEFAULT_FULL_RISK_MIN_EV)
+    p.add_argument("--full-risk-only", action="store_true", help="Set half_risk_min_ev = full_risk_min_ev")
+    p.add_argument("--enable-ood", action="store_true")
+    p.add_argument("--enable-edge-decay", action="store_true")
+    p.add_argument("--enable-macro-breaker", action="store_true")
     p.add_argument("--taker-fee-bps", type=float, default=DEFAULT_TAKER_FEE_BPS)
     p.add_argument("--base-slip-bps", type=float, default=DEFAULT_BASE_SLIP_BPS)
     p.add_argument("--veto-threshold", type=float, default=DEFAULT_VETO_THRESHOLD)
     p.add_argument("--full-risk-threshold", type=float, default=DEFAULT_FULL_RISK_THRESHOLD)
-    p.add_argument("--bundle-id", default="mimir_v25_phase2b")
+    p.add_argument("--bundle-id", default="mimir_v30_phase3")
     p.add_argument("--reports-dir", default=".cache/reports")
     return p
 
@@ -1002,14 +1079,20 @@ if __name__ == "__main__":
     args = _build_cli().parse_args()
     syms = [s.strip().upper() for s in args.symbols.split(",") if s.strip()] if args.symbols else None
     models: dict[str, tuple[str, list[str]]] = {}
-    if args.donchian_model and os.path.isfile(args.donchian_model):
-        models["donchian_trend"] = (args.donchian_model, ["donchian_trend"])
-    if args.pullback_model and os.path.isfile(args.pullback_model):
-        models["pullback"] = (args.pullback_model, ["v6.1", "early_ifvg"])
-    if args.donchian_1h_model and os.path.isfile(args.donchian_1h_model):
+    if args.donchian_model:
+        if not os.path.isfile(args.donchian_model):
+            raise SystemExit(f"Model not found: {args.donchian_model}")
+        models["donchian_15m"] = (args.donchian_model, ["donchian_trend"])
+    if args.pullback_model:
+        if not os.path.isfile(args.pullback_model):
+            raise SystemExit(f"Model not found: {args.pullback_model}")
+        models["pullback_15m"] = (args.pullback_model, ["v6.1", "early_ifvg"])
+    if args.donchian_1h_model:
+        if not os.path.isfile(args.donchian_1h_model):
+            raise SystemExit(f"Model not found: {args.donchian_1h_model}")
         models["donchian_1h"] = (args.donchian_1h_model, ["donchian_trend"])
     if not models:
-        raise SystemExit("No model JSON files found.")
+        raise SystemExit("At least one specialist model flag (--donchian-model, --pullback-model, --donchian-1h-model) is required.")
 
     rep = run_causal_replay(
         cohort_models=models,
@@ -1025,5 +1108,13 @@ if __name__ == "__main__":
         full_risk_threshold=args.full_risk_threshold,
         bundle_id=args.bundle_id,
         reports_dir=args.reports_dir,
+        router_mode=args.router_mode,
+        max_same_side=args.max_same_side,
+        half_risk_min_ev=args.half_risk_min_ev,
+        full_risk_min_ev=args.full_risk_min_ev,
+        full_risk_only=bool(args.full_risk_only),
+        enable_ood=bool(args.enable_ood),
+        enable_edge_decay=bool(args.enable_edge_decay),
+        enable_macro_breaker=bool(args.enable_macro_breaker),
     )
     print_replay_summary(rep)

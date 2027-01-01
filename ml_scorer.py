@@ -1074,6 +1074,8 @@ def _align_features(features_dict: dict[str, Any], feature_names: list[str], pre
     fallback = np.nan if preserve_nan else 0.0
     vec = np.full(len(feature_names), fallback, dtype=np.float64)
     for i, name in enumerate(feature_names):
+        if str(name).startswith("_"):
+            continue
         raw = features_dict.get(name, fallback) if isinstance(features_dict, dict) else fallback
         if raw is None:
             vec[i] = fallback
@@ -1303,11 +1305,41 @@ def score_setup(
                 active_mult = 1.0
 
         risk_mult = 1.0 if eff_mode == "SHADOW" else active_mult
+        # Phase 3 OOD uncertainty & abstention gate (fail-open if artifact lacks ood_profile)
+        ood_res = {
+            "ood_status": "NO_PROFILE",
+            "ood_score": 0.0,
+            "ood_caution": False,
+            "ood_abstain": False,
+            "ood_reasons": [],
+        }
+        try:
+            import mimir_ood
+
+            ood_res = mimir_ood.evaluate_ood(x, f_names, art.get("ood_profile"))
+            if ood_res.get("ood_abstain"):
+                tier = "ABSTAIN"
+                active_mult = 0.0
+                risk_mult = 1.0 if eff_mode == "SHADOW" else 0.0
+            elif ood_res.get("ood_caution"):
+                active_mult = min(active_mult, 0.5)
+                if tier == "FULL_RISK":
+                    tier = "HALF_RISK"
+                if eff_mode != "SHADOW":
+                    risk_mult = min(risk_mult, 0.5)
+        except Exception:
+            pass
+
         return {
             "ml_prob": round(prob, 4),
             "ml_tier": tier,
             "risk_mult": risk_mult,
             "expected_net_r": round(expected_net_r, 4) if expected_net_r is not None else None,
+            "ood_status": ood_res.get("ood_status", "NO_PROFILE"),
+            "ood_score": float(ood_res.get("ood_score", 0.0)),
+            "ood_caution": bool(ood_res.get("ood_caution", False)),
+            "ood_abstain": bool(ood_res.get("ood_abstain", False)),
+            "ood_reasons": list(ood_res.get("ood_reasons") or []),
             "mode": eff_mode,
             "model_name": m_name,
             "model_version": m_ver,

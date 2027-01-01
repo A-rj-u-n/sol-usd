@@ -434,6 +434,70 @@ def get_audit_summary(
         return summary
 
 
+def get_phase3_audit_summary(
+    db_path: str,
+    lookback_days: int = 30,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Reads optional Phase 3 metadata from `features_json['_mimir_v3']` without altering schema."""
+    days = max(1, int(lookback_days))
+    ref_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    cutoff_ms = ref_ms - days * 86_400_000
+    out: dict[str, Any] = {
+        "n_events": 0,
+        "ood_abstain_count": 0,
+        "avg_ood_score": 0.0,
+        "avg_expected_net_r": 0.0,
+        "specialists": {},
+    }
+    if not db_path or not os.path.exists(db_path):
+        return out
+    try:
+        conn = _connect(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT decision, is_ghost, realized_r, features_json FROM mimir_events WHERE ts_open_ms >= ?",
+                (cutoff_ms,),
+            ).fetchall()
+        finally:
+            conn.close()
+        ood_vals: list[float] = []
+        ev_vals: list[float] = []
+        specs: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            try:
+                fj = json.loads(r["features_json"] or "{}")
+            except Exception:
+                continue
+            v3 = fj.get("_mimir_v3") if isinstance(fj, dict) else None
+            if not isinstance(v3, dict):
+                continue
+            out["n_events"] += 1
+            if str(r["decision"] or "").upper() == "ABSTAIN" and str(v3.get("ood_status") or "") == "ABSTAIN":
+                out["ood_abstain_count"] += 1
+            os_val = _opt_float(v3.get("ood_score"))
+            if os_val is not None:
+                ood_vals.append(os_val)
+            ev_val = _opt_float(v3.get("expected_net_r"))
+            if ev_val is not None:
+                ev_vals.append(ev_val)
+            sp = str(v3.get("specialist_id") or "")
+            if sp:
+                entry = specs.setdefault(sp, {"count": 0, "last_health_status": "ACTIVE", "last_health_mult": 1.0})
+                entry["count"] += 1
+                if v3.get("health_status"):
+                    entry["last_health_status"] = str(v3["health_status"])
+                hm = _opt_float(v3.get("health_mult"))
+                if hm is not None:
+                    entry["last_health_mult"] = hm
+        out["avg_ood_score"] = round(sum(ood_vals) / len(ood_vals), 3) if ood_vals else 0.0
+        out["avg_expected_net_r"] = round(sum(ev_vals) / len(ev_vals), 4) if ev_vals else 0.0
+        out["specialists"] = specs
+    except Exception as exc:
+        print(f"[MIMIR TELEMETRY WARN] get_phase3_audit_summary failed (fail-open): {exc}")
+    return out
+
+
 def format_telemetry_audit_html(summary: dict[str, Any]) -> str:
     """Renders compact Telegram HTML block for `/audit`."""
     days = int(summary.get("lookback_days", 30))

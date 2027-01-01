@@ -288,6 +288,53 @@ def validate_and_promote_staging(
     if ceil not in VALID_MODES:
         return _reject_staging(staging_dir, f"invalid_mode_ceiling: {manifest.get('mode_ceiling')!r}", bundle_id)
 
+    # Support multi-specialist v3.0 bundles (`specialists` dict) AND legacy single-schema `cohorts` bundles
+    specialists = manifest.get("specialists")
+    if isinstance(specialists, dict) and specialists:
+        for spec_id, entry in specialists.items():
+            if not isinstance(entry, dict):
+                return _reject_staging(staging_dir, f"invalid_specialist_entry: {spec_id}", bundle_id)
+            rel_file = str(entry.get("file") or "").strip()
+            expected_sha = str(entry.get("sha256") or "").strip().lower()
+            spec_feats = entry.get("feature_names")
+            spec_fsha = str(entry.get("feature_list_sha256") or "").strip()
+            if not rel_file or not expected_sha or not isinstance(spec_feats, list) or not spec_feats or not spec_fsha:
+                return _reject_staging(staging_dir, f"incomplete_specialist_entry: {spec_id}", bundle_id)
+            if compute_feature_list_sha256(spec_feats) != spec_fsha:
+                return _reject_staging(staging_dir, f"feature_list_sha256_mismatch: {spec_id}", bundle_id)
+            try:
+                fpath = _resolve_safe_child(staging_dir, rel_file)
+            except ValueError as exc:
+                return _reject_staging(staging_dir, str(exc), bundle_id)
+            if not os.path.isfile(fpath):
+                return _reject_staging(staging_dir, f"missing_artifact_file: {spec_id}", bundle_id)
+            if compute_sha256_file(fpath).lower() != expected_sha:
+                return _reject_staging(staging_dir, f"sha256_mismatch: {spec_id}", bundle_id)
+            try:
+                raw_score = dummy_infer_fn(fpath, list(spec_feats))
+            except Exception as exc:
+                return _reject_staging(staging_dir, f"dummy_infer_error({spec_id}): {exc}", bundle_id)
+            if isinstance(raw_score, bool):
+                return _reject_staging(staging_dir, f"dummy_infer_bool_output({spec_id})", bundle_id)
+            try:
+                score = float(raw_score)
+            except (TypeError, ValueError):
+                return _reject_staging(staging_dir, f"dummy_infer_non_numeric({spec_id}): {raw_score!r}", bundle_id)
+            if not (math.isfinite(score) and 0.0 <= score <= 1.0):
+                return _reject_staging(staging_dir, f"dummy_infer_out_of_range({spec_id}): {score!r}", bundle_id)
+
+        try:
+            had_active, active_id, rollback_id = _safe_swap_promote(artifacts_root)
+        except Exception as exc:
+            return {"promoted": False, "reason": f"promotion_swap_failed: {exc}", "bundle_id": bundle_id}
+        return {
+            "promoted": True,
+            "bundle_id": active_id,
+            "rollback_bundle_id": rollback_id,
+            "previous_moved_to_rollback": had_active,
+            "manifest": manifest,
+        }
+
     expected_list = list(expected_feature_names)
     expected_hash = compute_feature_list_sha256(expected_list)
     if manifest.get("feature_list_sha256") != expected_hash:
@@ -481,3 +528,123 @@ def resolve_effective_mode(requested_mode: str, manifest: dict[str, Any] | None)
     if isinstance(manifest, dict) and str(manifest.get("mode_ceiling") or "SHADOW").upper().strip() == "ACTIVE":
         return "ACTIVE"
     return "SHADOW"
+
+
+def package_v3_shadow_bundle(
+    bundle_id: str,
+    specialist_specs: dict[str, dict[str, Any]],
+    artifacts_root: str = DEFAULT_ARTIFACTS_ROOT,
+    router_config: dict[str, Any] | None = None,
+    ood_config: dict[str, Any] | None = None,
+    mode_ceiling: str = "SHADOW",
+    verify_promote: bool = False,
+) -> dict[str, Any]:
+    """
+    Packages a multi-specialist v3.0 bundle into `{artifacts_root}/staging/` with
+    per-specialist SHA-256, `feature_list_sha256`, `feature_names`, `router_config`,
+    and `ood_config`. Refuses `mode_ceiling="ACTIVE"` unless all Phase 2A/2B gates pass.
+    """
+    ceil = str(mode_ceiling or "SHADOW").upper().strip()
+    if ceil not in VALID_MODES:
+        raise ValueError(f"Invalid mode_ceiling: {mode_ceiling!r}")
+
+    _, staging_dir, _ = _ensure_bundle_dirs(artifacts_root)
+    _clear_dir(staging_dir)
+
+    spec_entries: dict[str, dict[str, Any]] = {}
+    p2a_flags: list[bool] = []
+    for spec_id, info in specialist_specs.items():
+        src_path = str(info["model_path"])
+        if not os.path.isfile(src_path):
+            raise FileNotFoundError(f"Specialist model not found: {src_path}")
+        dst_name = os.path.basename(src_path)
+        dst_path = os.path.join(staging_dir, dst_name)
+        shutil.copy2(src_path, dst_path)
+        with open(dst_path, "r", encoding="utf-8") as f:
+            art = json.load(f)
+        f_names = list(art["feature_names"])
+        oof_auc = float((art.get("oof_metrics") or {}).get("roc_auc", 0.5))
+        oot_auc = float((art.get("unseen_coin_metrics") or {}).get("roc_auc", 0.5))
+        p2a_flags.append(bool((art.get("promotion_gate") or {}).get("passed") is True))
+        spec_entries[str(spec_id)] = {
+            "file": dst_name,
+            "sha256": compute_sha256_file(dst_path),
+            "feature_names": f_names,
+            "feature_list_sha256": compute_feature_list_sha256(f_names),
+            "strategy_ids": list(info.get("strategy_ids") or []),
+            "tf": str(info.get("tf") or (art.get("barrier_config") or {}).get("tf") or "15m"),
+            "oof_auc": oof_auc,
+            "unseen_oot_auc": oot_auc,
+            "has_ood_profile": isinstance(art.get("ood_profile"), dict),
+        }
+
+    if ceil == "ACTIVE" and not (p2a_flags and all(p2a_flags)):
+        raise ValueError("Refusing mode_ceiling='ACTIVE' for v3 bundle: Phase 2A gates not all passed.")
+
+    manifest = {
+        "bundle_id": str(bundle_id).strip(),
+        "schema_version": SCHEMA_VERSION,
+        "bundle_version": "3.0",
+        "mode_ceiling": ceil,
+        "created_ts_ms": int(time.time() * 1000),
+        "specialists": spec_entries,
+        "router_config": dict(router_config or {
+            "router_mode": "ev_priority",
+            "max_concurrent": 3,
+            "max_same_side": 2,
+            "half_risk_min_ev": 0.08,
+            "full_risk_min_ev": 0.15,
+        }),
+        "ood_config": dict(ood_config or {
+            "caution_threshold": 3.5,
+            "abstain_threshold": 5.0,
+            "nan_excess_abstain": 0.35,
+        }),
+    }
+    state_io.atomic_write_json(os.path.join(staging_dir, MANIFEST_FILENAME), manifest)
+    out: dict[str, Any] = {"staged_dir": staging_dir, "manifest": manifest}
+
+    if verify_promote:
+        import ml_scorer
+
+        promo = validate_and_promote_staging(
+            artifacts_root=artifacts_root,
+            expected_feature_names=[],
+            dummy_infer_fn=ml_scorer.infer_artifact_prob,
+        )
+        out["promotion"] = promo
+    return out
+
+
+if __name__ == "__main__":
+    import argparse
+
+    p = argparse.ArgumentParser(description="Mimir Phase 3 — Multi-Specialist Bundle Packager & Validator")
+    p.add_argument("--package-v3", action="store_true", help="Package v3.0 multi-specialist SHADOW bundle")
+    p.add_argument("--bundle-id", default="mimir_v30_shadow")
+    p.add_argument("--artifacts-root", default=DEFAULT_ARTIFACTS_ROOT)
+    p.add_argument("--donchian-1h-model", default=".cache/models/mimir_v26_donchian_1h.json")
+    p.add_argument("--pullback-15m-model", default=".cache/models/mimir_v26_v61_ifvg_15m.json")
+    p.add_argument("--verify-promote", action="store_true", help="Validate and atomically promote staging -> active")
+    args = p.parse_args()
+
+    if args.package_v3:
+        specs = {
+            "donchian_1h": {"model_path": args.donchian_1h_model, "strategy_ids": ["donchian_trend"], "tf": "1h"},
+            "pullback_15m": {"model_path": args.pullback_15m_model, "strategy_ids": ["v6.1", "early_ifvg"], "tf": "15m"},
+        }
+        res = package_v3_shadow_bundle(
+            bundle_id=args.bundle_id,
+            specialist_specs=specs,
+            artifacts_root=args.artifacts_root,
+            mode_ceiling="SHADOW",
+            verify_promote=bool(args.verify_promote),
+        )
+        print(json.dumps({
+            "bundle_id": res["manifest"]["bundle_id"],
+            "mode_ceiling": res["manifest"]["mode_ceiling"],
+            "specialists": list(res["manifest"]["specialists"].keys()),
+            "staged_dir": res["staged_dir"],
+            "promoted": (res.get("promotion") or {}).get("promoted"),
+            "promotion_reason": (res.get("promotion") or {}).get("reason"),
+        }, indent=2))

@@ -1058,6 +1058,20 @@ def start_drift_audit_worker(config: dict, symbol: str | None = None, state: dic
             try:
                 tel_sum = mimir_telemetry.get_audit_summary(mimir_telemetry.DEFAULT_DB_PATH, lookback_days=30)
                 tel_html = mimir_telemetry.format_telemetry_audit_html(tel_sum)
+                p3_sum = mimir_telemetry.get_phase3_audit_summary(mimir_telemetry.DEFAULT_DB_PATH, lookback_days=30)
+                if p3_sum.get("n_events", 0) > 0:
+                    import mimir_sync as _ms
+
+                    _act_m = _ms.load_active_manifest()
+                    _ceil = str((_act_m or {}).get("mode_ceiling") or "SHADOW").upper()
+                    p3_lines = [
+                        f"\n• Ceiling: <code>{_ceil}</code> | Avg OOD: <b>{p3_sum['avg_ood_score']:.2f}</b> (ABSTAIN: <b>{p3_sum['ood_abstain_count']}</b>) | Avg E[R]: <b>{p3_sum['avg_expected_net_r']:+.3f}</b>"
+                    ]
+                    for sp_id, sp_info in sorted((p3_sum.get("specialists") or {}).items()):
+                        p3_lines.append(
+                            f"• Specialist <code>{html.escape(sp_id)}</code>: <b>{html.escape(sp_info['last_health_status'])}</b> ({sp_info['last_health_mult']:.1f}x | n={sp_info['count']})"
+                        )
+                    tel_html += "\n".join(p3_lines)
             except Exception:
                 tel_html = ""
             msg = (

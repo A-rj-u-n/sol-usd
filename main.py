@@ -25,6 +25,7 @@ import hive_mind
 import indicators
 import intel_feed
 import market_specs
+import mimir_router
 import mimir_sync
 import mimir_telemetry
 import ml_scorer
@@ -1302,6 +1303,34 @@ def run_once(now_utc=None) -> None:
             _decision = _dec_map.get(_tier_raw, "ABSTAIN")
             _abst_reason = None if _decision != "ABSTAIN" else "model_unavailable"
             _side_i = 1 if str(sig.get("side") or "").upper() == "LONG" else -1
+            # Phase 3 (v3.0) fail-open metadata inside features_json["_mimir_v3"] (schema stays locked at 24 cols)
+            _spec_id = f"{pair_strat_name}_{pair_tf}"
+            _health_info = {"status": "ACTIVE", "health_mult": 1.0}
+            _macro_info = {"phase": "NORMAL", "shock_mult": 1.0}
+            try:
+                _ht = mimir_router.SpecialistHealthTracker.load_from_telemetry_db(MIMIR_TELEMETRY_DB, eval_ts_ms=int(bar_ts))
+                _health_info = _ht.get_health(_spec_id, _side_i, eval_ts_ms=int(bar_ts))
+                _macro_info = mimir_router.evaluate_macro_shock(
+                    atr_ratio=ml_feats.get("atr_14_to_100_ratio"),
+                    basket_funding_dispersion=ml_feats.get("basket_funding_dispersion"),
+                    bar_ts_ms=int(bar_ts),
+                    bar_ms=int(pair_bar_ms),
+                )
+                if _macro_info.get("abstain") or _health_info.get("health_mult", 1.0) <= 0.0:
+                    _decision = "ABSTAIN"
+                    _abst_reason = "macro_shock" if _macro_info.get("abstain") else "specialist_quarantined"
+            except Exception:
+                pass
+            _feats_payload = dict(ml_feats)
+            _feats_payload["_mimir_v3"] = {
+                "ood_score": float(ml_res.get("ood_score", 0.0) or 0.0),
+                "ood_status": str(ml_res.get("ood_status") or "NO_PROFILE"),
+                "expected_net_r": ml_res.get("expected_net_r"),
+                "specialist_id": _spec_id,
+                "health_status": str(_health_info.get("status") or "ACTIVE"),
+                "health_mult": float(_health_info.get("health_mult", 1.0)),
+                "macro_shock_phase": str(_macro_info.get("phase") or "NORMAL"),
+            }
             mimir_event_base = {
                 "symbol": symbol,
                 "strategy_id": pair_strat_name,
@@ -1320,7 +1349,7 @@ def run_once(now_utc=None) -> None:
                     else (float(whale_res["oi_delta_pct"]) if whale_res.get("oi_delta_pct") not in (None, "") else None)
                 ),
                 "abstention_reason": _abst_reason,
-                "features_json": ml_feats,
+                "features_json": _feats_payload,
                 "brief_is_stale": bool(_regime_brief.get("is_stale", True)),
             }
         except Exception:

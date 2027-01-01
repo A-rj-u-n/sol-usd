@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 import analog_search
+import mimir_ood
 import mimir_sync
 import ml_scorer
 import state_io
@@ -1426,6 +1427,7 @@ def train_and_calibrate(
 
     final_num_boost_round = max(1, int(round(float(np.median(best_iters))))) if best_iters else min(150, n_est)
     feat_sha = mimir_sync.compute_feature_list_sha256(active_names)
+    ood_profile = mimir_ood.fit_ood_profile(X_work, active_names)
 
     if use_lgb:
         eff_min_child_full = min(int(cfg_lgb["min_child_samples"]), max(5, n // 4))
@@ -1484,6 +1486,7 @@ def train_and_calibrate(
             "weighting": str(weighting),
             "cost_model": dict(cost_model or {}),
             "barrier_config": dict(barrier_config or {}),
+            "ood_profile": ood_profile,
             "skipped_low_atr_count": int(skipped_low_atr_count),
             "pruned_features": pruned_features,
             "feature_importance": feature_importance,
@@ -1540,6 +1543,7 @@ def train_and_calibrate(
             "weighting": str(weighting),
             "cost_model": dict(cost_model or {}),
             "barrier_config": dict(barrier_config or {}),
+            "ood_profile": ood_profile,
             "skipped_low_atr_count": int(skipped_low_atr_count),
             "pruned_features": pruned_features,
             "feature_importance": feature_importance,
