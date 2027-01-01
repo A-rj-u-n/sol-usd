@@ -27,6 +27,13 @@ DEFAULT_LEGACY_VERSION = "1.0"
 MIMIR_V2_VERSION = "2.0"
 MIMIR_V21_VERSION = "2.1"
 MIMIR_V25_VERSION = "2.5"
+MIMIR_V26_VERSION = "2.6"
+
+DEFAULT_V26_DECISION_POLICY = {
+    "mode": "expected_r",
+    "half_risk_min_ev": 0.0,
+    "full_risk_min_ev": 0.15,
+}
 
 MAKER_FEE_RATE = 0.0002  # 0.02% VIP 0 maker
 TAKER_FEE_RATE = 0.0005  # 0.05% VIP 0 taker
@@ -152,6 +159,18 @@ ML_V25_DERIVATIVES_FEATURE_NAMES = (
 )
 
 ML_V25_FEATURE_NAMES = ML_V21_FEATURE_NAMES + ML_V25_DERIVATIVES_FEATURE_NAMES
+
+# v2.6 (+6 scale-invariant, strictly causal cross-sectional basket breadth & macro features = 44 total)
+ML_V26_BREADTH_FEATURE_NAMES = (
+    "aligned_basket_breadth_4h",
+    "aligned_basket_ret_24h",
+    "symbol_rs_vs_basket_24h",
+    "basket_funding_dispersion",
+    "aligned_btc_trend_1d",
+    "aligned_eth_btc_ret_24h",
+)
+
+ML_V26_FEATURE_NAMES = ML_V25_FEATURE_NAMES + ML_V26_BREADTH_FEATURE_NAMES
 
 _MODEL_CACHE: dict[str, dict[str, Any]] = {}
 
@@ -695,6 +714,293 @@ def compute_derivatives_bar_features(
     return {k: float(row[j]) for j, k in enumerate(ML_V25_DERIVATIVES_FEATURE_NAMES)}
 
 
+def resample_ohlcv_causal(df: pd.DataFrame | None, target_tf: str = "1h", source_tf: str = "15m") -> pd.DataFrame:
+    """
+    Causally aggregates lower-timeframe OHLCV bars into strictly COMPLETE UTC buckets
+    (`open=first`, `high=max`, `low=min`, `close=last`, `volume=sum`).
+    Drops any incomplete trailing or partial bucket with fewer than `target_ms // source_ms` bars.
+    """
+    cols = ["ts", "open", "high", "low", "close", "volume"]
+    if df is None or df.empty or "ts" not in df.columns:
+        return pd.DataFrame(columns=cols)
+    src_ms = _TF_MS.get(str(source_tf or "15m").lower().strip(), 900_000)
+    tgt_ms = _TF_MS.get(str(target_tf or "1h").lower().strip(), 3_600_000)
+    if tgt_ms < src_ms or (tgt_ms % src_ms) != 0:
+        raise ValueError(f"Cannot cleanly resample {source_tf} ({src_ms}ms) -> {target_tf} ({tgt_ms}ms)")
+    bars_req = tgt_ms // src_ms
+
+    work = df[cols].copy()
+    for c in cols:
+        work[c] = pd.to_numeric(work[c], errors="coerce")
+    work = work.dropna(subset=["ts", "open", "high", "low", "close"]).drop_duplicates(subset=["ts"], keep="last").sort_values("ts")
+    if work.empty:
+        return pd.DataFrame(columns=cols)
+    work["ts"] = work["ts"].astype(np.int64)
+    work["bucket"] = (work["ts"] // tgt_ms) * tgt_ms
+
+    agg = work.groupby("bucket", sort=True).agg(
+        count=("ts", "size"),
+        open=("open", "first"),
+        high=("high", "max"),
+        low=("low", "min"),
+        close=("close", "last"),
+        volume=("volume", "sum"),
+    )
+    agg = agg[agg["count"] >= bars_req].reset_index().rename(columns={"bucket": "ts"})
+    if agg.empty:
+        return pd.DataFrame(columns=cols)
+    agg["ts"] = agg["ts"].astype(np.int64)
+    return agg[cols].reset_index(drop=True)
+
+
+def _detect_bar_ms_from_df(df: pd.DataFrame, fallback_ms: int) -> int:
+    if len(df) >= 2 and "ts" in df.columns:
+        diffs = np.diff(df["ts"].to_numpy(dtype=np.int64))
+        pos = diffs[diffs > 0]
+        if len(pos) > 0:
+            return int(np.median(pos))
+    return int(fallback_ms)
+
+
+def _causal_lookup(ref_close_ts: np.ndarray, ref_vals: np.ndarray, eval_ts: np.ndarray) -> np.ndarray:
+    out = np.full(len(eval_ts), np.nan, dtype=np.float64)
+    if len(ref_close_ts) == 0 or len(ref_vals) == 0 or len(eval_ts) == 0:
+        return out
+    idx = np.searchsorted(ref_close_ts, eval_ts, side="right") - 1
+    valid = idx >= 0
+    out[valid] = ref_vals[idx[valid]]
+    return out
+
+
+def compute_basket_breadth_matrix(
+    eval_ts: np.ndarray,
+    symbol: str,
+    kline_map: dict[str, pd.DataFrame] | None,
+    funding_map: dict[str, pd.DataFrame] | None = None,
+    df_4h_map: dict[str, pd.DataFrame] | None = None,
+    btc_symbol: str = "BTC-USDT",
+    eth_symbol: str = "ETH-USDT",
+    tf: str = "15m",
+    side_flags: np.ndarray | float = 1.0,
+    min_symbols: int = 3,
+) -> np.ndarray:
+    """
+    Computes the 6 scale-invariant, trade-aligned, strictly causal cross-sectional
+    Mimir v2.6 basket breadth & macro features (shape [N, 6]) at `eval_ts`.
+
+    Strict causality guarantees:
+      - `aligned_basket_breadth_4h`: completed 4h bars with `close_ts_4h <= eval_ts`.
+      - `aligned_btc_trend_1d`: completed UTC daily bars with `close_ts_1d <= eval_ts`
+        (NEVER touches an in-progress daily candle) + causal `btc_close` (`ts <= eval_ts`).
+      - 24h returns & funding dispersion: only rows with `ts <= eval_ts`.
+    """
+    ets = np.asarray(eval_ts, dtype=np.int64)
+    n = len(ets)
+    n_cols = len(ML_V26_BREADTH_FEATURE_NAMES)
+    out = np.full((n, n_cols), np.nan, dtype=np.float64)
+    if n == 0 or not kline_map:
+        return out
+
+    if np.ndim(side_flags) == 0:
+        sf_arr = np.full(n, 1.0 if float(side_flags) >= 0.0 else -1.0, dtype=np.float64)
+    else:
+        raw_sf = np.asarray(side_flags, dtype=np.float64)
+        sf_arr = np.where(raw_sf >= 0.0, 1.0, -1.0)
+
+    sym_u = str(symbol or "").upper().strip()
+    btc_u = str(btc_symbol or "BTC-USDT").upper().strip()
+    eth_u = str(eth_symbol or "ETH-USDT").upper().strip()
+    base_bar_ms = _TF_MS.get(str(tf or "15m").lower().strip(), 900_000)
+    ms_4h = _TF_MS["4h"]
+    ms_1d = _TF_MS["1d"]
+    req_min = max(1, int(min_symbols))
+
+    norm_klines = {str(k).upper().strip(): v for k, v in kline_map.items() if v is not None and not v.empty}
+    norm_4h = {str(k).upper().strip(): v for k, v in (df_4h_map or {}).items() if v is not None and not v.empty}
+    norm_fund = {str(k).upper().strip(): v for k, v in (funding_map or {}).items() if v is not None and not v.empty}
+
+    breadth_4h_rows: list[np.ndarray] = []
+    ret24_rows: list[np.ndarray] = []
+    ret24_by_sym: dict[str, np.ndarray] = {}
+
+    for s_key, df_s in norm_klines.items():
+        if "ts" not in df_s.columns or "close" not in df_s.columns:
+            continue
+        ds = df_s.sort_values("ts").reset_index(drop=True)
+        s_ts = ds["ts"].to_numpy(dtype=np.int64)
+        s_c = ds["close"].to_numpy(dtype=np.float64)
+        s_bar_ms = _detect_bar_ms_from_df(ds, base_bar_ms)
+        b24h = max(1, int(round(ms_1d / s_bar_ms)))
+        s_ret24 = _pct_return_lag(s_c, b24h)
+        # Lookup latest bar with bar_open_ts <= eval_ts (for bar t, bar_open_ts = eval_ts - bar_ms + 1 <= eval_ts)
+        r24_aligned = _causal_lookup(s_ts, s_ret24, ets)
+        ret24_rows.append(r24_aligned)
+        ret24_by_sym[s_key] = r24_aligned
+
+        # Completed 4h EMA50 breadth (close_ts_4h <= eval_ts)
+        df4 = norm_4h.get(s_key)
+        if df4 is None and s_bar_ms < ms_4h:
+            src_tf_lbl = "1h" if s_bar_ms == _TF_MS["1h"] else "15m"
+            try:
+                df4 = resample_ohlcv_causal(ds, target_tf="4h", source_tf=src_tf_lbl)
+            except Exception:
+                df4 = None
+        if df4 is not None and not df4.empty and "ts" in df4.columns and "close" in df4.columns:
+            d4s = df4.sort_values("ts").reset_index(drop=True)
+            t4 = d4s["ts"].to_numpy(dtype=np.int64)
+            c4 = d4s["close"].to_numpy(dtype=np.float64)
+            ema50_4 = pd.Series(c4).ewm(span=50, adjust=False).mean().to_numpy(dtype=np.float64)
+            above = np.where(np.isfinite(c4) & np.isfinite(ema50_4), np.where(c4 >= ema50_4, 1.0, 0.0), np.nan)
+            close_ts_4h = t4 + ms_4h
+            breadth_4h_rows.append(_causal_lookup(close_ts_4h, above, ets))
+
+    # 1) aligned_basket_breadth_4h
+    if breadth_4h_rows:
+        b_mat = np.vstack(breadth_4h_rows)
+        b_cnt = np.sum(np.isfinite(b_mat), axis=0)
+        b_sum = np.nansum(b_mat, axis=0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            pct_above = np.where(b_cnt >= req_min, b_sum / b_cnt, np.nan)
+        out[:, 0] = np.where(np.isfinite(pct_above), sf_arr * (2.0 * pct_above - 1.0), np.nan)
+
+    # 2) aligned_basket_ret_24h & 3) symbol_rs_vs_basket_24h
+    med_ret24 = np.full(n, np.nan, dtype=np.float64)
+    if ret24_rows:
+        r_mat = np.vstack(ret24_rows)
+        r_cnt = np.sum(np.isfinite(r_mat), axis=0)
+        valid_cols = r_cnt >= req_min
+        if np.any(valid_cols):
+            med_ret24[valid_cols] = np.nanmedian(r_mat[:, valid_cols], axis=0)
+        out[:, 1] = np.where(np.isfinite(med_ret24), sf_arr * med_ret24, np.nan)
+        if sym_u in ret24_by_sym:
+            s_r24 = ret24_by_sym[sym_u]
+            out[:, 2] = np.where(np.isfinite(s_r24) & np.isfinite(med_ret24), sf_arr * (s_r24 - med_ret24), np.nan)
+
+    # 4) basket_funding_dispersion (cross-sectional std of latest causal funding rates)
+    fund_rows: list[np.ndarray] = []
+    for df_f in norm_fund.values():
+        ts_col = "ts" if "ts" in df_f.columns else ("fundingTime" if "fundingTime" in df_f.columns else None)
+        fr_col = "funding_rate" if "funding_rate" in df_f.columns else ("fundingRate" if "fundingRate" in df_f.columns else None)
+        if ts_col is None or fr_col is None:
+            continue
+        fdf = df_f[[ts_col, fr_col]].copy()
+        fdf[ts_col] = pd.to_numeric(fdf[ts_col], errors="coerce")
+        fdf[fr_col] = pd.to_numeric(fdf[fr_col], errors="coerce")
+        fdf = fdf.dropna().drop_duplicates(subset=[ts_col], keep="last").sort_values(ts_col).reset_index(drop=True)
+        if fdf.empty:
+            continue
+        f_ts = fdf[ts_col].to_numpy(dtype=np.int64)
+        f_vals = fdf[fr_col].to_numpy(dtype=np.float64)
+        fund_rows.append(_causal_lookup(f_ts, f_vals, ets))
+    if fund_rows:
+        f_mat = np.vstack(fund_rows)
+        f_cnt = np.sum(np.isfinite(f_mat), axis=0)
+        valid_f = f_cnt >= req_min
+        if np.any(valid_f):
+            out[valid_f, 3] = np.nanstd(f_mat[:, valid_f], axis=0, ddof=0)
+
+    # 5) aligned_btc_trend_1d (STRICTLY completed UTC daily bars with close_ts_1d <= eval_ts)
+    btc_src = norm_klines.get(btc_u)
+    btc_4h_src = norm_4h.get(btc_u)
+    if btc_src is not None and "ts" in btc_src.columns and "close" in btc_src.columns:
+        b_sorted = btc_src.sort_values("ts").reset_index(drop=True)
+        b_ts = b_sorted["ts"].to_numpy(dtype=np.int64)
+        b_c = b_sorted["close"].to_numpy(dtype=np.float64)
+        btc_close_at_eval = _causal_lookup(b_ts, b_c, ets)
+
+        df_btc_1d = None
+        if btc_4h_src is not None and not btc_4h_src.empty:
+            try:
+                df_btc_1d = resample_ohlcv_causal(btc_4h_src, target_tf="1d", source_tf="4h")
+            except Exception:
+                df_btc_1d = None
+        if df_btc_1d is None or df_btc_1d.empty:
+            b_ms = _detect_bar_ms_from_df(b_sorted, base_bar_ms)
+            src_lbl = "1h" if b_ms == _TF_MS["1h"] else ("4h" if b_ms == ms_4h else "15m")
+            try:
+                df_btc_1d = resample_ohlcv_causal(b_sorted, target_tf="1d", source_tf=src_lbl)
+            except Exception:
+                df_btc_1d = None
+
+        if df_btc_1d is not None and not df_btc_1d.empty:
+            d1_ts = df_btc_1d["ts"].to_numpy(dtype=np.int64)
+            d1_h = df_btc_1d["high"].to_numpy(dtype=np.float64)
+            d1_l = df_btc_1d["low"].to_numpy(dtype=np.float64)
+            d1_c = df_btc_1d["close"].to_numpy(dtype=np.float64)
+            ema20_1d = pd.Series(d1_c).ewm(span=20, adjust=False).mean().to_numpy(dtype=np.float64)
+            prev_c1 = np.empty(len(d1_c), dtype=np.float64)
+            prev_c1[0] = d1_c[0]
+            prev_c1[1:] = d1_c[:-1]
+            tr1 = np.maximum(d1_h - d1_l, np.maximum(np.abs(d1_h - prev_c1), np.abs(d1_l - prev_c1)))
+            atr14_1d = pd.Series(tr1).ewm(alpha=1.0 / 14.0, adjust=False).mean().to_numpy(dtype=np.float64)
+            close_ts_1d = d1_ts + ms_1d  # strictly COMPLETED daily bar close timestamp
+            ema_aligned = _causal_lookup(close_ts_1d, ema20_1d, ets)
+            atr_aligned = _causal_lookup(close_ts_1d, atr14_1d, ets)
+            valid_1d = np.isfinite(btc_close_at_eval) & np.isfinite(ema_aligned) & np.isfinite(atr_aligned)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                out[valid_1d, 4] = sf_arr[valid_1d] * np.tanh(
+                    (btc_close_at_eval[valid_1d] - ema_aligned[valid_1d]) / (atr_aligned[valid_1d] + 1e-8)
+                )
+
+    # 6) aligned_eth_btc_ret_24h
+    if eth_u in ret24_by_sym and btc_u in ret24_by_sym:
+        e_r = ret24_by_sym[eth_u]
+        b_r = ret24_by_sym[btc_u]
+        out[:, 5] = np.where(np.isfinite(e_r) & np.isfinite(b_r), sf_arr * (e_r - b_r), np.nan)
+
+    return out
+
+
+def compute_live_basket_context(
+    kline_map: dict[str, pd.DataFrame] | None,
+    funding_map: dict[str, pd.DataFrame] | None,
+    eval_ts: int,
+    symbol: str = "SOL-USDT",
+    side_flag: float = 1.0,
+    df_4h_map: dict[str, pd.DataFrame] | None = None,
+    btc_symbol: str = "BTC-USDT",
+    eth_symbol: str = "ETH-USDT",
+    tf: str = "15m",
+    min_symbols: int = 3,
+) -> dict[str, float]:
+    """
+    Fail-open live helper returning the 6 cross-sectional v2.6 features at `eval_ts`
+    (all `np.nan` if fewer than `min_symbols` are available or on error).
+    """
+    fallback = {k: float("nan") for k in ML_V26_BREADTH_FEATURE_NAMES}
+    try:
+        if not kline_map or len(kline_map) < max(1, int(min_symbols)):
+            return fallback
+        mat = compute_basket_breadth_matrix(
+            eval_ts=np.array([int(eval_ts)], dtype=np.int64),
+            symbol=symbol,
+            kline_map=kline_map,
+            funding_map=funding_map,
+            df_4h_map=df_4h_map,
+            btc_symbol=btc_symbol,
+            eth_symbol=eth_symbol,
+            tf=tf,
+            side_flags=float(side_flag),
+            min_symbols=min_symbols,
+        )
+        row = mat[0]
+        return {k: float(row[j]) for j, k in enumerate(ML_V26_BREADTH_FEATURE_NAMES)}
+    except Exception:
+        return fallback
+
+
+def compute_expected_net_r(
+    prob: float,
+    rr_ratio: float,
+    risk_pct: float,
+    roundtrip_fee_bps: float = 10.0,
+    est_slippage_bps: float = 4.0,
+) -> float:
+    """Calibrated Expected Net R: `prob * rr_ratio - (1 - prob) * 1.0 - est_cost_r`."""
+    est_cost_r = ((float(roundtrip_fee_bps) + float(est_slippage_bps)) / 10_000.0) / max(float(risk_pct), 1e-6)
+    return float(prob) * float(rr_ratio) - (1.0 - float(prob)) * 1.0 - est_cost_r
+
+
 def get_ml_cfg(cfg: dict[str, Any] | None) -> dict[str, Any]:
     raw = (cfg or {}).get("ml_brain") or {}
     mode = str(raw.get("mode", "SHADOW")).upper().strip()
@@ -902,6 +1208,7 @@ def score_setup(
         "ml_prob": None,
         "ml_tier": "UNAVAILABLE",
         "risk_mult": 1.0,
+        "expected_net_r": None,
         "mode": eff_mode,
         "model_name": DEFAULT_MODEL_NAME,
         "model_version": DEFAULT_LEGACY_VERSION,
@@ -933,21 +1240,74 @@ def score_setup(
         if not (math.isfinite(prob) and 0.0 <= prob <= 1.0):
             raise ValueError(f"Invalid probability output: {prob!r}")
 
-        if prob < mcfg["veto_threshold"]:
-            tier = "VETO"
-            active_mult = 0.0
-        elif prob < mcfg["full_risk_threshold"]:
-            tier = "HALF_RISK"
-            active_mult = 0.5
+        policy = art.get("decision_policy")
+        barrier_cfg = art.get("barrier_config") or {}
+        cost_cfg = art.get("cost_model") or {}
+        expected_net_r: float | None = None
+
+        if isinstance(policy, dict) and str(policy.get("mode") or "").lower() == "expected_r":
+            sl_r = float(barrier_cfg.get("sl_r", 1.0) or 1.0)
+            tp_r = float(barrier_cfg.get("tp_r", 2.0) or 2.0)
+            rr_ratio = tp_r / max(sl_r, 1e-6)
+            rt_fee_bps = float(
+                barrier_cfg.get(
+                    "roundtrip_fee_bps",
+                    2.0 * float(cost_cfg.get("taker_fee_bps_per_side", 5.0)),
+                )
+            )
+            est_slip_bps = float(
+                barrier_cfg.get(
+                    "est_slippage_bps",
+                    cost_cfg.get("slippage_bps_round_trip", 4.0),
+                )
+            )
+            # Derive risk_pct deterministically: explicit risk_pct -> sl_r * atr_pct -> fee_to_risk_pct -> 0.01
+            raw_rp = features_dict.get("risk_pct") if isinstance(features_dict, dict) else None
+            raw_ap = features_dict.get("atr_pct") if isinstance(features_dict, dict) else None
+            raw_f2r = features_dict.get("fee_to_risk_pct") if isinstance(features_dict, dict) else None
+            risk_pct = 0.01
+            if raw_rp is not None and math.isfinite(float(raw_rp)) and float(raw_rp) > 0.0:
+                risk_pct = float(raw_rp)
+            elif raw_ap is not None and math.isfinite(float(raw_ap)) and float(raw_ap) > 0.0:
+                risk_pct = sl_r * float(raw_ap)
+            elif raw_f2r is not None and math.isfinite(float(raw_f2r)) and float(raw_f2r) > 0.0:
+                risk_pct = (rt_fee_bps / 100.0) / float(raw_f2r)
+
+            expected_net_r = compute_expected_net_r(
+                prob=prob,
+                rr_ratio=rr_ratio,
+                risk_pct=risk_pct,
+                roundtrip_fee_bps=rt_fee_bps,
+                est_slippage_bps=est_slip_bps,
+            )
+            half_min = float(policy.get("half_risk_min_ev", 0.0))
+            full_min = float(policy.get("full_risk_min_ev", 0.15))
+            if expected_net_r <= half_min:
+                tier = "VETO"
+                active_mult = 0.0
+            elif expected_net_r < full_min:
+                tier = "HALF_RISK"
+                active_mult = 0.5
+            else:
+                tier = "FULL_RISK"
+                active_mult = 1.0
         else:
-            tier = "FULL_RISK"
-            active_mult = 1.0
+            if prob < mcfg["veto_threshold"]:
+                tier = "VETO"
+                active_mult = 0.0
+            elif prob < mcfg["full_risk_threshold"]:
+                tier = "HALF_RISK"
+                active_mult = 0.5
+            else:
+                tier = "FULL_RISK"
+                active_mult = 1.0
 
         risk_mult = 1.0 if eff_mode == "SHADOW" else active_mult
         return {
             "ml_prob": round(prob, 4),
             "ml_tier": tier,
             "risk_mult": risk_mult,
+            "expected_net_r": round(expected_net_r, 4) if expected_net_r is not None else None,
             "mode": eff_mode,
             "model_name": m_name,
             "model_version": m_ver,

@@ -211,6 +211,11 @@ def simulate_trade(
     gross_r_raw = (sgn * (exit_raw - entry_raw)) / float(sl_dist)
     gross_r_slipped = (sgn * (exit_fill - entry_fill)) / float(sl_dist)
 
+    # Cap stop-out MAE at executed SL fill + adverse slippage (ignore post-stop unexecuted candle wicks)
+    if exit_reason in ("SL_HIT", "SL_INTRABAR_TIE"):
+        realized_sl_mae_r = max(0.0, (sgn * (entry_fill - exit_fill)) / float(sl_dist))
+        mae_r = min(mae_r, realized_sl_mae_r)
+
     fee_pct_rt = (2.0 * max(0.0, float(taker_fee_bps))) / 10_000.0
     fee_r = fee_pct_rt / max(risk_pct, 1e-12)
     slip_r = gross_r_raw - gross_r_slipped
@@ -266,12 +271,38 @@ def _tier_and_mult(
     prob: float,
     veto_thr: float = DEFAULT_VETO_THRESHOLD,
     full_thr: float = DEFAULT_FULL_RISK_THRESHOLD,
-) -> tuple[str, float]:
+    art: dict[str, Any] | None = None,
+    risk_pct: float = 0.01,
+) -> tuple[str, float, float | None]:
+    policy = (art or {}).get("decision_policy") if isinstance(art, dict) else None
+    if isinstance(policy, dict) and str(policy.get("mode") or "").lower() == "expected_r":
+        bcfg = (art or {}).get("barrier_config") or {}
+        ccfg = (art or {}).get("cost_model") or {}
+        sl_r = float(bcfg.get("sl_r", 1.0) or 1.0)
+        tp_r = float(bcfg.get("tp_r", 2.0) or 2.0)
+        rr_ratio = tp_r / max(sl_r, 1e-6)
+        rt_fee_bps = float(bcfg.get("roundtrip_fee_bps", 2.0 * float(ccfg.get("taker_fee_bps_per_side", 5.0))))
+        est_slip_bps = float(bcfg.get("est_slippage_bps", ccfg.get("slippage_bps_round_trip", 4.0)))
+        ev_r = ml_scorer.compute_expected_net_r(
+            prob=prob,
+            rr_ratio=rr_ratio,
+            risk_pct=risk_pct,
+            roundtrip_fee_bps=rt_fee_bps,
+            est_slippage_bps=est_slip_bps,
+        )
+        half_min = float(policy.get("half_risk_min_ev", 0.0))
+        full_min = float(policy.get("full_risk_min_ev", 0.15))
+        if ev_r <= half_min:
+            return "VETO", 0.0, ev_r
+        if ev_r < full_min:
+            return "HALF_RISK", 0.5, ev_r
+        return "FULL_RISK", 1.0, ev_r
+
     if prob < veto_thr:
-        return "VETO", 0.0
+        return "VETO", 0.0, None
     if prob < full_thr:
-        return "HALF_RISK", 0.5
-    return "FULL_RISK", 1.0
+        return "HALF_RISK", 0.5, None
+    return "FULL_RISK", 1.0, None
 
 
 def run_portfolio_simulation(
@@ -481,9 +512,12 @@ def evaluate_replay_gate(
     oot_filtered: dict[str, Any],
     oot_ghost_audit: dict[str, Any],
     pinned_slice_results: dict[str, dict[str, Any]],
+    min_oot_trades: int = 30,
+    max_veto_rate_pct: float = 90.0,
+    min_full_risk_count: int = 10,
 ) -> dict[str, Any]:
     """
-    Hard Phase 2B replay gate checks.
+    Hard Phase 2B replay gate checks (including `sufficient_oot_activity` anti-loophole).
     Returns `{"replay_gate_passed": bool, "checks": {...}, "recommended_mode_ceiling": "ACTIVE" | "SHADOW"}`.
     """
     evaluated_pinned = [
@@ -499,7 +533,17 @@ def evaluate_replay_gate(
     )
     req_survival = min(3, len(evaluated_pinned)) if evaluated_pinned else 3
 
+    full_cnt = int((oot_ghost_audit.get("FULL_RISK") or {}).get("count", 0))
+    filt_n = int(oot_filtered.get("n_trades", 0))
+    veto_pct = float(oot_filtered.get("veto_rate_pct", 100.0))
+    sufficient_activity = bool(
+        filt_n >= int(min_oot_trades)
+        and veto_pct <= float(max_veto_rate_pct)
+        and full_cnt >= int(min_full_risk_count)
+    )
+
     checks = {
+        "sufficient_oot_activity": sufficient_activity,
         "filtered_net_r_gt_baseline_and_positive": (
             float(oot_filtered.get("net_r_total", 0.0)) > float(oot_baseline.get("net_r_total", 0.0))
             and float(oot_filtered.get("net_r_total", 0.0)) > 0.0
@@ -542,11 +586,39 @@ def _collect_cohort_candidates(
     full_thr: float = DEFAULT_FULL_RISK_THRESHOLD,
     btc_symbol: str = "BTC-USDT",
 ) -> list[dict[str, Any]]:
-    bar_ms = ml_trainer._tf_to_bar_ms(tf)
-    sources = ml_trainer._load_klines_sources(klines_dir, symbols, tf, df_map=None)
+    bcfg = model_art.get("barrier_config") or {}
+    eff_tf = str(bcfg.get("tf") or tf).lower().strip()
+    eff_sl_r = float(bcfg.get("sl_r", sl_r) or sl_r)
+    eff_tp_r = float(bcfg.get("tp_r", tp_r) or tp_r)
+    eff_fwd = int(bcfg.get("forward_bars", forward_bars) or forward_bars)
+    eff_min_afr = float(bcfg.get("min_atr_fee_ratio", 0.0) or 0.0)
+
+    bar_ms = ml_trainer._tf_to_bar_ms(eff_tf)
+    sources = ml_trainer._load_klines_sources(klines_dir, symbols, eff_tf, df_map=None)
     btc_u = str(btc_symbol or "BTC-USDT").upper().strip()
-    df_btc = ml_trainer._find_largest_kline_csv(klines_dir, btc_u, tf)
-    df_btc_4h = ml_trainer._find_largest_kline_csv(klines_dir, btc_u, "4h") if tf.lower() != "4h" else None
+    df_btc = ml_trainer._load_or_resample_klines(klines_dir, btc_u, eff_tf)
+    df_btc_4h = ml_trainer._find_largest_kline_csv(klines_dir, btc_u, "4h") if eff_tf != "4h" else None
+
+    needs_breadth = (
+        str(model_art.get("model_version") or "") == ml_scorer.MIMIR_V26_VERSION
+        or any(fn in ml_scorer.ML_V26_BREADTH_FEATURE_NAMES for fn in (model_art.get("feature_names") or []))
+    )
+    basket_klines: dict[str, pd.DataFrame] | None = None
+    basket_funding: dict[str, pd.DataFrame] | None = None
+    basket_4h: dict[str, pd.DataFrame] | None = None
+    if needs_breadth:
+        b_sources = ml_trainer._load_klines_sources(klines_dir, None, eff_tf, df_map=None, exclude_symbols=None)
+        basket_klines = {s: d for s, d in b_sources}
+        basket_funding = {}
+        basket_4h = {}
+        for sk in basket_klines:
+            fdf = ml_trainer._load_funding_csv(funding_dir, sk)
+            if fdf is not None and not fdf.empty:
+                basket_funding[sk] = fdf
+            if eff_tf != "4h":
+                d4 = ml_trainer._find_largest_kline_csv(klines_dir, sk, "4h")
+                if d4 is not None and not d4.empty:
+                    basket_4h[sk] = d4
 
     all_cands: list[dict[str, Any]] = []
     allowed_set = {s.lower().strip() for s in allowed_strats}
@@ -554,7 +626,7 @@ def _collect_cohort_candidates(
     for sym, df in sources:
         if len(df) < 120:
             continue
-        df_4h = ml_trainer._find_largest_kline_csv(klines_dir, sym, "4h") if tf.lower() != "4h" else None
+        df_4h = ml_trainer._find_largest_kline_csv(klines_dir, sym, "4h") if eff_tf != "4h" else None
         df_fund = ml_trainer._load_funding_csv(funding_dir, sym)
         df_metrics = ml_trainer._load_derivatives_csv(derivatives_dir, sym)
         is_btc = sym.upper() == btc_u
@@ -567,7 +639,7 @@ def _collect_cohort_candidates(
 
         fz_arr = ml_trainer.align_funding_zscore_causal(ts, df_fund, window=90)
         f_ts_arr, f_rate_arr = ml_trainer._extract_funding_arrays(df_fund)
-        X_base, atr = analog_search.compute_feature_matrix(df, df_4h=df_4h, tf=tf, funding_z=fz_arr)
+        X_base, atr = analog_search.compute_feature_matrix(df, df_4h=df_4h, tf=eff_tf, funding_z=fz_arr)
         adx_col = X_base[:, 0]
         atr_rank_col = X_base[:, 1]
 
@@ -576,9 +648,9 @@ def _collect_cohort_candidates(
                 df,
                 df_btc=(df if is_btc else df_btc),
                 df_btc_4h=(df_4h if is_btc else df_btc_4h),
-                tf=tf,
+                tf=eff_tf,
                 atr=atr,
-                sl_atr_mult=float(sl_r),
+                sl_atr_mult=eff_sl_r,
                 entry_mode=em,
                 is_btc=is_btc,
             )
@@ -593,10 +665,24 @@ def _collect_cohort_candidates(
                 atr_rank=atr_rank_col,
                 funding_z=fz_arr,
                 df_funding=df_fund,
-                tf=tf,
+                tf=eff_tf,
             )
             for sf_i in (1, -1)
         }
+        breadth_by_side: dict[int, np.ndarray] = {}
+        if needs_breadth:
+            eval_ts_arr = ts + int(bar_ms) - 1
+            for sf_i in (1, -1):
+                breadth_by_side[sf_i] = ml_scorer.compute_basket_breadth_matrix(
+                    eval_ts=eval_ts_arr,
+                    symbol=sym,
+                    kline_map=basket_klines,
+                    funding_map=basket_funding,
+                    df_4h_map=basket_4h,
+                    btc_symbol=btc_u,
+                    tf=eff_tf,
+                    side_flags=float(sf_i),
+                )
 
         bias = np.where(c >= pd.Series(c).ewm(span=50, adjust=False).mean().to_numpy(dtype=np.float64), 1, -1).astype(np.int64)
         specs = [
@@ -604,7 +690,7 @@ def _collect_cohort_candidates(
             ("early_ifvg", lambda: strategies.generate_early_ifvg_signals(df, {}, atr15=atr, start_i=55), "maker"),
             ("donchian_trend", lambda: strategy_registry.generate_donchian_trend_signals(df, params={"adx_min": 18.0, "min_atr_fee_ratio": 1.0}, htf_bias=bias), "taker"),
         ]
-        base_fnames = list(ml_scorer.ML_V25_FEATURE_NAMES)
+        base_fnames = list(ml_scorer.ML_V26_FEATURE_NAMES if needs_breadth else ml_scorer.ML_V25_FEATURE_NAMES)
 
         for strat_name, builder, em in specs:
             if strat_name.lower() not in allowed_set:
@@ -616,7 +702,7 @@ def _collect_cohort_candidates(
             vet_mat = vet_by_entry[em]
             last_taken_i = -10**9
             prev_side: str | None = None
-            usable_end = len(df) - max(2, int(forward_bars))
+            usable_end = len(df) - max(2, eff_fwd)
 
             for i in range(55, usable_end):
                 s = sig_list[i]
@@ -635,21 +721,25 @@ def _collect_cohort_candidates(
                 if cooldown_bars > 0 and (i - last_taken_i) < cooldown_bars:
                     continue
                 a = float(atr[i])
-                if a <= 0.0:
+                if a <= 0.0 or c[i] <= 0.0:
                     continue
-                sl_dist = float(sl_r) * a
+                sl_dist = eff_sl_r * a
+                if eff_min_afr > 0.0:
+                    rt_cost_pct = (2.0 * max(0.0, float(taker_fee_bps)) + 2.0 * max(0.0, float(base_slip_bps))) / 10_000.0
+                    if rt_cost_pct > 0.0 and ((sl_dist / float(c[i])) / rt_cost_pct) < eff_min_afr:
+                        continue
                 tr = simulate_trade(
                     sig_bar_idx=i,
                     side=side,
                     sl_dist=sl_dist,
-                    tp_r=tp_r,
+                    tp_r=eff_tp_r / max(eff_sl_r, 1e-6),
                     ts_arr=ts,
                     o_arr=o,
                     h_arr=h,
                     l_arr=l,
                     c_arr=c,
                     bar_ms=bar_ms,
-                    forward_bars=forward_bars,
+                    forward_bars=eff_fwd,
                     funding_ts=f_ts_arr,
                     funding_rates=f_rate_arr,
                     taker_fee_bps=taker_fee_bps,
@@ -659,19 +749,26 @@ def _collect_cohort_candidates(
                     continue
                 side_flag = 1.0 if side == "LONG" else -1.0
                 reg_code = 1.0 if float(adx_col[i]) >= 20.0 else -1.0
-                row_vec = np.concatenate([
+                parts = [
                     X_base[i],
                     np.array([side_flag, reg_code, s_id], dtype=np.float64),
                     ml_scorer.trade_align_veteran_row(vet_mat[i], side_flag),
                     drv_by_side[int(side_flag)][i],
-                ])
+                ]
+                if needs_breadth:
+                    parts.append(breadth_by_side[int(side_flag)][i])
+                row_vec = np.concatenate(parts)
                 f_dict = {fn: float(row_vec[j]) for j, fn in enumerate(base_fnames)}
                 prob = _score_model_artifact(model_art, f_dict)
-                dec, s_mult = _tier_and_mult(prob, veto_thr=veto_thr, full_thr=full_thr)
+                risk_pct = sl_dist / float(tr["entry_raw"])
+                dec, s_mult, ev_r = _tier_and_mult(
+                    prob, veto_thr=veto_thr, full_thr=full_thr, art=model_art, risk_pct=risk_pct
+                )
                 tr["symbol"] = sym
                 tr["cohort"] = cohort_name
                 tr["strategy_id"] = strat_name
                 tr["mimir_prob"] = round(prob, 4)
+                tr["expected_net_r"] = round(ev_r, 4) if ev_r is not None else None
                 tr["decision"] = dec
                 tr["size_mult"] = s_mult
                 all_cands.append(tr)
@@ -805,11 +902,13 @@ def run_causal_replay(
     for w in discover_extreme_windows(df_btc_15m, df_btc_fund, window_days=7):
         auto_results[w["name"]] = _summarize_window(combined, int(w["start_ms"]), int(w["end_ms"]), max_concurrent=max_concurrent)
 
+    min_oot_trades = 30 if len(cohort_models) > 1 else 15
     gate = evaluate_replay_gate(
         oot_baseline=comb_oot["baseline"],
         oot_filtered=comb_oot["filtered"],
         oot_ghost_audit=comb_oot["ghost_regret"],
         pinned_slice_results=pinned_results,
+        min_oot_trades=min_oot_trades,
     )
 
     report = {
@@ -883,6 +982,7 @@ def _build_cli() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Mimir Phase 2B — Pinned Causal Replay Stress-Test Engine")
     p.add_argument("--donchian-model", default=".cache/models/mimir_v25_donchian.json")
     p.add_argument("--pullback-model", default=".cache/models/mimir_v25_v61_ifvg.json")
+    p.add_argument("--donchian-1h-model", default=None, help="Optional 1h trend specialist model JSON")
     p.add_argument("--klines-dir", default=".cache/klines")
     p.add_argument("--funding-dir", default=".cache/funding")
     p.add_argument("--derivatives-dir", default=".cache/derivatives")
@@ -906,6 +1006,8 @@ if __name__ == "__main__":
         models["donchian_trend"] = (args.donchian_model, ["donchian_trend"])
     if args.pullback_model and os.path.isfile(args.pullback_model):
         models["pullback"] = (args.pullback_model, ["v6.1", "early_ifvg"])
+    if args.donchian_1h_model and os.path.isfile(args.donchian_1h_model):
+        models["donchian_1h"] = (args.donchian_1h_model, ["donchian_trend"])
     if not models:
         raise SystemExit("No model JSON files found.")
 
