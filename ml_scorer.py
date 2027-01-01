@@ -1362,6 +1362,70 @@ def format_ml_badge(res: dict[str, Any] | None) -> str:
 def get_model_status(cfg: dict[str, Any] | None = None, model_cache: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     mcfg = get_ml_cfg(cfg)
     cache = model_cache if model_cache is not None else _MODEL_CACHE
+
+    default_model_path = ".cache/models/meta_lgbm.json"
+    explicit_art_root = str(mcfg.get("artifacts_root") or "").strip()
+    eff_art_root = explicit_art_root or os.path.join(os.path.dirname(os.path.abspath(__file__)), "artifacts")
+    is_default_model_path = (not mcfg["model_path"]) or (mcfg["model_path"] == default_model_path)
+
+    # Prefer active multi-specialist bundle when artifacts_root is configured or using default model_path
+    if explicit_art_root or is_default_model_path or not os.path.exists(mcfg["model_path"]):
+        try:
+            ptr_path = os.path.join(eff_art_root, "bundle_state.json")
+            man_path = os.path.join(eff_art_root, "active", "manifest.json")
+            if os.path.isfile(man_path):
+                with open(man_path, "r", encoding="utf-8") as f:
+                    manifest = json.load(f)
+                ptr: dict[str, Any] = {}
+                if os.path.isfile(ptr_path):
+                    try:
+                        with open(ptr_path, "r", encoding="utf-8") as pf:
+                            ptr_raw = json.load(pf)
+                        if isinstance(ptr_raw, dict):
+                            ptr = ptr_raw
+                    except Exception:
+                        ptr = {}
+                if isinstance(manifest, dict):
+                    ceil = str(manifest.get("mode_ceiling") or "SHADOW").upper().strip()
+                    if ceil not in ("SHADOW", "ACTIVE"):
+                        ceil = "SHADOW"
+                    eff_mode = "ACTIVE" if (mcfg["mode"] == "ACTIVE" and ceil == "ACTIVE") else "SHADOW"
+                    raw_specs = manifest.get("specialists")
+                    specs_summary: dict[str, dict[str, Any]] = {}
+                    if isinstance(raw_specs, dict):
+                        for sp_id, sp_info in raw_specs.items():
+                            if not isinstance(sp_info, dict):
+                                continue
+                            specs_summary[str(sp_id)] = {
+                                "file": sp_info.get("file"),
+                                "tf": sp_info.get("tf"),
+                                "strategy_ids": list(sp_info.get("strategy_ids") or []),
+                                "oof_auc": sp_info.get("oof_auc"),
+                                "unseen_oot_auc": sp_info.get("unseen_oot_auc"),
+                                "has_ood_profile": bool(sp_info.get("has_ood_profile", False)),
+                                "feature_list_sha256": sp_info.get("feature_list_sha256"),
+                            }
+                    return {
+                        "loaded": True,
+                        "model_name": DEFAULT_MODEL_NAME,
+                        "model_version": str(manifest.get("bundle_version") or "3.0"),
+                        "bundle_id": str(ptr.get("active_bundle_id") or manifest.get("bundle_id") or ""),
+                        "rollback_bundle_id": ptr.get("rollback_bundle_id"),
+                        "mode_ceiling": ceil,
+                        "mode": eff_mode,
+                        "specialists": specs_summary,
+                        "router_config": manifest.get("router_config") or {},
+                        "ood_config": manifest.get("ood_config") or {},
+                        "artifacts_root": eff_art_root,
+                        "model_path": man_path,
+                        "veto_threshold": mcfg["veto_threshold"],
+                        "full_risk_threshold": mcfg["full_risk_threshold"],
+                        "oof_metrics": {},
+                        "unseen_coin_metrics": None,
+                    }
+        except Exception:
+            pass
+
     art = _load_artifact(mcfg["model_path"], cache)
     if art is None:
         return {

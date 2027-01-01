@@ -64,6 +64,9 @@ def _parse_iso_to_ms(raw_ts: str | None) -> int | None:
         return None
 
 
+_MIMIR_LOG_WARN_STATE = {"last_ts": 0.0, "suppressed": 0}
+
+
 def _log_mimir_event(event_base: dict | None, is_ghost: int, abstention_reason: str | None = None) -> None:
     if not event_base:
         return
@@ -73,8 +76,16 @@ def _log_mimir_event(event_base: dict | None, is_ghost: int, abstention_reason: 
         if abstention_reason:
             payload["abstention_reason"] = abstention_reason
         mimir_telemetry.log_signal_event(MIMIR_TELEMETRY_DB, payload)
-    except Exception:
-        pass
+    except Exception as exc:
+        now_s = time.time()
+        if (now_s - float(_MIMIR_LOG_WARN_STATE["last_ts"])) >= 60.0:
+            sup = int(_MIMIR_LOG_WARN_STATE["suppressed"])
+            suffix = f" (+{sup} suppressed)" if sup > 0 else ""
+            print(f"[MIMIR TELEMETRY WARN] log_signal_event failed{suffix}: {exc}")
+            _MIMIR_LOG_WARN_STATE["last_ts"] = now_s
+            _MIMIR_LOG_WARN_STATE["suppressed"] = 0
+        else:
+            _MIMIR_LOG_WARN_STATE["suppressed"] = int(_MIMIR_LOG_WARN_STATE["suppressed"]) + 1
 
 
 def _resolve_mimir_row(row: dict, config: dict | None = None) -> None:
@@ -1357,19 +1368,26 @@ def run_once(now_utc=None) -> None:
 
         sig["exec_tf"] = pair_tf
         _attach_ai_governor_telemetry(symbol, sig, ctx, pair_exec, config)
+        _mimir_logged = False
 
         if is_shadow_pair:
             if sig.get("brain") and tracker.get_open_shadow_trades(symbol, include_pending=True):
+                if mimir_event_base and mimir_event_base.get("decision") in ("VETO", "ABSTAIN"):
+                    _log_mimir_event(mimir_event_base, is_ghost=1)
                 print(f"[{now_str}] {symbol} [SHADOW] | Active/pending shadow trade — skipping duplicate {sig['triggers']}.")
                 continue
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
             _log_mimir_event(mimir_event_base, is_ghost=1)
+            _mimir_logged = True
             mode_tag = f"PENDING_LIMIT@{sig['entry']:.4f}" if sig.get("entry_mode") == "maker_retest" else "OPEN"
             print(f"[{now_str}] {symbol} [SHADOW] | Signal {sig['side']} {sig['triggers']} ({mode_tag}) logged to shadow_signals.csv.")
             continue
 
         first_trig = sig["triggers"].split()[0]
         if ai_fired_bar and first_trig == "SW":
+            if not _mimir_logged:
+                _log_mimir_event(mimir_event_base, is_ghost=1)
+                _mimir_logged = True
             continue
 
         if macro["active"]:
@@ -1470,9 +1488,14 @@ def run_once(now_utc=None) -> None:
         ex_out = tracker.open_trade_with_execution(sig, symbol, bar_ts, pair_cfg, ctx=ctx)
         if not ex_out.get("ok"):
             if ex_out.get("postonly_rejected"):
-                _log_mimir_event(mimir_event_base, is_ghost=1)
+                if not _mimir_logged:
+                    _log_mimir_event(mimir_event_base, is_ghost=1)
+                    _mimir_logged = True
                 print(f"[{now_str}] {symbol} | [POSTONLY_REJECTED] {ex_out.get('msg')} — logged to shadow_signals.csv.")
                 continue
+            if not _mimir_logged:
+                _log_mimir_event(mimir_event_base, is_ghost=1)
+                _mimir_logged = True
             if ex_out.get("closed_row"):
                 _handle_closed_trades([ex_out["closed_row"]], pair_cfg, state, bar_ts, df_15m=df_15m)
             err_txt = html.escape(str(ex_out.get("msg", "Unknown error")))
@@ -1486,7 +1509,12 @@ def run_once(now_utc=None) -> None:
             continue
 
         sig = ex_out["sig"]
-        _log_mimir_event(mimir_event_base, is_ghost=0)
+        if not _mimir_logged:
+            _m_dec = str((mimir_event_base or {}).get("decision") or "").upper()
+            _m_mode = str((mimir_event_base or {}).get("execution_mode") or "SHADOW").upper()
+            _is_g = 1 if (_m_dec in ("VETO", "ABSTAIN") or _m_mode == "SHADOW") else 0
+            _log_mimir_event(mimir_event_base, is_ghost=_is_g)
+            _mimir_logged = True
         state["alerts_today"] += 1
         pair_state["alerts_today"] = int(pair_state.get("alerts_today", 0) or 0) + 1
 
