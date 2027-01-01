@@ -64,7 +64,7 @@ def test_triple_barrier_dataset_and_vip0_tie_breaker():
 
     # Dataset only samples actual strategy setup bars (strictly fewer than total bars)
     df = _make_bars(420)
-    X, y, ts, f_names = ml_trainer.build_triple_barrier_dataset(df_map={"SOL-USDT": df}, tf="15m", forward_bars=24)
+    X, y, ts, f_names = ml_trainer.build_triple_barrier_dataset(df_map={"SOL-USDT": df}, tf="15m", forward_bars=24, feature_version="v1")
     assert list(f_names) == list(ml_scorer.ML_FEATURE_NAMES)
     assert len(f_names) == 13
     assert {"regime_4h_code", "utc_hour_sin", "utc_hour_cos", "strategy_id"}.issubset(set(f_names))
@@ -149,7 +149,7 @@ def test_ml_scorer_lgbm_dump_tiers_failopen_and_audit(tmp_path):
     assert r_veto["ml_tier"] == "VETO" and r_veto["risk_mult"] == 0.0
     r_full = ml_scorer.score_setup({"adx_4h": 28.0}, cfg, model_cache=cache)
     assert r_full["ml_tier"] == "FULL_RISK" and r_full["risk_mult"] == 1.0
-    assert "🧠 ML Meta:" in ml_scorer.format_ml_badge(r_full)
+    assert "🧠 Mimir v1.0:" in ml_scorer.format_ml_badge(r_full)
 
     # SHADOW mode forces risk_mult == 1.0 even on VETO
     cfg["ml_brain"]["mode"] = "SHADOW"
@@ -172,4 +172,4 @@ def test_ml_scorer_lgbm_dump_tiers_failopen_and_audit(tmp_path):
     summ = ml_scorer.summarize_ml_audit(t_csv, str(tmp_path / "none.csv"), days=30, now_ts=float(now))
     assert summ["tiers"]["FULL_RISK"]["n"] == 1 and summ["tiers"]["FULL_RISK"]["win_rate"] == 100.0
     assert summ["tiers"]["VETO"]["n"] == 1 and summ["tiers"]["VETO"]["avg_r"] == -1.0
-    assert "ML Meta-Labeler (Last 30d)" in ml_scorer.format_ml_audit_html(summ)
+    assert "Mimir Meta-Labeler (Last 30d)" in ml_scorer.format_ml_audit_html(summ)

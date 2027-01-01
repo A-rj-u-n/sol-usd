@@ -1903,8 +1903,15 @@ def _grade_file(path: str, symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) ->
     return closed_now, events
 
 
-def grade_open_trades(symbol: str, df_15m: pd.DataFrame, risk_cfg: dict) -> tuple[list[dict], list[dict]]:
-    _grade_file(SHADOW_FILE, symbol, df_15m, risk_cfg)
+def grade_open_trades(
+    symbol: str,
+    df_15m: pd.DataFrame,
+    risk_cfg: dict,
+    shadow_closed_out: list[dict] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    sh_closed, _ = _grade_file(SHADOW_FILE, symbol, df_15m, risk_cfg)
+    if shadow_closed_out is not None and sh_closed:
+        shadow_closed_out.extend(sh_closed)
     return _grade_file(TRADES_FILE, symbol, df_15m, risk_cfg)
 
 

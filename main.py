@@ -24,6 +24,8 @@ import hive_mind
 import indicators
 import intel_feed
 import market_specs
+import mimir_sync
+import mimir_telemetry
 import ml_scorer
 import news_sentinel
 import prosecutor
@@ -43,6 +45,70 @@ CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 CONFIG_EXAMPLE_FILE = os.path.join(BASE_DIR, "config.example.json")
 STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
 LOCK_FILE = os.path.join(BASE_DIR, ".bot.lock")
+MIMIR_TELEMETRY_DB = os.path.join(BASE_DIR, "mimir_telemetry.db")
+MIMIR_ARTIFACTS_ROOT = os.path.join(BASE_DIR, "artifacts")
+MIMIR_REGIME_BRIEF_PATH = os.path.join(MIMIR_ARTIFACTS_ROOT, "regime_brief.json")
+
+
+def _parse_iso_to_ms(raw_ts: str | None) -> int | None:
+    if not raw_ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw_ts).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return None
+
+
+def _log_mimir_event(event_base: dict | None, is_ghost: int, abstention_reason: str | None = None) -> None:
+    if not event_base:
+        return
+    try:
+        payload = dict(event_base)
+        payload["is_ghost"] = 1 if is_ghost else 0
+        if abstention_reason:
+            payload["abstention_reason"] = abstention_reason
+        mimir_telemetry.log_signal_event(MIMIR_TELEMETRY_DB, payload)
+    except Exception:
+        pass
+
+
+def _resolve_mimir_row(row: dict, config: dict | None = None) -> None:
+    try:
+        sym = str(row.get("symbol") or "").upper().strip()
+        ts_open_ms = _parse_iso_to_ms(row.get("timestamp_utc"))
+        if not sym or ts_open_ms is None:
+            return
+        strat_id = strategies.resolve_strategy_name(config or {})
+        ev_id = mimir_telemetry.make_event_id(sym, strat_id, ts_open_ms)
+        ts_close_ms = _parse_iso_to_ms(row.get("exit_time_utc")) or int(time.time() * 1000)
+        exit_px = float(row.get("exit_price") or 0.0)
+        mfe_r = float(row["mfe_r"]) if row.get("mfe_r") not in (None, "") else None
+        mae_r = float(row["mae_r"]) if row.get("mae_r") not in (None, "") else None
+        realized_r = float(row.get("r_multiple") or 0.0)
+        exit_reason = str(row.get("status") or "CLOSED")
+        slippage_bps = 0.0
+        try:
+            planned_px = float(row.get("planned_exit") or 0.0)
+            if planned_px > 0.0 and exit_px > 0.0:
+                slippage_bps = round(abs(exit_px - planned_px) / planned_px * 10_000.0, 2)
+        except (TypeError, ValueError):
+            slippage_bps = 0.0
+        mimir_telemetry.resolve_event(
+            MIMIR_TELEMETRY_DB,
+            event_id=ev_id,
+            ts_close_ms=ts_close_ms,
+            exit_price=exit_px,
+            mfe_r=mfe_r,
+            mae_r=mae_r,
+            realized_r=realized_r,
+            exit_reason=exit_reason,
+            slippage_bps=slippage_bps,
+        )
+    except Exception:
+        pass
 
 
 def load_json(path: str, default: dict) -> dict:
@@ -289,6 +355,7 @@ def _handle_closed_trades(
         mode_tag = f" [{tr['exec_mode'].upper()}]" if tr.get("exec_mode") in ("vst", "live") else ""
         sv = tr.get("setup_verdict") or tr.get("autopsy_tag") or "PENDING_4H"
         ev = tr.get("exit_verdict") or "PENDING_4H"
+        _resolve_mimir_row(tr, config)
         print(f"[CLOSED] {tr['signal_id']}{mode_tag}: {tr['status']} (${pnl:.2f} / {tr['r_multiple']}R) [{sv} / {ev}]")
 
         if notif_cfg.get("notify_on_close", True):
@@ -682,6 +749,7 @@ def run_once(now_utc=None) -> None:
     # Pre-fetch BTC 15m only if any active non-BTC pair enables Early Catcher rs_btc_mode='confirm'
     btc_sym = config.get("btc_symbol", "BTC-USDT")
     df_btc_15m = None
+    df_btc_4h_mimir = None
     for s_k in pairs:
         if str(pairs[s_k].get("mode", "off")).lower() == "off":
             continue
@@ -754,7 +822,10 @@ def run_once(now_utc=None) -> None:
             _handle_closed_trades(ex_closed, pair_cfg, state, bar_ts, df_15m=df_15m)
 
         # 1b. Grade OPEN paper trades, MFE/MAE on exchange trades, shadow signals & 4h post-exit autopsy
-        closed, events = tracker.grade_open_trades(symbol, df_15m, pair_risk)
+        sh_closed: list[dict] = []
+        closed, events = tracker.grade_open_trades(symbol, df_15m, pair_risk, shadow_closed_out=sh_closed)
+        for sh_row in sh_closed:
+            _resolve_mimir_row(sh_row, pair_cfg)
         for ev in events:
             if ev["type"] == "TIME_STOP_REQ":
                 _handle_time_stop_request(ev, pair_cfg, state, bar_ts, df_15m=df_15m)
@@ -1147,18 +1218,50 @@ def run_once(now_utc=None) -> None:
         except Exception:
             pass
 
-        # Phase 4D Lightweight ML Meta-Labeler (fail-open; SHADOW = 1.0x advisory only)
+        # Phase 4D / Mimir v2.1 Lightweight ML Meta-Labeler (fail-open; SHADOW = 1.0x advisory only)
+        ml_feats: dict = {}
         ml_res = {"ml_prob": None, "ml_tier": "UNAVAILABLE", "risk_mult": 1.0, "mode": "SHADOW"}
         try:
             ml_feats = dict(analog_search.compute_bar_features(df_15m, df_4h=(df_4h if pair_tf != "4h" else None), tf=pair_tf))
             ml_feats["oi_delta"] = float(whale_res.get("oi_delta_pct", 0.0) or 0.0)
             ml_feats["funding_z"] = float(whale_res.get("funding_z", 0.0) or 0.0)
-            ml_feats["side_flag"] = 1.0 if str(sig.get("side") or "").upper() == "LONG" else -1.0
+            side_flag = 1.0 if str(sig.get("side") or "").upper() == "LONG" else -1.0
+            ml_feats["side_flag"] = side_flag
             ml_feats["regime_4h_code"] = ml_scorer.regime_to_code(cur_regime)
-            h_sin, h_cos = ml_scorer.utc_hour_cyclic(bar_ts)
-            ml_feats["utc_hour_sin"] = h_sin
-            ml_feats["utc_hour_cos"] = h_cos
             ml_feats["strategy_id"] = ml_scorer.strategy_to_id(pair_strat_name)
+            # Mimir v2.1 trade-aligned veteran context (BTC context fail-open as NaN if unavailable; no UTC clock)
+            is_btc_sym = (symbol.upper() == btc_sym.upper())
+            btc_ctx_df = df_15m if is_btc_sym else (df_btc_15m if pair_tf == "15m" else None)
+            btc_ctx_4h = df_4h if (is_btc_sym and pair_tf != "4h") else df_btc_4h_mimir
+            if (not is_btc_sym) and btc_ctx_df is None:
+                try:
+                    btc_ctx_df = bingx_api.fetch_klines(btc_sym, pair_tf, min(limits.get(pair_tf, 300), 300), api_cfg)
+                    if pair_tf == "15m" and btc_ctx_df is not None:
+                        df_btc_15m = btc_ctx_df
+                except Exception:
+                    btc_ctx_df = None
+            if (not is_btc_sym) and btc_ctx_4h is None:
+                try:
+                    btc_ctx_4h = bingx_api.fetch_klines(btc_sym, "4h", 120, api_cfg)
+                    if btc_ctx_4h is not None:
+                        df_btc_4h_mimir = btc_ctx_4h
+                except Exception:
+                    btc_ctx_4h = None
+            _, live_atr_arr = analog_search.compute_feature_matrix(df_15m, df_4h=(df_4h if pair_tf != "4h" else None), tf=pair_tf)
+            last_atr = float(live_atr_arr[-1]) if len(live_atr_arr) else 0.0
+            live_sl_dist = abs(float(sig["entry"]) - float(sig["sl"]))
+            live_sl_mult = (live_sl_dist / last_atr) if (last_atr > 0.0 and live_sl_dist > 0.0) else 1.0
+            vet_feats = ml_scorer.compute_veteran_context_bar_features(
+                df_15m,
+                df_btc=btc_ctx_df,
+                df_btc_4h=btc_ctx_4h,
+                tf=pair_tf,
+                atr=live_atr_arr,
+                sl_atr_mult=live_sl_mult,
+                entry_mode=str(sig.get("entry_mode") or "maker"),
+                is_btc=is_btc_sym,
+            )
+            ml_feats.update(ml_scorer.trade_align_veteran_features(vet_feats, side_flag))
             ml_res = ml_scorer.score_setup(ml_feats, pair_cfg)
             if ml_res.get("ml_prob") is not None:
                 ctx["ml_prob"] = ml_res["ml_prob"]
@@ -1168,6 +1271,36 @@ def run_once(now_utc=None) -> None:
         except Exception:
             pass
 
+        # Mimir Phase 1 (v2.2) advisory brief & unified telemetry payload (strictly SHADOW/fail-open)
+        mimir_event_base = None
+        try:
+            brief_path = str((pair_cfg.get("ml_brain") or {}).get("regime_brief_path") or MIMIR_REGIME_BRIEF_PATH)
+            _regime_brief = mimir_sync.load_regime_brief(brief_path)
+            _tier_raw = str(ml_res.get("ml_tier") or "UNAVAILABLE").upper().strip()
+            _dec_map = {"FULL_RISK": "FULL_RISK", "HALF_RISK": "HALF_RISK", "VETO": "VETO"}
+            _decision = _dec_map.get(_tier_raw, "ABSTAIN")
+            _abst_reason = None if _decision != "ABSTAIN" else "model_unavailable"
+            _side_i = 1 if str(sig.get("side") or "").upper() == "LONG" else -1
+            mimir_event_base = {
+                "symbol": symbol,
+                "strategy_id": pair_strat_name,
+                "ts_open_ms": int(bar_ts),
+                "regime_id": str(cur_regime or "UNKNOWN"),
+                "side_flag": _side_i,
+                "execution_mode": str(ml_res.get("mode") or "SHADOW").upper(),
+                "decision": _decision,
+                "mimir_score": float(ml_res["ml_prob"]) if ml_res.get("ml_prob") is not None else 0.0,
+                "model_version": str(ml_res.get("model_version") or "unknown"),
+                "entry_price": float(sig["entry"]),
+                "funding_z": float(whale_res["funding_z"]) if whale_res.get("funding_z") not in (None, "") else None,
+                "oi_delta": float(whale_res["oi_delta_pct"]) if whale_res.get("oi_delta_pct") not in (None, "") else None,
+                "abstention_reason": _abst_reason,
+                "features_json": ml_feats,
+                "brief_is_stale": bool(_regime_brief.get("is_stale", True)),
+            }
+        except Exception:
+            mimir_event_base = None
+
         sig["exec_tf"] = pair_tf
         _attach_ai_governor_telemetry(symbol, sig, ctx, pair_exec, config)
 
@@ -1176,6 +1309,7 @@ def run_once(now_utc=None) -> None:
                 print(f"[{now_str}] {symbol} [SHADOW] | Active/pending shadow trade — skipping duplicate {sig['triggers']}.")
                 continue
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
+            _log_mimir_event(mimir_event_base, is_ghost=1)
             mode_tag = f"PENDING_LIMIT@{sig['entry']:.4f}" if sig.get("entry_mode") == "maker_retest" else "OPEN"
             print(f"[{now_str}] {symbol} [SHADOW] | Signal {sig['side']} {sig['triggers']} ({mode_tag}) logged to shadow_signals.csv.")
             continue
@@ -1186,17 +1320,20 @@ def run_once(now_utc=None) -> None:
 
         if macro["active"]:
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
+            _log_mimir_event(mimir_event_base, is_ghost=1)
             print(f"[{now_str}] {symbol} | Macro Shield active — logged as shadow.")
             continue
 
         if bar_ts < pair_state.get("shock_pause_until_ts", 0):
             if not (first_trig == "SW" and pair_state.get("shock_allow_sw", False)):
                 tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
+                _log_mimir_event(mimir_event_base, is_ghost=1)
                 print(f"[{now_str}] {symbol} | Shock pause active — logged as shadow.")
                 continue
 
         if not in_session(pair_strat.get("trade_session", "0000-2359")):
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
+            _log_mimir_event(mimir_event_base, is_ghost=1)
             print(f"[{now_str}] {symbol} | Outside UTC session — logged as shadow.")
             continue
 
@@ -1210,6 +1347,7 @@ def run_once(now_utc=None) -> None:
             or (max_wk > 0 and wk_pnl_pct <= -max_wk)
         ):
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
+            _log_mimir_event(mimir_event_base, is_ghost=1)
             print(f"[{now_str}] {symbol} | Daily/weekly lock active — logged as shadow.")
             continue
 
@@ -1228,6 +1366,7 @@ def run_once(now_utc=None) -> None:
         )
         if not can_open:
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
+            _log_mimir_event(mimir_event_base, is_ghost=1)
             if "max" in str(stack_reason).lower():
                 ghost_tracker.spawn_ghost(
                     state, symbol, pair_tf, pair_strat_name, "MAX_POS", str(stack_reason),
@@ -1244,6 +1383,7 @@ def run_once(now_utc=None) -> None:
         )
         if not port_ok:
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
+            _log_mimir_event(mimir_event_base, is_ghost=1)
             pr_s = str(port_reason or "")
             g_rsn = "BUCKET_CAP" if "BUCKET_CAP" in pr_s else ("MAX_POS" if "max open positions" in pr_s.lower() else "")
             if g_rsn:
@@ -1268,6 +1408,7 @@ def run_once(now_utc=None) -> None:
         bars_since = (bar_ts - p_last_exit) // pair_bar_ms
         if p_last_exit > 0 and bars_since < cd_req:
             tracker.log_shadow_signal(sig, symbol, bar_ts, ctx=ctx)
+            _log_mimir_event(mimir_event_base, is_ghost=1)
             print(f"[{now_str}] {symbol} | Cooldown active ({bars_since}/{cd_req} bars) — logged as shadow.")
             continue
 
@@ -1275,6 +1416,7 @@ def run_once(now_utc=None) -> None:
         ex_out = tracker.open_trade_with_execution(sig, symbol, bar_ts, pair_cfg, ctx=ctx)
         if not ex_out.get("ok"):
             if ex_out.get("postonly_rejected"):
+                _log_mimir_event(mimir_event_base, is_ghost=1)
                 print(f"[{now_str}] {symbol} | [POSTONLY_REJECTED] {ex_out.get('msg')} — logged to shadow_signals.csv.")
                 continue
             if ex_out.get("closed_row"):
@@ -1290,6 +1432,7 @@ def run_once(now_utc=None) -> None:
             continue
 
         sig = ex_out["sig"]
+        _log_mimir_event(mimir_event_base, is_ghost=0)
         state["alerts_today"] += 1
         pair_state["alerts_today"] = int(pair_state.get("alerts_today", 0) or 0) + 1
 

@@ -27,6 +27,7 @@ import ghost_tracker
 import hive_mind
 import intel_feed
 import market_specs
+import mimir_telemetry
 import ml_scorer
 import news_sentinel
 import onboard_lab
@@ -1053,11 +1054,18 @@ def start_drift_audit_worker(config: dict, symbol: str | None = None, state: dic
             gh_sum = ghost_tracker.summarize_ghosts(csv_path=tracker.SHADOW_FILE, days=30)
             vlm_sum = vlm_jury.summarize_vlm_grades(trades_csv=tracker.TRADES_FILE, shadow_csv=tracker.SHADOW_FILE, days=30)
             ml_sum = ml_scorer.summarize_ml_audit(trades_csv=tracker.TRADES_FILE, shadow_csv=tracker.SHADOW_FILE, days=30)
+            tel_html = ""
+            try:
+                tel_sum = mimir_telemetry.get_audit_summary(mimir_telemetry.DEFAULT_DB_PATH, lookback_days=30)
+                tel_html = mimir_telemetry.format_telemetry_audit_html(tel_sum)
+            except Exception:
+                tel_html = ""
             msg = (
                 drift_auditor.format_drift_audit_html(rep)
                 + ghost_tracker.format_ghost_audit_html(gh_sum)
                 + vlm_jury.format_vlm_audit_html(vlm_sum)
                 + ml_scorer.format_ml_audit_html(ml_sum)
+                + tel_html
             )
             send_telegram(msg, state=state)
         except Exception as e:

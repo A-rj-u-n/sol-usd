@@ -446,7 +446,7 @@ def test_execution_maker_retest_limit_and_test_only_bracket(monkeypatch):
     assert calls[0][1] == "/openApi/swap/v2/trade/order/test"
     assert calls[0][2]["type"] == "LIMIT"
     assert calls[0][2]["price"] == 24.5
-    assert calls[0][2]["timeInForce"] == "GTC"
+    assert calls[0][2]["timeInForce"] == "PostOnly"
     assert "STOP_MARKET" in calls[0][2]["stopLoss"]
     assert "TAKE_PROFIT" in calls[0][2]["takeProfit"]
 
