@@ -26,6 +26,7 @@ DEFAULT_MODEL_NAME = "Mimir"
 DEFAULT_LEGACY_VERSION = "1.0"
 MIMIR_V2_VERSION = "2.0"
 MIMIR_V21_VERSION = "2.1"
+MIMIR_V25_VERSION = "2.5"
 
 MAKER_FEE_RATE = 0.0002  # 0.02% VIP 0 maker
 TAKER_FEE_RATE = 0.0005  # 0.05% VIP 0 taker
@@ -134,6 +135,23 @@ ML_V21_EXTRA_FEATURE_NAMES = (
 )
 
 ML_V21_FEATURE_NAMES = ML_V21_BASE_FEATURE_NAMES + ML_V21_EXTRA_FEATURE_NAMES
+
+# v2.5 (+11 scale-invariant, strictly causal Binance USDS-M derivatives features = 38 total)
+ML_V25_DERIVATIVES_FEATURE_NAMES = (
+    "oi_pct_1h",
+    "oi_pct_4h",
+    "oi_pct_24h",
+    "oi_z_24h",
+    "oi_price_divergence",
+    "ls_global_z",
+    "ls_top_pos_z",
+    "smart_vs_retail_ls",
+    "taker_imbalance_1h",
+    "funding_persistence_24h",
+    "squeeze_coil_score",
+)
+
+ML_V25_FEATURE_NAMES = ML_V21_FEATURE_NAMES + ML_V25_DERIVATIVES_FEATURE_NAMES
 
 _MODEL_CACHE: dict[str, dict[str, Any]] = {}
 
@@ -423,6 +441,260 @@ def trade_align_veteran_row(vet_row: np.ndarray, side_flag: float) -> np.ndarray
     ], dtype=np.float64)
 
 
+def _safe_log_pos(arr: np.ndarray) -> np.ndarray:
+    out = np.full(len(arr), np.nan, dtype=np.float64)
+    valid = np.isfinite(arr) & (arr > 0.0)
+    out[valid] = np.log(arr[valid])
+    return out
+
+
+def _rolling_zscore_arr(arr: np.ndarray, window: int, min_periods: int = 24) -> np.ndarray:
+    s = pd.Series(arr, dtype="float64")
+    win = max(2, int(window))
+    mp = max(2, min(win, int(min_periods)))
+    mean = s.rolling(win, min_periods=mp).mean().to_numpy(dtype=np.float64)
+    std = s.rolling(win, min_periods=mp).std(ddof=0).to_numpy(dtype=np.float64)
+    out = np.full(len(arr), np.nan, dtype=np.float64)
+    valid = np.isfinite(arr) & np.isfinite(mean) & np.isfinite(std) & (std > 1e-12)
+    out[valid] = (arr[valid] - mean[valid]) / std[valid]
+    return out
+
+
+def align_funding_persistence_causal(
+    eval_ts: np.ndarray,
+    df_funding: pd.DataFrame | None,
+    window_periods: int = 3,
+) -> np.ndarray:
+    """
+    Strictly causal trailing 24h mean of funding rate (3 x 8h settlements by default)
+    aligned with `funding_ts <= eval_ts`. Missing/early rows stay `np.nan`.
+    """
+    n = len(eval_ts)
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n == 0 or df_funding is None or df_funding.empty:
+        return out
+    ts_col = "ts" if "ts" in df_funding.columns else ("fundingTime" if "fundingTime" in df_funding.columns else None)
+    fr_col = "funding_rate" if "funding_rate" in df_funding.columns else ("fundingRate" if "fundingRate" in df_funding.columns else None)
+    if ts_col is None or fr_col is None:
+        return out
+
+    fdf = df_funding[[ts_col, fr_col]].copy()
+    fdf[ts_col] = pd.to_numeric(fdf[ts_col], errors="coerce")
+    fdf[fr_col] = pd.to_numeric(fdf[fr_col], errors="coerce")
+    fdf = fdf.dropna().drop_duplicates(subset=[ts_col], keep="last").sort_values(ts_col).reset_index(drop=True)
+    if fdf.empty:
+        return out
+
+    f_ts = fdf[ts_col].to_numpy(dtype=np.int64)
+    f_roll = fdf[fr_col].rolling(max(1, int(window_periods)), min_periods=1).mean().to_numpy(dtype=np.float64)
+    idx = np.searchsorted(f_ts, np.asarray(eval_ts, dtype=np.int64), side="right") - 1
+    valid = idx >= 0
+    out[valid] = f_roll[idx[valid]]
+    return out
+
+
+def _align_metrics_asof_causal(eval_ts: np.ndarray, df_metrics: pd.DataFrame | None) -> pd.DataFrame:
+    """
+    Aligns derivatives metrics strictly backward via `pd.merge_asof(direction="backward")`
+    so NO metric row with `metric_ts > eval_ts` can ever leak into a bar.
+    """
+    cols = (
+        "sum_open_interest",
+        "count_long_short_ratio",
+        "sum_toptrader_long_short_ratio",
+        "sum_taker_long_short_vol_ratio",
+    )
+    n = len(eval_ts)
+    empty = pd.DataFrame({c: np.full(n, np.nan, dtype=np.float64) for c in cols})
+    if n == 0 or df_metrics is None or df_metrics.empty or "ts" not in df_metrics.columns:
+        return empty
+
+    right = df_metrics.copy()
+    right["ts"] = pd.to_numeric(right["ts"], errors="coerce")
+    right = right.dropna(subset=["ts"]).drop_duplicates(subset=["ts"], keep="last").sort_values("ts").reset_index(drop=True)
+    if right.empty:
+        return empty
+    right["ts"] = right["ts"].astype(np.int64)
+    for c in cols:
+        if c in right.columns:
+            right[c] = pd.to_numeric(right[c], errors="coerce").astype(np.float64)
+        else:
+            right[c] = np.nan
+
+    left = pd.DataFrame({
+        "_orig_pos": np.arange(n, dtype=np.int64),
+        "eval_ts": np.asarray(eval_ts, dtype=np.int64),
+    }).sort_values("eval_ts").reset_index(drop=True)
+
+    merged = pd.merge_asof(
+        left,
+        right[["ts"] + list(cols)],
+        left_on="eval_ts",
+        right_on="ts",
+        direction="backward",
+    )
+    merged = merged.sort_values("_orig_pos").reset_index(drop=True)
+    return merged[list(cols)]
+
+
+def compute_derivatives_feature_matrix(
+    df: pd.DataFrame,
+    df_metrics: pd.DataFrame | None = None,
+    side_flags: np.ndarray | float = 1.0,
+    atr: np.ndarray | None = None,
+    atr_rank: np.ndarray | None = None,
+    funding_z: np.ndarray | None = None,
+    df_funding: pd.DataFrame | None = None,
+    tf: str = "15m",
+) -> np.ndarray:
+    """
+    Computes the 11 scale-invariant, strictly causal Mimir v2.5 derivatives features
+    (shape [N, 11]) using `eval_ts = df["ts"] + bar_ms - 1` and backward `merge_asof`
+    (`metric_ts <= eval_ts`). Missing/early rows stay `np.nan`.
+    """
+    n = len(df)
+    n_cols = len(ML_V25_DERIVATIVES_FEATURE_NAMES)
+    if n == 0:
+        return np.zeros((0, n_cols), dtype=np.float64)
+
+    tf_l = str(tf or "15m").lower().strip()
+    bar_ms = _TF_MS.get(tf_l, 900_000)
+    b1h, b4h, b24h, _ = _bars_per_window(tf_l)
+    b7d = max(2, int(round(7 * 86_400_000 / bar_ms)))
+
+    h = df["high"].to_numpy(dtype=np.float64)
+    l = df["low"].to_numpy(dtype=np.float64)
+    c = df["close"].to_numpy(dtype=np.float64)
+    bar_ts = df["ts"].to_numpy(dtype=np.int64) if "ts" in df.columns else np.arange(n, dtype=np.int64) * bar_ms
+    eval_ts = bar_ts + int(bar_ms) - 1
+
+    if np.ndim(side_flags) == 0:
+        sf_arr = np.full(n, 1.0 if float(side_flags) >= 0.0 else -1.0, dtype=np.float64)
+    else:
+        raw_sf = np.asarray(side_flags, dtype=np.float64)
+        sf_arr = np.where(raw_sf >= 0.0, 1.0, -1.0)
+
+    if atr is None or len(atr) != n:
+        prev_c = np.empty(n, dtype=np.float64)
+        prev_c[0] = c[0]
+        prev_c[1:] = c[:-1]
+        tr = np.maximum(h - l, np.maximum(np.abs(h - prev_c), np.abs(l - prev_c)))
+        atr_arr = pd.Series(tr).ewm(alpha=1.0 / 14.0, adjust=False).mean().to_numpy(dtype=np.float64)
+    else:
+        atr_arr = np.asarray(atr, dtype=np.float64)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        atr_pct = np.where((c > 0.0) & np.isfinite(atr_arr), atr_arr / c, np.nan)
+
+    if atr_rank is None or len(atr_rank) != n:
+        ar_s = pd.Series(atr_pct, dtype="float64")
+        atr_rank_arr = ar_s.rolling(min(100, max(10, n)), min_periods=10).rank(pct=True).to_numpy(dtype=np.float64) * 100.0
+    else:
+        atr_rank_arr = np.asarray(atr_rank, dtype=np.float64)
+
+    if funding_z is None or len(funding_z) != n:
+        fz_arr = np.zeros(n, dtype=np.float64)
+    else:
+        fz_arr = np.nan_to_num(np.asarray(funding_z, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+
+    aligned = _align_metrics_asof_causal(eval_ts, df_metrics)
+    oi = aligned["sum_open_interest"].to_numpy(dtype=np.float64)
+    ls_glob = aligned["count_long_short_ratio"].to_numpy(dtype=np.float64)
+    ls_top = aligned["sum_toptrader_long_short_ratio"].to_numpy(dtype=np.float64)
+    taker_ls = aligned["sum_taker_long_short_vol_ratio"].to_numpy(dtype=np.float64)
+
+    oi_pct_1h = _pct_return_lag(oi, b1h)
+    oi_pct_4h = _pct_return_lag(oi, b4h)
+    oi_pct_24h = _pct_return_lag(oi, b24h)
+    oi_z_24h = _rolling_zscore_arr(oi_pct_1h, window=b7d, min_periods=max(12, b24h // 4))
+
+    ret_4h = _pct_return_lag(c, b4h)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        oi_price_div = np.where(
+            np.isfinite(oi_pct_4h) & np.isfinite(ret_4h) & np.isfinite(atr_pct),
+            oi_pct_4h * np.tanh((ret_4h * sf_arr) / (2.0 * atr_pct + 1e-8)),
+            np.nan,
+        )
+
+    log_ls_glob = _safe_log_pos(ls_glob)
+    log_ls_top = _safe_log_pos(ls_top)
+    ls_global_z = _rolling_zscore_arr(log_ls_glob, window=b7d, min_periods=max(12, b24h // 4))
+    ls_top_pos_z = _rolling_zscore_arr(log_ls_top, window=b7d, min_periods=max(12, b24h // 4))
+
+    with np.errstate(invalid="ignore"):
+        smart_vs_retail = np.where(
+            np.isfinite(log_ls_top) & np.isfinite(log_ls_glob),
+            log_ls_top - log_ls_glob,
+            np.nan,
+        )
+
+    log_taker = _safe_log_pos(taker_ls)
+    taker_roll = pd.Series(log_taker, dtype="float64").rolling(b1h, min_periods=1).mean().to_numpy(dtype=np.float64)
+    taker_imbalance_1h = np.where(np.isfinite(taker_roll), taker_roll * sf_arr, np.nan)
+
+    funding_persistence_24h = align_funding_persistence_causal(eval_ts, df_funding, window_periods=3)
+
+    ls_z_safe = np.nan_to_num(ls_global_z, nan=0.0, posinf=0.0, neginf=0.0)
+    atr_rank_clipped = np.clip(np.nan_to_num(atr_rank_arr, nan=50.0, posinf=100.0, neginf=0.0), 0.0, 100.0)
+    with np.errstate(invalid="ignore"):
+        squeeze_coil = np.where(
+            np.isfinite(oi_z_24h),
+            np.maximum(0.0, oi_z_24h)
+            * (1.0 - atr_rank_clipped / 100.0)
+            * np.clip(-sf_arr * (0.5 * ls_z_safe + 0.5 * fz_arr), -3.0, 3.0),
+            np.nan,
+        )
+
+    return np.column_stack([
+        oi_pct_1h,
+        oi_pct_4h,
+        oi_pct_24h,
+        oi_z_24h,
+        oi_price_div,
+        ls_global_z,
+        ls_top_pos_z,
+        smart_vs_retail,
+        taker_imbalance_1h,
+        funding_persistence_24h,
+        squeeze_coil,
+    ])
+
+
+def compute_derivatives_bar_features(
+    df: pd.DataFrame,
+    df_metrics: pd.DataFrame | None,
+    side_flag: float,
+    atr: np.ndarray | None = None,
+    atr_rank: np.ndarray | None = None,
+    funding_z: np.ndarray | float | None = None,
+    df_funding: pd.DataFrame | None = None,
+    tf: str = "15m",
+    idx: int = -1,
+) -> dict[str, float]:
+    """Returns the 11 Mimir v2.5 derivatives features for closed bar `idx` (default latest)."""
+    if df is None or df.empty:
+        return {k: float("nan") for k in ML_V25_DERIVATIVES_FEATURE_NAMES}
+    n = len(df)
+    fz_arr = None
+    if funding_z is not None:
+        if np.ndim(funding_z) == 0:
+            fz_arr = np.full(n, float(funding_z), dtype=np.float64)
+        else:
+            fz_arr = np.asarray(funding_z, dtype=np.float64)
+    mat = compute_derivatives_feature_matrix(
+        df,
+        df_metrics=df_metrics,
+        side_flags=float(side_flag),
+        atr=atr,
+        atr_rank=atr_rank,
+        funding_z=fz_arr,
+        df_funding=df_funding,
+        tf=tf,
+    )
+    row = mat[idx]
+    return {k: float(row[j]) for j, k in enumerate(ML_V25_DERIVATIVES_FEATURE_NAMES)}
+
+
 def get_ml_cfg(cfg: dict[str, Any] | None) -> dict[str, Any]:
     raw = (cfg or {}).get("ml_brain") or {}
     mode = str(raw.get("mode", "SHADOW")).upper().strip()
@@ -486,17 +758,26 @@ def _load_artifact(model_path: str, cache: dict[str, dict[str, Any]]) -> dict[st
         return None
 
 
-def _align_features(features_dict: dict[str, Any], feature_names: list[str]) -> np.ndarray:
-    """Strict feature_names alignment with NaN/Inf-safe coercion to float64."""
-    vec = np.zeros(len(feature_names), dtype=np.float64)
+def _align_features(features_dict: dict[str, Any], feature_names: list[str], preserve_nan: bool = False) -> np.ndarray:
+    """
+    Strict feature_names alignment.
+    - When `preserve_nan=True` (LightGBM native `NaN` routing), missing/non-finite
+      values stay `np.nan` so `_eval_lgbm_tree` follows each split's `default_left`.
+    - When `preserve_nan=False` (`numpy_logreg` fallback), non-finite values coerce to `0.0`.
+    """
+    fallback = np.nan if preserve_nan else 0.0
+    vec = np.full(len(feature_names), fallback, dtype=np.float64)
     for i, name in enumerate(feature_names):
-        raw = features_dict.get(name, 0.0) if isinstance(features_dict, dict) else 0.0
+        raw = features_dict.get(name, fallback) if isinstance(features_dict, dict) else fallback
+        if raw is None:
+            vec[i] = fallback
+            continue
         try:
             v = float(raw)
         except (TypeError, ValueError):
-            v = 0.0
+            v = fallback
         if not math.isfinite(v):
-            v = 0.0
+            v = fallback
         vec[i] = v
     return vec
 
@@ -506,11 +787,18 @@ def _eval_lgbm_tree(node: dict[str, Any], x: np.ndarray) -> float:
     while "leaf_value" not in cur:
         f_idx = int(cur.get("split_feature", 0))
         thr = float(cur.get("threshold", 0.0))
-        val = float(x[f_idx]) if 0 <= f_idx < len(x) else 0.0
+        val = float(x[f_idx]) if 0 <= f_idx < len(x) else float("nan")
+        missing_type = str(cur.get("missing_type", "NaN"))
+        dec = str(cur.get("decision_type", "<="))
         if math.isnan(val):
+            if missing_type == "None":
+                # LightGBM treats NaN as 0.0 when no missing values were seen on this split
+                go_left = (0.0 <= thr) if dec == "<=" else (0.0 < thr)
+            else:
+                go_left = bool(cur.get("default_left", True))
+        elif missing_type == "Zero" and val == 0.0:
             go_left = bool(cur.get("default_left", True))
         else:
-            dec = str(cur.get("decision_type", "<="))
             go_left = (val <= thr) if dec == "<=" else (val < thr)
         cur = cur.get("left_child") if go_left else cur.get("right_child")
         if not isinstance(cur, dict):
@@ -551,7 +839,8 @@ def infer_artifact_prob(model_path: str, expected_feature_names: list[str] | tup
     if expected_feature_names is not None and f_names != [str(x) for x in expected_feature_names]:
         raise ValueError("Artifact feature_names do not match expected_feature_names")
     neutral = {name: 0.0 for name in f_names}
-    x = _align_features(neutral, f_names)
+    is_lgbm = str(art.get("model_type") or "").lower() == "lightgbm_dump"
+    x = _align_features(neutral, f_names, preserve_nan=is_lgbm)
     raw_logit = _predict_raw_logit(art, x)
     if not math.isfinite(raw_logit):
         raise ValueError(f"Non-finite raw logit: {raw_logit!r}")
@@ -629,7 +918,8 @@ def score_setup(
         m_name = str(art.get("model_name") or DEFAULT_MODEL_NAME)
         m_ver = str(art.get("model_version") or DEFAULT_LEGACY_VERSION)
         f_names = list(art["feature_names"])
-        x = _align_features(features_dict, f_names)
+        is_lgbm = str(art.get("model_type") or "").lower() == "lightgbm_dump"
+        x = _align_features(features_dict, f_names, preserve_nan=is_lgbm)
         raw_logit = _predict_raw_logit(art, x)
         cal = art.get("calibration") or {}
         cal_a = float(cal.get("a", 1.0))

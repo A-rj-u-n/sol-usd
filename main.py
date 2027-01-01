@@ -19,6 +19,7 @@ import charting
 import drift_auditor
 import ephemeral_engine
 import execution
+import fetch_mimir_derivatives
 import ghost_tracker
 import hive_mind
 import indicators
@@ -1248,6 +1249,7 @@ def run_once(now_utc=None) -> None:
                 except Exception:
                     btc_ctx_4h = None
             _, live_atr_arr = analog_search.compute_feature_matrix(df_15m, df_4h=(df_4h if pair_tf != "4h" else None), tf=pair_tf)
+            live_atr_rank_arr = _.copy()[:, 1] if _.shape[0] else None
             last_atr = float(live_atr_arr[-1]) if len(live_atr_arr) else 0.0
             live_sl_dist = abs(float(sig["entry"]) - float(sig["sl"]))
             live_sl_mult = (live_sl_dist / last_atr) if (last_atr > 0.0 and live_sl_dist > 0.0) else 1.0
@@ -1262,6 +1264,25 @@ def run_once(now_utc=None) -> None:
                 is_btc=is_btc_sym,
             )
             ml_feats.update(ml_scorer.trade_align_veteran_features(vet_feats, side_flag))
+            # Mimir Phase 2 (v2.5) fail-open live derivatives parity (same eval_ts = bar_ts + bar_ms - 1 cutoff)
+            drv_ctx: dict = {"ok": False, "df_metrics": None, "oi_delta": None}
+            try:
+                eval_ts_ms = int(bar_ts) + int(pair_bar_ms) - 1
+                drv_ctx = fetch_mimir_derivatives.get_live_derivatives_context(
+                    symbol, ttl_sec=300, timeout_sec=5, eval_ts_ms=eval_ts_ms
+                )
+                drv_feats = ml_scorer.compute_derivatives_bar_features(
+                    df_15m,
+                    df_metrics=drv_ctx.get("df_metrics"),
+                    side_flag=side_flag,
+                    atr=live_atr_arr,
+                    atr_rank=live_atr_rank_arr,
+                    funding_z=ml_feats.get("funding_z", 0.0),
+                    tf=pair_tf,
+                )
+                ml_feats.update(drv_feats)
+            except Exception:
+                pass
             ml_res = ml_scorer.score_setup(ml_feats, pair_cfg)
             if ml_res.get("ml_prob") is not None:
                 ctx["ml_prob"] = ml_res["ml_prob"]
@@ -1293,7 +1314,11 @@ def run_once(now_utc=None) -> None:
                 "model_version": str(ml_res.get("model_version") or "unknown"),
                 "entry_price": float(sig["entry"]),
                 "funding_z": float(whale_res["funding_z"]) if whale_res.get("funding_z") not in (None, "") else None,
-                "oi_delta": float(whale_res["oi_delta_pct"]) if whale_res.get("oi_delta_pct") not in (None, "") else None,
+                "oi_delta": (
+                    float(drv_ctx["oi_delta"])
+                    if (drv_ctx.get("oi_delta") is not None)
+                    else (float(whale_res["oi_delta_pct"]) if whale_res.get("oi_delta_pct") not in (None, "") else None)
+                ),
                 "abstention_reason": _abst_reason,
                 "features_json": ml_feats,
                 "brief_is_stale": bool(_regime_brief.get("is_stale", True)),

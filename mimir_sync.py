@@ -109,10 +109,17 @@ def build_bundle_manifest(
     mode_ceiling: str = "SHADOW",
     schema_version: int = SCHEMA_VERSION,
     created_ts_ms: int | None = None,
+    phase2a_gate_passed: bool | None = None,
+    phase2b_replay_gate_passed: bool | None = None,
+    replay_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     LOQ-side packager: computes SHA-256 hashes for the feature schema and every cohort
     artifact, then atomically writes `manifest.json` inside `bundle_dir`.
+
+    Hard dual-gate lock: refuses to stamp `mode_ceiling="ACTIVE"` unless BOTH
+    Phase 2A (`ml_trainer.py` `promotion_gate.passed`) AND Phase 2B
+    (`causal_replay.py` `replay_gate_passed`) return `True`.
     """
     bdir = os.path.abspath(bundle_dir)
     if not os.path.isdir(bdir):
@@ -131,6 +138,7 @@ def build_bundle_manifest(
         raise ValueError("feature_names must be non-empty")
 
     cohort_entries: dict[str, dict[str, Any]] = {}
+    cohort_p2a_flags: list[bool] = []
     for cohort_name, spec in cohorts.items():
         if not isinstance(spec, dict):
             raise ValueError(f"Cohort entry {cohort_name!r} must be a dict")
@@ -142,12 +150,33 @@ def build_bundle_manifest(
         unseen_oot_auc = float(spec["unseen_oot_auc"])
         if not (math.isfinite(oof_auc) and math.isfinite(unseen_oot_auc)):
             raise ValueError(f"Cohort {cohort_name!r} AUCs must be finite floats")
+        try:
+            with open(fpath, "r", encoding="utf-8") as af:
+                art_obj = json.load(af)
+            p2a_ok = bool(isinstance(art_obj, dict) and (art_obj.get("promotion_gate") or {}).get("passed") is True)
+        except Exception:
+            p2a_ok = False
+        cohort_p2a_flags.append(p2a_ok)
         cohort_entries[str(cohort_name)] = {
             "file": rel_file.replace("\\", "/"),
             "sha256": compute_sha256_file(fpath),
             "oof_auc": oof_auc,
             "unseen_oot_auc": unseen_oot_auc,
         }
+
+    if ceil == "ACTIVE":
+        p2a_passed = (phase2a_gate_passed is True) if (phase2a_gate_passed is not None) else (bool(cohort_p2a_flags) and all(cohort_p2a_flags))
+        if phase2b_replay_gate_passed is not None:
+            p2b_passed = phase2b_replay_gate_passed is True
+        elif isinstance(replay_report, dict):
+            p2b_passed = replay_report.get("replay_gate_passed") is True
+        else:
+            p2b_passed = False
+        if not (p2a_passed and p2b_passed):
+            raise ValueError(
+                f"Refusing mode_ceiling='ACTIVE': phase2a_gate_passed={p2a_passed}, "
+                f"phase2b_replay_gate_passed={p2b_passed}"
+            )
 
     manifest: dict[str, Any] = {
         "bundle_id": str(bundle_id).strip(),

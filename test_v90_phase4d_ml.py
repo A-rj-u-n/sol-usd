@@ -56,11 +56,11 @@ def test_triple_barrier_dataset_and_vip0_tie_breaker():
     h = np.array([100.5, 106.0])
     l = np.array([99.5, 97.0])
     y_tie, nr_tie = ml_trainer._triple_barrier_label(0, "LONG", 100.0, 2.0, h, l, c, forward_bars=5, tp_r=2.0)
-    assert y_tie == 0 and nr_tie == pytest.approx(-1.0345, abs=1e-4)
+    assert y_tie == 0 and nr_tie == pytest.approx(-1.07, abs=1e-4)
 
     # Clean TP_HIT -> maker entry/TP (0.02% each) -> y=1
     y_tp, nr_tp = ml_trainer._triple_barrier_label(0, "LONG", 100.0, 2.0, np.array([100.5, 105.0]), np.array([99.5, 99.5]), c, forward_bars=5, tp_r=2.0)
-    assert y_tp == 1 and nr_tp == pytest.approx(1.9796, abs=1e-4)
+    assert y_tp == 1 and nr_tp == pytest.approx(1.93, abs=1e-4)
 
     # Dataset only samples actual strategy setup bars (strictly fewer than total bars)
     df = _make_bars(420)

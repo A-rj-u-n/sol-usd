@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 import analog_search
+import mimir_sync
 import ml_scorer
 import state_io
 import strategies
@@ -37,6 +38,68 @@ def _sigmoid_arr(x: np.ndarray) -> np.ndarray:
     xc = np.clip(x, -30.0, 30.0)
     return 1.0 / (1.0 + np.exp(-xc))
 
+DEFAULT_LGBM_PARAMS = {
+    "max_depth": 3,
+    "num_leaves": 7,
+    "min_child_samples": 100,
+    "learning_rate": 0.02,
+    "n_estimators": 1500,
+    "early_stopping_rounds": 50,
+    "colsample_bytree": 0.6,
+    "subsample": 0.7,
+    "subsample_freq": 1,
+    "reg_alpha": 1.0,
+    "reg_lambda": 10.0,
+}
+
+
+def _coerce_inf_to_nan(X: np.ndarray) -> np.ndarray:
+    """Replaces +/-inf with np.nan while preserving genuine NaN values natively."""
+    arr = np.asarray(X, dtype=np.float64).copy()
+    arr[~np.isfinite(arr)] = np.nan
+    return arr
+
+
+def _compute_funding_drag_pct(
+    entry_ts: int,
+    exit_ts: int,
+    sgn: float,
+    funding_ts: np.ndarray | None,
+    funding_rates: np.ndarray | None,
+) -> float:
+    """
+    Sums funding settlements crossed strictly in `(entry_ts, exit_ts]` in fractional
+    return units (LONG pays positive funding, SHORT receives positive funding).
+    Fail-open to 0.0 when funding arrays are missing.
+    """
+    if funding_ts is None or funding_rates is None or len(funding_ts) == 0 or len(funding_rates) == 0:
+        return 0.0
+    if exit_ts <= entry_ts:
+        return 0.0
+    lo = int(np.searchsorted(funding_ts, int(entry_ts), side="right"))
+    hi = int(np.searchsorted(funding_ts, int(exit_ts), side="right"))
+    if hi <= lo:
+        return 0.0
+    rates = funding_rates[lo:hi]
+    valid = np.isfinite(rates)
+    if not np.any(valid):
+        return 0.0
+    return float(sgn * np.sum(rates[valid]))
+
+
+def compute_sample_weights(realized_r: np.ndarray, weighting: str = "abs_r") -> np.ndarray:
+    """Expectancy sample weights clipped cleanly to `[0.25, 3.0]`."""
+    r = np.asarray(realized_r, dtype=np.float64)
+    if len(r) == 0:
+        return np.zeros(0, dtype=np.float64)
+    mode = str(weighting or "abs_r").lower().strip()
+    if mode == "none":
+        return np.ones(len(r), dtype=np.float64)
+    mag = np.abs(np.nan_to_num(r, nan=0.0, posinf=3.0, neginf=3.0))
+    if mode == "sqrt_r":
+        mag = np.sqrt(np.maximum(mag, 0.0))
+    return np.clip(mag, 0.25, 3.0)
+
 
 def _triple_barrier_label(
     i: int,
@@ -48,11 +111,22 @@ def _triple_barrier_label(
     c: np.ndarray,
     forward_bars: int = 48,
     tp_r: float = 2.0,
+    taker_fee_bps: float = 5.0,
+    slippage_bps: float = 4.0,
+    funding_drag: bool = True,
+    bar_ts: np.ndarray | None = None,
+    funding_ts: np.ndarray | None = None,
+    funding_rates: np.ndarray | None = None,
 ) -> tuple[int, float]:
     """
-    Returns (y: 1 if net-profitable TP_HIT before SL_HIT/TIMEOUT else 0, net_r).
+    Returns (y: 1 if fee/slippage/funding-adjusted realized_r > 0 else 0, realized_r).
     Conservative same-bar tie-breaker: ALWAYS SL_HIT.
-    BingX VIP 0 fees: 0.02% maker entry/TP, 0.05% taker SL/TIMEOUT.
+
+    Cost model:
+      fee_slip_pct = (2 * taker_fee_bps + slippage_bps) / 10_000.0
+      funding_cost_pct = sgn * sum(funding_rates crossed in (entry_ts, exit_ts])
+      cost_r = (fee_slip_pct + funding_cost_pct) / (sl_dist / entry_px)
+      realized_r = gross_r - cost_r
     """
     n = len(c)
     end_j = min(n, i + 1 + forward_bars)
@@ -63,31 +137,41 @@ def _triple_barrier_label(
     sgn = 1.0 if is_long else -1.0
     sl = entry_px - sgn * sl_dist
     tp = entry_px + sgn * (tp_r * sl_dist)
-    outcome = "TIMEOUT"
     exit_px = float(c[end_j - 1])
+    exit_j = end_j - 1
 
     for j in range(i + 1, end_j):
         sl_hit = (l[j] <= sl) if is_long else (h[j] >= sl)
         tp_hit = (h[j] >= tp) if is_long else (l[j] <= tp)
         if sl_hit and tp_hit:
-            outcome = "SL_HIT"
             exit_px = sl
+            exit_j = j
             break
         if sl_hit:
-            outcome = "SL_HIT"
             exit_px = sl
+            exit_j = j
             break
         if tp_hit:
-            outcome = "TP_HIT"
             exit_px = tp
+            exit_j = j
             break
 
     gross_r = (sgn * (exit_px - entry_px)) / sl_dist
-    exit_fee_rate = MAKER_FEE_RATE if outcome == "TP_HIT" else TAKER_FEE_RATE
-    fee_r = ((entry_px * MAKER_FEE_RATE) + (exit_px * exit_fee_rate)) / sl_dist
-    net_r = gross_r - fee_r
-    y = 1 if (outcome == "TP_HIT" and net_r > 0.0) else 0
-    return y, float(net_r)
+    risk_pct = sl_dist / entry_px
+    fee_slip_pct = (2.0 * max(0.0, float(taker_fee_bps)) + max(0.0, float(slippage_bps))) / 10_000.0
+    fund_cost_pct = 0.0
+    if funding_drag and bar_ts is not None and len(bar_ts) == n:
+        fund_cost_pct = _compute_funding_drag_pct(
+            int(bar_ts[i]),
+            int(bar_ts[exit_j]),
+            sgn,
+            funding_ts,
+            funding_rates,
+        )
+    cost_r = (fee_slip_pct + fund_cost_pct) / max(risk_pct, 1e-12)
+    realized_r = gross_r - cost_r
+    y = 1 if realized_r > 0.0 else 0
+    return y, float(realized_r)
 
 
 def _extract_v61_signals(df: pd.DataFrame, atr: np.ndarray, start_i: int = 55) -> list[dict[str, Any] | None]:
@@ -134,7 +218,25 @@ def _feature_names_for_version(feature_version: str) -> list[str]:
         return list(ml_scorer.ML_FEATURE_NAMES)
     if fv == "v2":
         return list(ml_scorer.ML_V2_FEATURE_NAMES)
+    if fv == "v2.5":
+        return list(ml_scorer.ML_V25_FEATURE_NAMES)
     return list(ml_scorer.ML_V21_FEATURE_NAMES)
+
+
+def _extract_funding_arrays(df_funding: pd.DataFrame | None) -> tuple[np.ndarray | None, np.ndarray | None]:
+    if df_funding is None or df_funding.empty:
+        return None, None
+    ts_col = "ts" if "ts" in df_funding.columns else ("fundingTime" if "fundingTime" in df_funding.columns else None)
+    fr_col = "funding_rate" if "funding_rate" in df_funding.columns else ("fundingRate" if "fundingRate" in df_funding.columns else None)
+    if ts_col is None or fr_col is None:
+        return None, None
+    fdf = df_funding[[ts_col, fr_col]].copy()
+    fdf[ts_col] = pd.to_numeric(fdf[ts_col], errors="coerce")
+    fdf[fr_col] = pd.to_numeric(fdf[fr_col], errors="coerce")
+    fdf = fdf.dropna().drop_duplicates(subset=[ts_col], keep="last").sort_values(ts_col).reset_index(drop=True)
+    if fdf.empty:
+        return None, None
+    return fdf[ts_col].to_numpy(dtype=np.int64), fdf[fr_col].to_numpy(dtype=np.float64)
 
 
 def align_funding_zscore_causal(
@@ -180,6 +282,37 @@ def align_funding_zscore_causal(
     return out
 
 
+def _triple_barrier_exit_idx(
+    i: int,
+    side: str,
+    entry_px: float,
+    sl_dist: float,
+    h: np.ndarray,
+    l: np.ndarray,
+    c: np.ndarray,
+    forward_bars: int = 48,
+    tp_r: float = 2.0,
+) -> tuple[float, int]:
+    n = len(c)
+    end_j = min(n, i + 1 + forward_bars)
+    is_long = str(side).upper() == "LONG"
+    sgn = 1.0 if is_long else -1.0
+    sl = entry_px - sgn * sl_dist
+    tp = entry_px + sgn * (tp_r * sl_dist)
+    exit_px = float(c[end_j - 1])
+    exit_j = end_j - 1
+    for j in range(i + 1, end_j):
+        sl_hit = (l[j] <= sl) if is_long else (h[j] >= sl)
+        tp_hit = (h[j] >= tp) if is_long else (l[j] <= tp)
+        if sl_hit and tp_hit:
+            return sl, j
+        if sl_hit:
+            return sl, j
+        if tp_hit:
+            return tp, j
+    return exit_px, exit_j
+
+
 def _collect_symbol_samples(
     df: pd.DataFrame,
     df_4h: pd.DataFrame | None,
@@ -195,14 +328,20 @@ def _collect_symbol_samples(
     min_adx_4h: float = 18.0,
     min_atr_rank: float = 15.0,
     df_funding: pd.DataFrame | None = None,
+    df_metrics: pd.DataFrame | None = None,
     strategies_filter: list[str] | set[str] | None = None,
-) -> tuple[list[np.ndarray], list[int], list[int]]:
+    taker_fee_bps: float = 5.0,
+    slippage_bps: float = 4.0,
+    funding_drag: bool = True,
+    ts_close_out: list[int] | None = None,
+) -> tuple[list[np.ndarray], list[int], list[int], list[float], list[float]]:
     n = len(df)
     if n < 120:
-        return [], [], []
+        return [], [], [], [], []
     bar_ms = _tf_to_bar_ms(tf)
     ts = df["ts"].to_numpy(dtype=np.int64) if "ts" in df.columns else np.arange(n, dtype=np.int64) * bar_ms
     fz_arr = align_funding_zscore_causal(ts, df_funding, window=90)
+    f_ts_arr, f_rate_arr = _extract_funding_arrays(df_funding)
     X_base, atr = analog_search.compute_feature_matrix(df, df_4h=df_4h, tf=tf, funding_z=fz_arr)
     h = df["high"].to_numpy(dtype=np.float64)
     l = df["low"].to_numpy(dtype=np.float64)
@@ -211,6 +350,7 @@ def _collect_symbol_samples(
     fv = str(feature_version or "v2.1").lower().strip()
     use_v2_or_newer = fv != "v1"
     use_v21 = fv not in ("v1", "v2")
+    use_v25 = (fv == "v2.5")
     vet_by_entry: dict[str, np.ndarray] = {}
     if use_v2_or_newer:
         for em in ("maker", "taker"):
@@ -228,6 +368,20 @@ def _collect_symbol_samples(
     # Derive causal regime_4h_code from adx_4h column (+1 TREND if >= 20, -1 CHOP if < 20)
     adx_col = X_base[:, 0]
     atr_rank_col = X_base[:, 1]
+    drv_by_side: dict[int, np.ndarray] = {}
+    if use_v25:
+        for sf_i in (1, -1):
+            drv_by_side[sf_i] = ml_scorer.compute_derivatives_feature_matrix(
+                df,
+                df_metrics=df_metrics,
+                side_flags=float(sf_i),
+                atr=atr,
+                atr_rank=atr_rank_col,
+                funding_z=fz_arr,
+                df_funding=df_funding,
+                tf=tf,
+            )
+
     bias = np.where(c >= pd.Series(c).ewm(span=50, adjust=False).mean().to_numpy(dtype=np.float64), 1, -1).astype(np.int64)
 
     allowed_strats = {str(s).lower().strip() for s in strategies_filter if str(s).strip()} if strategies_filter else None
@@ -245,6 +399,8 @@ def _collect_symbol_samples(
     xs: list[np.ndarray] = []
     ys: list[int] = []
     t_out: list[int] = []
+    r_out: list[float] = []
+    sf_out: list[float] = []
     usable_end = n - max(1, int(forward_bars))
     cd = max(0, int(cooldown_bars))
     adx_floor = float(min_adx_4h)
@@ -280,7 +436,23 @@ def _collect_symbol_samples(
             if a <= 0.0 or c[i] <= 0.0:
                 continue
             sl_dist = float(sl_r) * a
-            y, _ = _triple_barrier_label(i, side, float(c[i]), sl_dist, h, l, c, forward_bars=forward_bars, tp_r=tp_r)
+            y, realized_r = _triple_barrier_label(
+                i,
+                side,
+                float(c[i]),
+                sl_dist,
+                h,
+                l,
+                c,
+                forward_bars=forward_bars,
+                tp_r=tp_r,
+                taker_fee_bps=taker_fee_bps,
+                slippage_bps=slippage_bps,
+                funding_drag=funding_drag,
+                bar_ts=ts,
+                funding_ts=f_ts_arr,
+                funding_rates=f_rate_arr,
+            )
             side_flag = 1.0 if side == "LONG" else -1.0
             reg_code = 1.0 if float(adx_col[i]) >= 20.0 else -1.0
             if use_v21:
@@ -289,6 +461,8 @@ def _collect_symbol_samples(
                     np.array([side_flag, reg_code, s_id], dtype=np.float64),
                 ])
                 row_feat = np.concatenate([base_row, ml_scorer.trade_align_veteran_row(vet_mat[i], side_flag)])
+                if use_v25:
+                    row_feat = np.concatenate([row_feat, drv_by_side[int(side_flag)][i]])
             else:
                 h_sin, h_cos = ml_scorer.utc_hour_cyclic(int(ts[i]))
                 base_row = np.concatenate([
@@ -299,8 +473,13 @@ def _collect_symbol_samples(
             xs.append(row_feat)
             ys.append(int(y))
             t_out.append(int(ts[i]))
+            r_out.append(float(realized_r))
+            sf_out.append(float(side_flag))
+            if ts_close_out is not None:
+                _, ex_j = _triple_barrier_exit_idx(i, side, float(c[i]), sl_dist, h, l, c, forward_bars=forward_bars, tp_r=tp_r)
+                ts_close_out.append(int(ts[ex_j]) + int(bar_ms))
             last_taken_i = i
-    return xs, ys, t_out
+    return xs, ys, t_out, r_out, sf_out
 
 
 def _find_largest_kline_csv(klines_dir: str, sym: str, tf: str) -> pd.DataFrame | None:
@@ -367,7 +546,19 @@ def _load_funding_csv(funding_dir: str, sym: str) -> pd.DataFrame | None:
         return None
 
 
-def build_triple_barrier_dataset(
+def _load_derivatives_csv(derivatives_dir: str, sym: str) -> pd.DataFrame | None:
+    if not derivatives_dir or not os.path.isdir(derivatives_dir):
+        return None
+    path = os.path.join(derivatives_dir, f"{sym.upper()}_metrics_365d.csv")
+    if not os.path.exists(path):
+        return None
+    try:
+        return pd.read_csv(path)
+    except Exception:
+        return None
+
+
+def build_triple_barrier_dataset_full(
     klines_dir: str = ".cache/klines",
     symbols: list[str] | None = None,
     tf: str = "15m",
@@ -385,13 +576,16 @@ def build_triple_barrier_dataset(
     min_atr_rank: float = 15.0,
     funding_dir: str = ".cache/funding",
     funding_map: dict[str, pd.DataFrame] | None = None,
+    derivatives_dir: str = ".cache/derivatives",
+    derivatives_map: dict[str, pd.DataFrame] | None = None,
     strategies_filter: list[str] | set[str] | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
+    taker_fee_bps: float = 5.0,
+    slippage_bps: float = 4.0,
+    funding_drag: bool = True,
+    ts_close_out: list[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str], np.ndarray, np.ndarray]:
     """
-    Samples ONLY fresh strategy signal transitions (filtered via `strategies_filter` if set)
-    gated by entry regime filters and per-(symbol, strategy_id) cooldown, aligns causal
-    rolling `funding_z`, builds the zero-lookahead feature vector (v2.1=27 trade-aligned
-    features without UTC clock, v2=29, or v1=13), and sorts strictly by timestamp ascending.
+    Full dataset builder returning `(X, y, ts, feature_names, realized_r, side_flags)`.
     """
     fv = str(feature_version or "v2.1").lower().strip()
     use_v2_or_newer = fv != "v1"
@@ -414,18 +608,26 @@ def build_triple_barrier_dataset(
     all_x: list[np.ndarray] = []
     all_y: list[int] = []
     all_ts: list[int] = []
+    all_r: list[float] = []
+    all_sf: list[float] = []
+    all_tc: list[int] = []
 
     for sym, df in sources:
         df_4h = None
         if df_map is None and tf.lower() != "4h" and os.path.isdir(klines_dir):
             df_4h = _find_largest_kline_csv(klines_dir, sym, "4h")
-        df_fund = None
         if funding_map is not None:
             df_fund = funding_map.get(sym.upper())
         else:
             df_fund = _load_funding_csv(funding_dir, sym)
+        df_metrics = None
+        if fv == "v2.5":
+            if derivatives_map is not None:
+                df_metrics = derivatives_map.get(sym.upper())
+            else:
+                df_metrics = _load_derivatives_csv(derivatives_dir, sym)
         is_btc = (sym.upper() == btc_u)
-        xs, ys, t_out = _collect_symbol_samples(
+        xs, ys, t_out, r_out, sf_out = _collect_symbol_samples(
             df,
             df_4h,
             tf,
@@ -440,19 +642,97 @@ def build_triple_barrier_dataset(
             min_adx_4h=min_adx_4h,
             min_atr_rank=min_atr_rank,
             df_funding=df_fund,
+            df_metrics=df_metrics,
             strategies_filter=strategies_filter,
+            taker_fee_bps=taker_fee_bps,
+            slippage_bps=slippage_bps,
+            funding_drag=funding_drag,
+            ts_close_out=(all_tc if ts_close_out is not None else None),
         )
         all_x.extend(xs)
         all_y.extend(ys)
         all_ts.extend(t_out)
+        all_r.extend(r_out)
+        all_sf.extend(sf_out)
 
     if not all_x:
-        return np.zeros((0, len(f_names)), dtype=np.float64), np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), f_names
+        return (
+            np.zeros((0, len(f_names)), dtype=np.float64),
+            np.zeros(0, dtype=np.int64),
+            np.zeros(0, dtype=np.int64),
+            f_names,
+            np.zeros(0, dtype=np.float64),
+            np.zeros(0, dtype=np.float64),
+        )
 
     order = np.argsort(np.array(all_ts, dtype=np.int64), kind="mergesort")
     X = np.vstack(all_x)[order]
     y = np.array(all_y, dtype=np.int64)[order]
     ts = np.array(all_ts, dtype=np.int64)[order]
+    r_arr = np.array(all_r, dtype=np.float64)[order]
+    sf_arr = np.array(all_sf, dtype=np.float64)[order]
+    if ts_close_out is not None:
+        tc_sorted = np.array(all_tc, dtype=np.int64)[order]
+        ts_close_out.extend(int(v) for v in tc_sorted)
+    return X, y, ts, f_names, r_arr, sf_arr
+
+
+def build_triple_barrier_dataset(
+    klines_dir: str = ".cache/klines",
+    symbols: list[str] | None = None,
+    tf: str = "15m",
+    forward_bars: int = 48,
+    sl_r: float = 1.0,
+    tp_r: float = 2.0,
+    df_map: dict[str, pd.DataFrame] | None = None,
+    feature_version: str = "v2.1",
+    df_btc: pd.DataFrame | None = None,
+    df_btc_4h: pd.DataFrame | None = None,
+    exclude_symbols: list[str] | set[str] | None = None,
+    btc_symbol: str = "BTC-USDT",
+    cooldown_bars: int = 12,
+    min_adx_4h: float = 18.0,
+    min_atr_rank: float = 15.0,
+    funding_dir: str = ".cache/funding",
+    funding_map: dict[str, pd.DataFrame] | None = None,
+    derivatives_dir: str = ".cache/derivatives",
+    derivatives_map: dict[str, pd.DataFrame] | None = None,
+    strategies_filter: list[str] | set[str] | None = None,
+    taker_fee_bps: float = 5.0,
+    slippage_bps: float = 4.0,
+    funding_drag: bool = True,
+    return_ts_close: bool = False,
+) -> tuple[Any, ...]:
+    """Backward-compatible 4-tuple wrapper around `build_triple_barrier_dataset_full` (5-tuple when `return_ts_close=True`)."""
+    tc_buf: list[int] | None = [] if return_ts_close else None
+    X, y, ts, f_names, _, _ = build_triple_barrier_dataset_full(
+        klines_dir=klines_dir,
+        symbols=symbols,
+        tf=tf,
+        forward_bars=forward_bars,
+        sl_r=sl_r,
+        tp_r=tp_r,
+        df_map=df_map,
+        feature_version=feature_version,
+        df_btc=df_btc,
+        df_btc_4h=df_btc_4h,
+        exclude_symbols=exclude_symbols,
+        btc_symbol=btc_symbol,
+        cooldown_bars=cooldown_bars,
+        min_adx_4h=min_adx_4h,
+        min_atr_rank=min_atr_rank,
+        funding_dir=funding_dir,
+        funding_map=funding_map,
+        derivatives_dir=derivatives_dir,
+        derivatives_map=derivatives_map,
+        strategies_filter=strategies_filter,
+        taker_fee_bps=taker_fee_bps,
+        slippage_bps=slippage_bps,
+        funding_drag=funding_drag,
+        ts_close_out=tc_buf,
+    )
+    if return_ts_close:
+        return X, y, ts, f_names, np.array(tc_buf or [], dtype=np.int64)
     return X, y, ts, f_names
 
 
@@ -462,11 +742,13 @@ def split_oot_holdout(
     oot_split_ratio: float = 0.70,
     embargo_bars: int = 48,
     bar_ms: int = 900_000,
+    ts_close_train: np.ndarray | None = None,
 ) -> tuple[int, np.ndarray, np.ndarray]:
     """
     Computes a strict Out-of-Time + Out-of-Asset chronological split boundary over unique
     calendar timestamps across train and holdout datasets:
       - training mask: ts_train <= split_ts - embargo_bars * bar_span
+        (and ts_close_train <= split_ts - embargo_bars * bar_span when supplied)
       - holdout mask:  ts_holdout >= split_ts
     Guarantees max(train_ts) <= min(holdout_ts) - embargo_seconds.
     """
@@ -485,6 +767,9 @@ def split_oot_holdout(
     bar_span = _ts_unit_span(combined, bar_ms)
     embargo_span = max(0, int(embargo_bars)) * bar_span
     tr_mask = tr_ts <= (split_ts - embargo_span)
+    if ts_close_train is not None and len(ts_close_train) == len(tr_ts):
+        tr_close = np.asarray(ts_close_train, dtype=np.int64)
+        tr_mask = tr_mask & (tr_close <= (split_ts - embargo_span))
     ho_mask = ho_ts >= split_ts
     return split_ts, tr_mask, ho_mask
 
@@ -495,12 +780,13 @@ def purged_walk_forward_splits(
     embargo_bars: int = 48,
     timestamps: np.ndarray | None = None,
     bar_ms: int = 900_000,
+    ts_close: np.ndarray | None = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     """
     Chronological walk-forward train/test folds with strict purging.
     - When `timestamps` is provided: groups folds by unique sorted calendar timestamps and
-      purges ANY training sample whose timestamp falls within `embargo_bars * bar_seconds`
-      of the test fold's [test_min_ts, test_max_ts] window across ALL symbols.
+      purges ANY training sample whose timestamp (or `ts_close` when provided) falls within
+      `embargo_bars * bar_seconds` of the test fold's [test_min_ts, test_max_ts] window across ALL symbols.
     - When `timestamps` is None: preserves backward-compatible row-index purging.
     """
     n = int(n_samples)
@@ -515,6 +801,7 @@ def purged_walk_forward_splits(
         ts = np.asarray(timestamps, dtype=np.int64)
         if len(ts) != n:
             raise ValueError(f"timestamps length ({len(ts)}) != n_samples ({n})")
+        tc = np.asarray(ts_close, dtype=np.int64) if (ts_close is not None and len(ts_close) == n) else None
         uniq_ts = np.unique(ts)
         if len(uniq_ts) < k * 2:
             return []
@@ -529,8 +816,10 @@ def purged_walk_forward_splits(
             if len(test_idx) == 0:
                 continue
             test_min_ts = int(ts[test_mask].min())
-            # Walk-forward strictly past + strict timestamp embargo gap across ALL assets
+            # Walk-forward strictly past + strict timestamp / interval embargo gap across ALL assets
             train_mask = ts < (test_min_ts - embargo_span)
+            if tc is not None:
+                train_mask = train_mask & (tc < (test_min_ts - embargo_span))
             train_idx = idx_all[train_mask]
             if len(train_idx) > 0:
                 splits.append((train_idx, test_idx))
@@ -594,22 +883,256 @@ def _compute_auc(y_true: np.ndarray, probs: np.ndarray) -> float:
     return round(auc, 4)
 
 
-def _eval_prob_metrics(y_true: np.ndarray, probs: np.ndarray, n_samples: int | None = None) -> dict[str, Any]:
+def _eval_prob_metrics(
+    y_true: np.ndarray,
+    probs: np.ndarray,
+    n_samples: int | None = None,
+    realized_r: np.ndarray | None = None,
+    side_flags: np.ndarray | None = None,
+) -> dict[str, Any]:
     yt = np.asarray(y_true, dtype=np.int64)
     pr = np.asarray(probs, dtype=np.float64)
     n_ev = int(len(yt))
     auc = _compute_auc(yt, pr)
-    brier = round(float(np.mean((pr - yt.astype(np.float64)) ** 2)), 4) if n_ev else 0.25
-    baseline_wr = round(float(np.mean(yt)) * 100.0, 2) if n_ev else 0.0
+    brier = round(float(np.mean((pr - yt.astype(np.float64)) ** 2)), 6) if n_ev else 0.25
+    p_base = float(np.mean(yt)) if n_ev else 0.5
+    base_rate_brier = round(p_base * (1.0 - p_base), 6)
+    bss = round(1.0 - (brier / base_rate_brier), 6) if base_rate_brier > 1e-12 else 0.0
+    baseline_wr = round(p_base * 100.0, 2) if n_ev else 0.0
+    order = np.argsort(pr) if n_ev else np.zeros(0, dtype=np.int64)
     k_top = max(1, n_ev // 10) if n_ev else 0
-    top_wr = round(float(np.mean(yt[np.argsort(pr)[-k_top:]])) * 100.0, 2) if n_ev else 0.0
+    k_bot20 = max(1, n_ev // 5) if n_ev else 0
+    top_wr = round(float(np.mean(yt[order[-k_top:]])) * 100.0, 2) if n_ev else 0.0
+
+    baseline_avg_r = 0.0
+    top_dec_r = 0.0
+    bot_dec_r = 0.0
+    bot_20_r = 0.0
+    if realized_r is not None and len(realized_r) == n_ev and n_ev > 0:
+        rr = np.asarray(realized_r, dtype=np.float64)
+        baseline_avg_r = round(float(np.mean(rr)), 4)
+        top_dec_r = round(float(np.mean(rr[order[-k_top:]])), 4)
+        bot_dec_r = round(float(np.mean(rr[order[:k_top]])), 4)
+        bot_20_r = round(float(np.mean(rr[order[:k_bot20]])), 4)
+
+    long_auc = 0.5
+    short_auc = 0.5
+    long_top10_r = 0.0
+    short_top10_r = 0.0
+    if side_flags is not None and len(side_flags) == n_ev and n_ev > 0:
+        sf = np.asarray(side_flags, dtype=np.float64)
+        rr_side = np.asarray(realized_r, dtype=np.float64) if (realized_r is not None and len(realized_r) == n_ev) else None
+        for is_long in (True, False):
+            mask = (sf >= 0.0) if is_long else (sf < 0.0)
+            if np.any(mask):
+                s_auc = _compute_auc(yt[mask], pr[mask])
+                s_top_r = 0.0
+                if rr_side is not None:
+                    s_pr = pr[mask]
+                    s_rr = rr_side[mask]
+                    sk = max(1, len(s_rr) // 10)
+                    s_top_r = round(float(np.mean(s_rr[np.argsort(s_pr)[-sk:]])), 4)
+                if is_long:
+                    long_auc = s_auc
+                    long_top10_r = s_top_r
+                else:
+                    short_auc = s_auc
+                    short_top10_r = s_top_r
+
     return {
         "roc_auc": auc,
         "brier_score": brier,
+        "base_rate_brier": base_rate_brier,
+        "brier_skill_score": bss,
         "top_decile_win_rate": top_wr,
         "baseline_win_rate": baseline_wr,
+        "baseline_avg_r": baseline_avg_r,
+        "top_decile_avg_r": top_dec_r,
+        "bottom_decile_avg_r": bot_dec_r,
+        "bottom_20pct_avg_r": bot_20_r,
+        "long_roc_auc": long_auc,
+        "short_roc_auc": short_auc,
+        "long_avg_r_top10": long_top10_r,
+        "short_avg_r_top10": short_top10_r,
         "n_samples": int(n_samples if n_samples is not None else n_ev),
     }
+
+
+def evaluate_promotion_gate(
+    oof_metrics: dict[str, Any] | None,
+    unseen_metrics: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """
+    Phase 2 ACTIVE promotion gate evaluator.
+    Emits `recommended_mode_ceiling = "ACTIVE"` ONLY when EVERY check passes.
+    """
+    oof = oof_metrics or {}
+    oot = unseen_metrics or {}
+    has_oot = bool(unseen_metrics) and int(oot.get("n_samples", 0) or 0) > 0
+
+    checks = {
+        "oof_auc_ge_055": float(oof.get("roc_auc", 0.0) or 0.0) >= 0.55,
+        "unseen_oot_auc_ge_055": bool(has_oot and float(oot.get("roc_auc", 0.0) or 0.0) >= 0.55),
+        "oof_brier_lt_base": float(oof.get("brier_score", 1.0) or 1.0) < float(oof.get("base_rate_brier", 0.0) or 0.0),
+        "unseen_brier_lt_base": bool(
+            has_oot and float(oot.get("brier_score", 1.0) or 1.0) < float(oot.get("base_rate_brier", 0.0) or 0.0)
+        ),
+        "oof_both_sides_gt_050": (
+            float(oof.get("long_roc_auc", 0.0) or 0.0) > 0.50
+            and float(oof.get("short_roc_auc", 0.0) or 0.0) > 0.50
+        ),
+        "unseen_both_sides_gt_050": bool(
+            has_oot
+            and float(oot.get("long_roc_auc", 0.0) or 0.0) > 0.50
+            and float(oot.get("short_roc_auc", 0.0) or 0.0) > 0.50
+        ),
+        "oot_monotonic_r_deciles": bool(
+            has_oot
+            and float(oot.get("bottom_decile_avg_r", 0.0) or 0.0)
+            < float(oot.get("baseline_avg_r", 0.0) or 0.0)
+            < float(oot.get("top_decile_avg_r", 0.0) or 0.0)
+        ),
+    }
+    passed = all(checks.values())
+    return {
+        "passed": passed,
+        "checks": checks,
+        "recommended_mode_ceiling": "ACTIVE" if passed else "SHADOW",
+    }
+
+
+def _compute_oof_permutation_importance(
+    X: np.ndarray,
+    y: np.ndarray,
+    feature_names: list[str],
+    splits: list[tuple[np.ndarray, np.ndarray]],
+    fold_models: list[Any],
+    use_lgb: bool,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """
+    Computes OOF permutation importance measured strictly by ROC-AUC drop on CV
+    validation folds ONLY (never touches training rows or unseen-coin OOT holdout).
+    """
+    n = len(y)
+    n_feat = X.shape[1]
+    base_logits = np.full(n, np.nan, dtype=np.float64)
+    for (_, te_idx), model in zip(splits, fold_models):
+        if model is None:
+            base_logits[te_idx] = 0.0
+        elif use_lgb:
+            base_logits[te_idx] = model.predict(X[te_idx], raw_score=True)
+        else:
+            mean, std, w, b = model
+            X_te = np.nan_to_num(X[te_idx], nan=0.0, posinf=0.0, neginf=0.0)
+            base_logits[te_idx] = ((X_te - mean) / (std + 1e-8)) @ w + b
+    valid = ~np.isnan(base_logits)
+    if not np.any(valid):
+        return [{"feature": fn, "oof_auc_drop": 0.0} for fn in feature_names]
+    base_auc = _compute_auc(y[valid], _sigmoid_arr(base_logits[valid]))
+
+    rng = np.random.default_rng(seed)
+    ranked: list[dict[str, Any]] = []
+    for j, fn in enumerate(feature_names):
+        perm_logits = np.full(n, np.nan, dtype=np.float64)
+        for (_, te_idx), model in zip(splits, fold_models):
+            if model is None:
+                perm_logits[te_idx] = 0.0
+                continue
+            X_te = X[te_idx].copy()
+            X_te[:, j] = rng.permutation(X_te[:, j])
+            if use_lgb:
+                perm_logits[te_idx] = model.predict(X_te, raw_score=True)
+            else:
+                mean, std, w, b = model
+                X_te_clean = np.nan_to_num(X_te, nan=0.0, posinf=0.0, neginf=0.0)
+                perm_logits[te_idx] = ((X_te_clean - mean) / (std + 1e-8)) @ w + b
+        perm_auc = _compute_auc(y[valid], _sigmoid_arr(perm_logits[valid]))
+        ranked.append({"feature": str(fn), "oof_auc_drop": round(float(base_auc - perm_auc), 6)})
+
+    ranked.sort(key=lambda r: r["oof_auc_drop"], reverse=True)
+    return ranked
+
+
+def _fit_cv_pass(
+    X: np.ndarray,
+    y: np.ndarray,
+    feature_names: list[str],
+    splits: list[tuple[np.ndarray, np.ndarray]],
+    sample_weights: np.ndarray,
+    use_lgb: bool,
+    lgb_mod: Any,
+    lgbm_params: dict[str, Any],
+    n_estimators: int,
+    early_stopping_rounds: int,
+) -> tuple[np.ndarray, list[Any], list[int]]:
+    n = len(y)
+    oof_logits = np.full(n, np.nan, dtype=np.float64)
+    fold_models: list[Any] = []
+    best_iters: list[int] = []
+
+    for tr_idx, te_idx in splits:
+        if len(np.unique(y[tr_idx])) < 2:
+            oof_logits[te_idx] = 0.0
+            fold_models.append(None)
+            continue
+        if use_lgb:
+            eff_min_child = min(int(lgbm_params["min_child_samples"]), max(5, len(tr_idx) // 4))
+            params = {
+                "objective": "binary",
+                "metric": "binary_logloss",
+                "max_depth": int(lgbm_params["max_depth"]),
+                "num_leaves": int(lgbm_params["num_leaves"]),
+                "min_child_samples": eff_min_child,
+                "learning_rate": float(lgbm_params["learning_rate"]),
+                "colsample_bytree": float(lgbm_params["colsample_bytree"]),
+                "subsample": float(lgbm_params["subsample"]),
+                "subsample_freq": int(lgbm_params["subsample_freq"]),
+                "reg_alpha": float(lgbm_params["reg_alpha"]),
+                "reg_lambda": float(lgbm_params["reg_lambda"]),
+                "seed": 42,
+                "verbose": -1,
+            }
+            ds_tr = lgb_mod.Dataset(
+                X[tr_idx],
+                label=y[tr_idx],
+                weight=sample_weights[tr_idx],
+                feature_name=list(feature_names),
+            )
+            callbacks = []
+            valid_sets = None
+            valid_names = None
+            if len(np.unique(y[te_idx])) >= 2 and early_stopping_rounds > 0:
+                ds_va = lgb_mod.Dataset(X[te_idx], label=y[te_idx], reference=ds_tr)
+                valid_sets = [ds_va]
+                valid_names = ["val"]
+                callbacks = [lgb_mod.early_stopping(int(early_stopping_rounds), verbose=False)]
+            booster = lgb_mod.train(
+                params,
+                ds_tr,
+                num_boost_round=max(1, int(n_estimators)),
+                valid_sets=valid_sets,
+                valid_names=valid_names,
+                callbacks=callbacks if callbacks else None,
+            )
+            bi = int(getattr(booster, "best_iteration", 0) or 0)
+            if bi > 0:
+                best_iters.append(bi)
+            oof_logits[te_idx] = booster.predict(
+                X[te_idx],
+                raw_score=True,
+                num_iteration=(bi if bi > 0 else None),
+            )
+            fold_models.append(booster)
+        else:
+            X_tr_clean = np.nan_to_num(X[tr_idx], nan=0.0, posinf=0.0, neginf=0.0)
+            X_te_clean = np.nan_to_num(X[te_idx], nan=0.0, posinf=0.0, neginf=0.0)
+            mean, std, w, b = _fit_numpy_logreg(X_tr_clean, y[tr_idx])
+            Z_te = (X_te_clean - mean) / (std + 1e-8)
+            oof_logits[te_idx] = Z_te @ w + b
+            fold_models.append((mean, std, w, b))
+
+    return oof_logits, fold_models, best_iters
 
 
 def train_and_calibrate(
@@ -627,18 +1150,34 @@ def train_and_calibrate(
     timestamps: np.ndarray | None = None,
     bar_ms: int = 900_000,
     oot_split_ts: int | None = None,
+    realized_r: np.ndarray | None = None,
+    side_flags: np.ndarray | None = None,
+    realized_r_holdout: np.ndarray | None = None,
+    side_flags_holdout: np.ndarray | None = None,
+    weighting: str = "abs_r",
+    lgbm_params: dict[str, Any] | None = None,
+    prune_dead_features: bool = False,
+    min_features: int = 8,
+    cost_model: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
-    Trains shallow regularized LightGBM (or NumPy logistic fallback when lightgbm is unavailable)
-    across timestamp-purged walk-forward folds, fits Platt calibration strictly on OOF logits,
-    optionally evaluates unseen holdout symbols, and writes a self-contained JSON artifact
-    runnable with ZERO lightgbm runtime dependency on the VM.
+    Trains regularized LightGBM (preserving native `NaN` values; NumPy logistic fallback
+    coerces `NaN -> 0.0` strictly inside its branch) across timestamp-purged walk-forward
+    folds with expectancy sample weights (training folds ONLY), early stopping, optional
+    OOF permutation dead-feature pruning (never touches OOT holdout), OOF Platt calibration,
+    and Phase 2 `promotion_gate` evaluation.
     """
-    X = np.nan_to_num(np.asarray(X, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    X = _coerce_inf_to_nan(X)
     y = np.asarray(y, dtype=np.int64)
     n = len(y)
     if n < 20:
         raise ValueError(f"Insufficient training samples ({n} < 20)")
+
+    r_arr = np.asarray(realized_r, dtype=np.float64) if (realized_r is not None and len(realized_r) == n) else None
+    sf_arr = np.asarray(side_flags, dtype=np.float64) if (side_flags is not None and len(side_flags) == n) else None
+    if sf_arr is None and "side_flag" in feature_names:
+        sf_col = feature_names.index("side_flag")
+        sf_arr = np.nan_to_num(X[:, sf_col], nan=1.0)
 
     ts_sorted: np.ndarray | None = None
     if timestamps is not None:
@@ -649,6 +1188,16 @@ def train_and_calibrate(
         X = X[order]
         y = y[order]
         ts_sorted = ts_arr[order]
+        if r_arr is not None:
+            r_arr = r_arr[order]
+        if sf_arr is not None:
+            sf_arr = sf_arr[order]
+
+    sample_weights = (
+        compute_sample_weights(r_arr, weighting=weighting)
+        if r_arr is not None
+        else np.ones(n, dtype=np.float64)
+    )
 
     try:
         import lightgbm as lgb  # type: ignore
@@ -657,10 +1206,15 @@ def train_and_calibrate(
         lgb = None
         use_lgb = False
 
+    cfg_lgb = dict(DEFAULT_LGBM_PARAMS)
+    if lgbm_params:
+        cfg_lgb.update({k: v for k, v in lgbm_params.items() if v is not None})
+    n_est = int(cfg_lgb.get("n_estimators", 1500))
+    es_rounds = int(cfg_lgb.get("early_stopping_rounds", 50))
+
     if ts_sorted is not None:
         splits = purged_walk_forward_splits(n, n_splits=n_splits, embargo_bars=embargo_bars, timestamps=ts_sorted, bar_ms=bar_ms)
         if not splits:
-            # Single chronological timestamp split honoring embargo_bars
             uniq_ts = np.unique(ts_sorted)
             if len(uniq_ts) >= 2:
                 cut_ts = int(uniq_ts[min(len(uniq_ts) - 1, max(1, int(len(uniq_ts) * 0.7)))])
@@ -677,102 +1231,158 @@ def train_and_calibrate(
         cut = max(10, int(n * 0.7))
         splits = [(np.arange(cut, dtype=np.int64), np.arange(cut, n, dtype=np.int64))]
 
-    oof_logits = np.full(n, np.nan, dtype=np.float64)
-    for tr_idx, te_idx in splits:
-        if len(np.unique(y[tr_idx])) < 2:
-            oof_logits[te_idx] = 0.0
-            continue
-        if use_lgb:
-            ds_tr = lgb.Dataset(X[tr_idx], label=y[tr_idx], feature_name=list(feature_names))
-            params = {
-                "objective": "binary",
-                "metric": "binary_logloss",
-                "max_depth": 4,
-                "num_leaves": 15,
-                "min_child_samples": min(30, max(5, len(tr_idx) // 4)),
-                "reg_alpha": 1.0,
-                "reg_lambda": 1.0,
-                "learning_rate": 0.05,
-                "verbose": -1,
-            }
-            booster = lgb.train(params, ds_tr, num_boost_round=60)
-            oof_logits[te_idx] = booster.predict(X[te_idx], raw_score=True)
+    active_names = list(feature_names)
+    X_work = X
+    keep_idx = np.arange(len(active_names), dtype=np.int64)
+
+    oof_logits, fold_models, best_iters = _fit_cv_pass(
+        X_work, y, active_names, splits, sample_weights, use_lgb, lgb, cfg_lgb, n_est, es_rounds
+    )
+
+    feature_importance = _compute_oof_permutation_importance(
+        X_work, y, active_names, splits, fold_models, use_lgb=use_lgb, seed=42
+    )
+    pruned_features: list[str] = []
+
+    if prune_dead_features and len(active_names) > max(1, int(min_features)):
+        floor_k = max(1, min(len(active_names), int(min_features)))
+        pos_names = {row["feature"] for row in feature_importance if row["oof_auc_drop"] > 0.0}
+        if len(pos_names) < floor_k:
+            kept_set = {row["feature"] for row in feature_importance[:floor_k]}
         else:
-            mean, std, w, b = _fit_numpy_logreg(X[tr_idx], y[tr_idx])
-            Z_te = (X[te_idx] - mean) / (std + 1e-8)
-            oof_logits[te_idx] = Z_te @ w + b
+            kept_set = pos_names
+        new_keep = [i for i, fn in enumerate(active_names) if fn in kept_set]
+        if 0 < len(new_keep) < len(active_names):
+            pruned_features = [fn for fn in active_names if fn not in kept_set]
+            keep_idx = np.array(new_keep, dtype=np.int64)
+            active_names = [active_names[i] for i in new_keep]
+            X_work = X[:, keep_idx]
+            oof_logits, fold_models, best_iters = _fit_cv_pass(
+                X_work, y, active_names, splits, sample_weights, use_lgb, lgb, cfg_lgb, n_est, es_rounds
+            )
 
     valid_mask = ~np.isnan(oof_logits)
     oof_l = oof_logits[valid_mask]
     oof_y = y[valid_mask]
+    oof_r = r_arr[valid_mask] if r_arr is not None else None
+    oof_sf = sf_arr[valid_mask] if sf_arr is not None else None
     cal_a, cal_b = _fit_platt_calibration(oof_l, oof_y)
     oof_probs = _sigmoid_arr(cal_a * oof_l + cal_b)
 
-    oof_metrics = _eval_prob_metrics(oof_y, oof_probs, n_samples=int(n))
+    oof_metrics = _eval_prob_metrics(oof_y, oof_probs, n_samples=int(n), realized_r=oof_r, side_flags=oof_sf)
     oof_metrics["n_oof"] = int(len(oof_y))
 
     trained_ts = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     unseen_metrics: dict[str, Any] | None = None
     ho_syms_clean = [str(s).upper().strip() for s in (holdout_symbols or []) if str(s).strip()]
 
+    final_num_boost_round = max(1, int(round(float(np.median(best_iters))))) if best_iters else min(150, n_est)
+    feat_sha = mimir_sync.compute_feature_list_sha256(active_names)
+
     if use_lgb:
-        ds_full = lgb.Dataset(X, label=y, feature_name=list(feature_names))
-        params = {
+        eff_min_child_full = min(int(cfg_lgb["min_child_samples"]), max(5, n // 4))
+        full_params = {
             "objective": "binary",
             "metric": "binary_logloss",
-            "max_depth": 4,
-            "num_leaves": 15,
-            "min_child_samples": min(30, max(5, n // 4)),
-            "reg_alpha": 1.0,
-            "reg_lambda": 1.0,
-            "learning_rate": 0.05,
+            "max_depth": int(cfg_lgb["max_depth"]),
+            "num_leaves": int(cfg_lgb["num_leaves"]),
+            "min_child_samples": eff_min_child_full,
+            "learning_rate": float(cfg_lgb["learning_rate"]),
+            "colsample_bytree": float(cfg_lgb["colsample_bytree"]),
+            "subsample": float(cfg_lgb["subsample"]),
+            "subsample_freq": int(cfg_lgb["subsample_freq"]),
+            "reg_alpha": float(cfg_lgb["reg_alpha"]),
+            "reg_lambda": float(cfg_lgb["reg_lambda"]),
+            "seed": 42,
             "verbose": -1,
         }
-        final_booster = lgb.train(params, ds_full, num_boost_round=60)
+        ds_full = lgb.Dataset(X_work, label=y, weight=sample_weights, feature_name=list(active_names))
+        final_booster = lgb.train(full_params, ds_full, num_boost_round=final_num_boost_round)
         if X_holdout is not None and y_holdout is not None and len(y_holdout) > 0:
-            Xh = np.nan_to_num(np.asarray(X_holdout, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+            Xh_full = _coerce_inf_to_nan(X_holdout)
+            Xh = Xh_full[:, keep_idx]
             yh = np.asarray(y_holdout, dtype=np.int64)
+            ho_sf = side_flags_holdout
+            if ho_sf is None and "side_flag" in feature_names:
+                ho_sf = np.nan_to_num(Xh_full[:, feature_names.index("side_flag")], nan=1.0)
             ho_logits = final_booster.predict(Xh, raw_score=True)
             ho_probs = _sigmoid_arr(cal_a * ho_logits + cal_b)
-            unseen_metrics = _eval_prob_metrics(yh, ho_probs, n_samples=int(len(yh)))
+            unseen_metrics = _eval_prob_metrics(
+                yh,
+                ho_probs,
+                n_samples=int(len(yh)),
+                realized_r=realized_r_holdout,
+                side_flags=ho_sf,
+            )
             unseen_metrics["holdout_symbols"] = ho_syms_clean
             if oot_split_ts is not None:
                 unseen_metrics["oot_split_ts"] = int(oot_split_ts)
+
+        promo_gate = evaluate_promotion_gate(oof_metrics, unseen_metrics)
         artifact = {
             "model_name": str(model_name),
             "model_version": str(model_version),
             "model_type": "lightgbm_dump",
-            "feature_names": list(feature_names),
+            "feature_names": list(active_names),
+            "feature_list_sha256": feat_sha,
             "calibration": {"a": cal_a, "b": cal_b},
             "model_dump": final_booster.dump_model(),
+            "final_num_boost_round": int(final_num_boost_round),
+            "weighting": str(weighting),
+            "cost_model": dict(cost_model or {}),
+            "pruned_features": pruned_features,
+            "feature_importance": feature_importance,
             "oof_metrics": oof_metrics,
             "unseen_coin_metrics": unseen_metrics,
+            "promotion_gate": promo_gate,
+            "recommended_mode_ceiling": promo_gate["recommended_mode_ceiling"],
             "trained_ts": trained_ts,
         }
     else:
-        mean, std, w, b = _fit_numpy_logreg(X, y)
+        X_full_clean = np.nan_to_num(X_work, nan=0.0, posinf=0.0, neginf=0.0)
+        mean, std, w, b = _fit_numpy_logreg(X_full_clean, y)
         if X_holdout is not None and y_holdout is not None and len(y_holdout) > 0:
-            Xh = np.nan_to_num(np.asarray(X_holdout, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+            Xh_full = _coerce_inf_to_nan(X_holdout)
+            Xh_clean = np.nan_to_num(Xh_full[:, keep_idx], nan=0.0, posinf=0.0, neginf=0.0)
             yh = np.asarray(y_holdout, dtype=np.int64)
-            Zh = (Xh - mean) / (std + 1e-8)
+            ho_sf = side_flags_holdout
+            if ho_sf is None and "side_flag" in feature_names:
+                ho_sf = np.nan_to_num(Xh_full[:, feature_names.index("side_flag")], nan=1.0)
+            Zh = (Xh_clean - mean) / (std + 1e-8)
             ho_logits = Zh @ w + b
             ho_probs = _sigmoid_arr(cal_a * ho_logits + cal_b)
-            unseen_metrics = _eval_prob_metrics(yh, ho_probs, n_samples=int(len(yh)))
+            unseen_metrics = _eval_prob_metrics(
+                yh,
+                ho_probs,
+                n_samples=int(len(yh)),
+                realized_r=realized_r_holdout,
+                side_flags=ho_sf,
+            )
             unseen_metrics["holdout_symbols"] = ho_syms_clean
             if oot_split_ts is not None:
                 unseen_metrics["oot_split_ts"] = int(oot_split_ts)
+
+        promo_gate = evaluate_promotion_gate(oof_metrics, unseen_metrics)
         artifact = {
             "model_name": str(model_name),
             "model_version": str(model_version),
             "model_type": "numpy_logreg",
-            "feature_names": list(feature_names),
+            "feature_names": list(active_names),
+            "feature_list_sha256": feat_sha,
             "calibration": {"a": cal_a, "b": cal_b},
             "mean": [round(float(v), 8) for v in mean],
             "std": [round(float(v), 8) for v in std],
             "weights": [round(float(v), 8) for v in w],
             "bias": round(float(b), 8),
+            "final_num_boost_round": 0,
+            "weighting": str(weighting),
+            "cost_model": dict(cost_model or {}),
+            "pruned_features": pruned_features,
+            "feature_importance": feature_importance,
             "oof_metrics": oof_metrics,
             "unseen_coin_metrics": unseen_metrics,
+            "promotion_gate": promo_gate,
+            "recommended_mode_ceiling": promo_gate["recommended_mode_ceiling"],
             "trained_ts": trained_ts,
         }
 
@@ -783,9 +1393,11 @@ def train_and_calibrate(
 
 
 def _build_cli() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Mimir v2.1 — Off-VM Calibrated Multi-Asset Meta-Labeler Trainer")
+    p = argparse.ArgumentParser(description="Mimir v2.1 / v2.5 — Off-VM Calibrated Multi-Asset Meta-Labeler Trainer")
     p.add_argument("--klines-dir", default=".cache/klines")
     p.add_argument("--funding-dir", default=".cache/funding")
+    p.add_argument("--derivatives-dir", default=".cache/derivatives")
+    p.add_argument("--feature-version", default="v2.1", choices=("v1", "v2", "v2.1", "v2.5"))
     p.add_argument("--symbols", default=None, help="Comma-separated symbols (optional)")
     p.add_argument("--strategies", default=None, help="Comma-separated strategy filter (e.g., v6.1,early_ifvg)")
     p.add_argument("--holdout-symbols", default=None, help="Comma-separated unseen symbols excluded from training & CV")
@@ -795,6 +1407,21 @@ def _build_cli() -> argparse.ArgumentParser:
     p.add_argument("--cooldown-bars", type=int, default=12, help="Per-(symbol, strategy) signal cooldown bars")
     p.add_argument("--min-adx", type=float, default=18.0, help="Minimum 4h ADX gate for labeled setups")
     p.add_argument("--min-atr-rank", type=float, default=15.0, help="Minimum ATR rank percentile gate for labeled setups")
+    p.add_argument("--taker-fee-bps", type=float, default=5.0, help="Taker fee per side in bps (default: 5.0)")
+    p.add_argument("--slippage-bps", type=float, default=4.0, help="Round-trip slippage in bps (default: 4.0)")
+    p.add_argument("--funding-drag", action=argparse.BooleanOptionalAction, default=True, help="Deduct historical funding settlements")
+    p.add_argument("--weighting", default="abs_r", choices=("none", "abs_r", "sqrt_r"))
+    p.add_argument("--max-depth", type=int, default=3)
+    p.add_argument("--num-leaves", type=int, default=7)
+    p.add_argument("--min-child-samples", type=int, default=100)
+    p.add_argument("--learning-rate", type=float, default=0.02)
+    p.add_argument("--n-estimators", type=int, default=1500)
+    p.add_argument("--early-stopping-rounds", type=int, default=50)
+    p.add_argument("--colsample-bytree", type=float, default=0.6)
+    p.add_argument("--subsample", type=float, default=0.7)
+    p.add_argument("--reg-alpha", type=float, default=1.0)
+    p.add_argument("--reg-lambda", type=float, default=10.0)
+    p.add_argument("--prune-dead-features", action=argparse.BooleanOptionalAction, default=None, help="OOF permutation pruning (default True for v2.5)")
     p.add_argument("--out", default=".cache/models/meta_lgbm.json")
     return p
 
@@ -805,32 +1432,44 @@ if __name__ == "__main__":
     strat_list = [s.strip().lower() for s in args.strategies.split(",") if s.strip()] if args.strategies else None
     ho_syms = [s.strip().upper() for s in args.holdout_symbols.split(",") if s.strip()] if args.holdout_symbols else []
     bar_ms = _tf_to_bar_ms(args.tf)
-    X_tr, y_tr, ts_tr, f_names = build_triple_barrier_dataset(
+    fv = str(args.feature_version).lower().strip()
+    model_ver = ml_scorer.MIMIR_V25_VERSION if fv == "v2.5" else (ml_scorer.MIMIR_V2_VERSION if fv == "v2" else ml_scorer.MIMIR_V21_VERSION)
+    prune_flag = (fv == "v2.5") if args.prune_dead_features is None else bool(args.prune_dead_features)
+
+    X_tr, y_tr, ts_tr, f_names, r_tr, sf_tr = build_triple_barrier_dataset_full(
         klines_dir=args.klines_dir,
         funding_dir=args.funding_dir,
+        derivatives_dir=args.derivatives_dir,
         symbols=syms,
         tf=args.tf,
         exclude_symbols=ho_syms,
-        feature_version="v2.1",
+        feature_version=fv,
         cooldown_bars=args.cooldown_bars,
         min_adx_4h=args.min_adx,
         min_atr_rank=args.min_atr_rank,
         strategies_filter=strat_list,
+        taker_fee_bps=args.taker_fee_bps,
+        slippage_bps=args.slippage_bps,
+        funding_drag=bool(args.funding_drag),
     )
     if len(y_tr) == 0:
         raise SystemExit("No strategy setup samples found in cached klines.")
-    X_ho, y_ho, split_ts = None, None, None
+    X_ho, y_ho, r_ho, sf_ho, split_ts = None, None, None, None, None
     if ho_syms:
-        X_ho_raw, y_ho_raw, ts_ho_raw, _ = build_triple_barrier_dataset(
+        X_ho_raw, y_ho_raw, ts_ho_raw, _, r_ho_raw, sf_ho_raw = build_triple_barrier_dataset_full(
             klines_dir=args.klines_dir,
             funding_dir=args.funding_dir,
+            derivatives_dir=args.derivatives_dir,
             symbols=ho_syms,
             tf=args.tf,
-            feature_version="v2.1",
+            feature_version=fv,
             cooldown_bars=args.cooldown_bars,
             min_adx_4h=args.min_adx,
             min_atr_rank=args.min_atr_rank,
             strategies_filter=strat_list,
+            taker_fee_bps=args.taker_fee_bps,
+            slippage_bps=args.slippage_bps,
+            funding_drag=bool(args.funding_drag),
         )
         split_ts, tr_mask, ho_mask = split_oot_holdout(
             ts_tr,
@@ -839,8 +1478,8 @@ if __name__ == "__main__":
             embargo_bars=args.embargo_bars,
             bar_ms=bar_ms,
         )
-        X_tr, y_tr, ts_tr = X_tr[tr_mask], y_tr[tr_mask], ts_tr[tr_mask]
-        X_ho, y_ho = X_ho_raw[ho_mask], y_ho_raw[ho_mask]
+        X_tr, y_tr, ts_tr, r_tr, sf_tr = X_tr[tr_mask], y_tr[tr_mask], ts_tr[tr_mask], r_tr[tr_mask], sf_tr[tr_mask]
+        X_ho, y_ho, r_ho, sf_ho = X_ho_raw[ho_mask], y_ho_raw[ho_mask], r_ho_raw[ho_mask], sf_ho_raw[ho_mask]
         if len(y_tr) < 20:
             raise SystemExit(f"Insufficient out-of-time training samples ({len(y_tr)} < 20) after OOT split & embargo.")
     art = train_and_calibrate(
@@ -855,16 +1494,45 @@ if __name__ == "__main__":
         timestamps=ts_tr,
         bar_ms=bar_ms,
         oot_split_ts=split_ts,
-        model_version=ml_scorer.MIMIR_V21_VERSION,
+        model_version=model_ver,
+        realized_r=r_tr,
+        side_flags=sf_tr,
+        realized_r_holdout=r_ho,
+        side_flags_holdout=sf_ho,
+        weighting=args.weighting,
+        lgbm_params={
+            "max_depth": args.max_depth,
+            "num_leaves": args.num_leaves,
+            "min_child_samples": args.min_child_samples,
+            "learning_rate": args.learning_rate,
+            "n_estimators": args.n_estimators,
+            "early_stopping_rounds": args.early_stopping_rounds,
+            "colsample_bytree": args.colsample_bytree,
+            "subsample": args.subsample,
+            "subsample_freq": 1,
+            "reg_alpha": args.reg_alpha,
+            "reg_lambda": args.reg_lambda,
+        },
+        prune_dead_features=prune_flag,
+        cost_model={
+            "taker_fee_bps_per_side": float(args.taker_fee_bps),
+            "slippage_bps_round_trip": float(args.slippage_bps),
+            "funding_drag": bool(args.funding_drag),
+        },
     )
     print(json.dumps({
         "model_name": art["model_name"],
         "model_version": art["model_version"],
         "model_type": art["model_type"],
         "n_features": len(art["feature_names"]),
+        "feature_list_sha256": art["feature_list_sha256"],
+        "pruned_features": art["pruned_features"],
+        "final_num_boost_round": art["final_num_boost_round"],
         "strategies": strat_list or ["v6.1", "early_ifvg", "donchian_trend"],
         "train_ts_range": [int(ts_tr.min()), int(ts_tr.max())] if len(ts_tr) else None,
         "oof_metrics": art["oof_metrics"],
         "unseen_coin_metrics": art["unseen_coin_metrics"],
+        "promotion_gate": art["promotion_gate"],
+        "recommended_mode_ceiling": art["recommended_mode_ceiling"],
         "out": args.out,
     }, indent=2))
